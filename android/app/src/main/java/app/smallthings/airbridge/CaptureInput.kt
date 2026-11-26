@@ -64,11 +64,22 @@ internal class CaptureInput private constructor(
     override fun close() {
         running.set(false)
         reader.interrupt()
-        reader.join()
+        var interrupted = false
         try {
+            while (reader.isAlive) {
+                try {
+                    reader.join()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
             if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
         } finally {
-            record.release()
+            try {
+                record.release()
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
         }
     }
 

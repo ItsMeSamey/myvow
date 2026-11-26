@@ -2,7 +2,6 @@ package app.smallthings.airbridge
 
 import android.content.Context
 import android.content.res.Configuration
-import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -17,6 +16,7 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnAttach
 import androidx.core.widget.doAfterTextChanged
 import smallthingz.ui.common.SegmentOption
 import smallthingz.ui.common.ToggleRow
@@ -46,6 +46,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         fun sendChanged(send: Boolean)
         fun receiveChanged(receive: Boolean)
         fun submit()
+        fun enableNotifications()
         fun copyAddress()
         fun copyKey()
     }
@@ -66,14 +67,19 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     )
 
     val root: FrameLayout = object : FrameLayout(activity), ReverbTextSurfaceScope {}
-    private val portField = field("UDP port", DEFAULT_PORT.toString(), InputType.TYPE_CLASS_NUMBER, 5)
+    private val portField = field(
+        "UDP port", DEFAULT_PORT.toString(), InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+    ).apply {
+        // Request the numeric keyboard without filtering pasted text before validation.
+        editor.setRawInputType(InputType.TYPE_CLASS_NUMBER)
+    }
     private val peerField = field(
         "Host address", "192.168.1.20:$DEFAULT_PORT",
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, 21,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
     )
     private val keyField = field(
         "Pairing key", "64-character key",
-        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, 80,
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
     ).apply {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             editor.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO
@@ -130,6 +136,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private val sentValue = text("—", TextRole.TITLE_LARGE)
     private val receivedValue = text("—", TextRole.TITLE_LARGE)
     private val rttValue = text("—", TextRole.TITLE_LARGE)
+    private val notifications = widgets.button("Enable session notifications", action = actions::enableNotifications)
     private val copyAddress = widgets.button("Copy address", action = actions::copyAddress)
     private val copyKey = widgets.button("Copy key", action = actions::copyKey)
     private val primary = NativeMaterialButtonView(
@@ -157,9 +164,11 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             }
         }
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
-        WindowCompat.getInsetsController(activity.window, root).apply {
-            isAppearanceLightStatusBars = !dark
-            isAppearanceLightNavigationBars = !dark
+        root.doOnAttach { view ->
+            WindowCompat.getInsetsController(activity.window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
         }
         root.isForceDarkAllowed = false
         activity.window.setBackgroundDrawable(ReverbDesign.windowBackdrop(colors))
@@ -223,6 +232,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         })
         appearance.groupSurfaces.settingsGroup.bindImmediately(directions, colors)
         setup.addItem(directions, GAP)
+        setup.addItem(notifications, SECTION_GAP)
     }
 
     private fun populateActive() {
@@ -247,6 +257,10 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         port.setText(portValue)
         peer.setText(peerValue)
         key.setText(keyValue)
+    }
+
+    fun showNotificationOption(show: Boolean) {
+        notifications.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     fun bindSetup(role: Role, source: AudioSource, send: Boolean, receive: Boolean) {
@@ -388,6 +402,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         sourceSelector.close()
         sendToggle.close()
         receiveToggle.close()
+        notifications.close()
         copyAddress.close()
         copyKey.close()
         primary.close()
@@ -397,14 +412,14 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         if (getText() != next) setText(next)
     }
 
-    private fun field(name: String, hint: String, input: Int, limit: Int) =
+    private fun field(name: String, hint: String, input: Int) =
         widgets.labeledInput(name, widgets.input()).apply labeled@{
             setPlaceholder(hint)
             editor.apply {
                 id = View.generateViewId()
                 setSingleLine()
                 inputType = input
-                filters = arrayOf(InputFilter.LengthFilter(limit))
+                filters = emptyArray()
                 imeOptions = EditorInfo.IME_ACTION_NEXT or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
                 isSaveEnabled = false
                 setFreezesText(false)

@@ -2,6 +2,7 @@ package app.smallthings.airbridge
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -11,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,7 +38,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        if (::form.isInitialized && form.pending != null) requestAudio()
+        if (::screen.isInitialized) updateNotificationOption()
     }
 
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -79,6 +81,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun submit() = onSubmit()
+            override fun enableNotifications() = requestNotifications()
             override fun copyAddress() {
                 BridgeRuntime.snapshot.endpoint?.let { copy("VOW address", it, false) }
             }
@@ -89,6 +92,7 @@ class MainActivity : ComponentActivity() {
         setContentView(screen.root)
         screen.setFields(form.port, form.peer, form.key)
         screen.bindSetup(form.role, form.source, form.send, form.receive)
+        updateNotificationOption()
         renderBridge(BridgeRuntime.snapshot)
     }
 
@@ -100,6 +104,7 @@ class MainActivity : ComponentActivity() {
     override fun onPostResume() {
         super.onPostResume()
         resumed = true
+        updateNotificationOption()
         startReadySession()
     }
 
@@ -142,14 +147,14 @@ class MainActivity : ComponentActivity() {
             screen.setError("Turn on sending, receiving, or both.")
             return
         }
-        val port = if (form.role == Role.HOST) form.port.trim().toIntOrNull() else DEFAULT_PORT
-        if (port == null || port !in 1..65535) {
+        val port = if (form.role == Role.HOST) parsePort(form.port.trim()) else DEFAULT_PORT
+        if (port == null) {
             screen.showPortError("Enter a port from 1 to 65535.")
             return
         }
         val peer = if (form.role == Role.JOIN) parsePeer(form.peer) else null
         if (form.role == Role.JOIN && peer == null) {
-            screen.showPeerError("Enter an IPv4 address and port, such as 192.168.1.20:$DEFAULT_PORT.")
+            screen.showPeerError("Enter an IPv4 address with an optional port from 1 to 65535.")
             return
         }
 
@@ -165,14 +170,31 @@ class MainActivity : ComponentActivity() {
         currentFocus?.clearFocus()
         renderBridge(state)
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !getPreferences(MODE_PRIVATE).getBoolean(NOTIFICATION_ASKED, false)
+        requestAudio()
+    }
+
+    private fun updateNotificationOption() {
+        screen.showNotificationOption(
+            Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED,
+        )
+    }
+
+    private fun requestNotifications() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (preferences.getBoolean(NOTIFICATION_ASKED, false) &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
         ) {
-            getPreferences(MODE_PRIVATE).edit().putBoolean(NOTIFICATION_ASKED, true).apply()
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val settings = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            try {
+                startActivity(settings)
+            } catch (_: ActivityNotFoundException) {
+                screen.setError("Android could not open notification settings.")
+            }
         } else {
-            requestAudio()
+            preferences.edit().putBoolean(NOTIFICATION_ASKED, true).apply()
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -248,12 +270,17 @@ class MainActivity : ComponentActivity() {
     private fun parsePeer(text: String): String? {
         val value = text.trim()
         val octets = value.substringBefore(':').split('.')
-        if (octets.size != 4 || octets.any { it.isEmpty() || it.any { digit -> digit !in '0'..'9' } }) return null
+        if (octets.size != 4 || octets.any { it.length !in 1..3 || it.any { digit -> digit !in '0'..'9' } }) return null
         val ip = octets.map { it.toIntOrNull() ?: return null }
         if (ip.any { it !in 0..255 } || ip[0] !in 1..223) return null
         val portText = value.substringAfter(':', DEFAULT_PORT.toString())
-        val port = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val port = parsePort(portText) ?: return null
         return "${ip.joinToString(".")}:$port"
+    }
+
+    private fun parsePort(text: String): Int? {
+        if (text.length !in 1..5 || text.any { it !in '0'..'9' }) return null
+        return text.toInt().takeIf { it in 1..65535 }
     }
 
     companion object {
