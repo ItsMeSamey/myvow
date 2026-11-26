@@ -1,0 +1,9 @@
+/target/
+/.dependencies/
+/artifacts/
+.gradle/
+.kotlin/
+.idea/
+**/build/
+**/.cxx/
+**/local.properties

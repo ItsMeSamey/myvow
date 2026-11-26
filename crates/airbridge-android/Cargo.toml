@@ -1,0 +1,13 @@
+[package]
+name = "airbridge-android"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+
+[lib]
+name = "airbridge_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+airbridge-core = { path = "../airbridge-core" }
+jni = { version = "0.21.1", default-features = false }

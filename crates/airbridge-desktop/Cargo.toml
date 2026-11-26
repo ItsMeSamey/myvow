@@ -1,0 +1,14 @@
+[package]
+name = "airbridge-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[dependencies]
+airbridge-core = { path = "../airbridge-core" }
+crossterm = "0.28"
+if-addrs = "0.13"
+libpulse-binding = "2.30.1"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+unicode-width = "0.2"
+zeroize = "1"

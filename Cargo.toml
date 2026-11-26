@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airbridge-core",
+    "crates/airbridge-desktop",
+    "crates/airbridge-android",
+]
