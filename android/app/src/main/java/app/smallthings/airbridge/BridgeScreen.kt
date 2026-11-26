@@ -25,10 +25,12 @@ import smallthingz.ui.reverb.ReverbApplicationWidgets
 import smallthingz.ui.reverb.ReverbBottomActionDock
 import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbEnvironment
+import smallthingz.ui.reverb.ReverbIcon
 import smallthingz.ui.reverb.ReverbProductIdentity
 import smallthingz.ui.reverb.ReverbTextSurface
 import smallthingz.ui.reverb.ReverbTextSurfaceScope
 import smallthingz.ui.reverb.ReverbTopBar
+import smallthingz.ui.reverb.ReverbTopBarActionContent
 import smallthingz.ui.reverb.ReverbTopBarCenterContent
 import smallthingz.ui.reverb.settings.ReverbLabeledSegmentedSelector
 import smallthingz.ui.text.NativeTypographyRole as TextRole
@@ -41,6 +43,8 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         fun sendChanged(send: Boolean)
         fun receiveChanged(receive: Boolean)
         fun submit()
+        fun cancelRequest()
+        fun disconnect()
         fun enableNotifications()
         fun chooseDevice(id: String)
         fun acceptOffer(id: String)
@@ -56,8 +60,6 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private val colors = environment.palette
     val root: FrameLayout = object : FrameLayout(activity), ReverbTextSurfaceScope {}
 
-    private val nearby = column()
-    private val audio = column()
     private val sourceControls = column()
     private val deviceStyle = appearance.buttons.tonal.let {
         it.copy(
@@ -87,10 +89,10 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private val connectionStatus = text("", TextRole.BODY_MEDIUM, colors.muted).apply {
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    private val notice = text("", TextRole.BODY_MEDIUM, colors.error).apply {
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        visibility = View.GONE
-    }
+    private val cancelRequest = widgets.button("Cancel request", action = actions::cancelRequest)
+    private val disconnect = widgets.button("Disconnect", action = actions::disconnect)
+    private val notice = errorNotice()
+    private val settingsNotice = errorNotice()
     private val sourceOptions = listOf(
         SegmentOption(AudioSource.PLAYBACK, "Device playback"),
         SegmentOption(AudioSource.MICROPHONE, "Microphone"),
@@ -104,13 +106,21 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private val sendToggle = ToggleRow(activity, sendState(DEFAULT_SEND), theme) { actions.sendChanged(it) }
     private val receiveToggle = ToggleRow(activity, receiveState(DEFAULT_RECEIVE), theme) { actions.receiveChanged(it) }
 
-    private val notifications = widgets.button("Enable session notifications", action = actions::enableNotifications)
+    private val notifications = widgets.button("Enable notifications", action = actions::enableNotifications)
     private val primary = NativeMaterialButtonView(
         activity, ReverbBottomActionDock.buttonStyle(environment.theme),
         environment.textDensity, environment.sharedFontResolver, onClick = actions::submit,
     )
     private val dock = ReverbBottomActionDock(activity, environment.theme, primary)
     private val toolbar = ReverbTopBar(activity, environment.theme, root)
+    private val settingsToolbar = ReverbTopBar(activity, environment.theme, root)
+    private val settingsAction = ReverbTopBarActionContent(ReverbIcon.Settings, "Settings", ::openSettings)
+    private val backAction = ReverbTopBarActionContent(ReverbIcon.Back, "Back", { closeSettings() })
+    private val homeContent = contentColumn()
+    private val settingsContent = contentColumn()
+    private val home = column()
+    private val settings = column()
+    private var homeFocus: View? = null
     private val appName = activity.getString(R.string.app_name)
     private val product = ReverbTopBarCenterContent.Product(
         ReverbProductIdentity.Launcher(R.mipmap.ic_launcher, circularOutline = true),
@@ -120,7 +130,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     }
 
     private var discovery = DiscoveryUi()
-    private var discoveryLoading = true
+    private var discoveryLoading = false
     private val finishDiscoveryLoading = Runnable {
         discoveryLoading = false
         updateDiscovery()
@@ -145,69 +155,118 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         root.isForceDarkAllowed = false
         activity.window.setBackgroundDrawable(ReverbDesign.windowBackdrop(colors))
         appearance.backdrops.attachPage(root, colors) { ReverbTextSurface.invalidate(root) }
-        toolbar.bind(environment.theme, center = product)
-
-        populateSetup()
+        bindToolbars(0)
+        populateHome()
+        populateSettings()
+        layoutPage(home, toolbar, homeContent)
+        home.addView(FrameLayout(activity).apply {
+            addView(NarrowColumn(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(GUTTER), 0, dp(GUTTER), 0)
+                addItem(dock, 0)
+            }, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER_HORIZONTAL))
+        }, LinearLayout.LayoutParams(MATCH, WRAP))
+        layoutPage(settings, settingsToolbar, settingsContent)
+        settings.visibility = View.GONE
+        root.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(settings, FrameLayout.LayoutParams(MATCH, MATCH))
+        updateNotice()
+        updateNotificationVisibility()
         updateDiscovery()
         bindAudio()
-        render(lastState, lastPending)
-        val connection = column().apply {
-            addItem(connectionStatus, 0)
-            addItem(notice, 0)
-            addItem(dock, GAP)
-        }
-        val content = NarrowColumn(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            isFocusableInTouchMode = true
-            setPadding(dp(GUTTER), dp(SECTION_GAP), dp(GUTTER), 0)
-            addItem(nearby, 0)
-            addItem(audio, 0)
-            addItem(notifications, SECTION_GAP)
-            addView(View(activity), LinearLayout.LayoutParams(MATCH, 0, 1f))
-            addItem(connection, SECTION_GAP)
-        }
-        val scroll = ScrollView(activity).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            addView(content, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        }
-        root.addView(column().apply {
-            addItem(toolbar, 0)
-            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
-        }, FrameLayout.LayoutParams(MATCH, MATCH))
+        bindConnection()
+        bindListener()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val bottom = maxOf(bars.bottom, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
             view.setPadding(bars.left, 0, bars.right, 0)
-            toolbar.bind(environment.theme, center = product, insets = NativeTopBarInsets(0, bars.top, 0))
-            dock.applySafeInsets(Insets.of(0, 0, 0, bars.bottom))
+            bindToolbars(bars.top)
+            dock.applySafeInsets(Insets.of(0, 0, 0, bottom))
+            settingsContent.setPadding(dp(GUTTER), dp(SECTION_GAP), dp(GUTTER), bottom + dp(SECTION_GAP))
             insets
         }
-        content.requestFocus()
-        root.postDelayed(finishDiscoveryLoading, 1_500)
+        homeContent.requestFocus()
     }
 
-    private fun populateSetup() {
-        nearby.addItem(section("Nearby devices"), 0)
-        nearby.addItem(nearbyStatus, GAP)
-        nearby.addItem(discoveryError, GAP)
-        nearby.addItem(incoming, GAP)
-        nearby.addItem(nearbyRows, GAP)
+    private fun bindToolbars(top: Int) {
+        val insets = NativeTopBarInsets(0, top, 0)
+        toolbar.bind(environment.theme, center = product, end = settingsAction, insets = insets)
+        settingsToolbar.bind(environment.theme, start = backAction, center = product, insets = insets)
+    }
+
+    private fun openSettings() {
+        homeFocus = home.findFocus()
+        home.visibility = View.GONE
+        settings.visibility = View.VISIBLE
+        settingsContent.requestFocus()
+    }
+
+    fun closeSettings(): Boolean {
+        if (settings.visibility != View.VISIBLE) return false
+        settings.visibility = View.GONE
+        home.visibility = View.VISIBLE
+        if (homeFocus?.requestFocus() != true) homeContent.requestFocus()
+        homeFocus = null
+        return true
+    }
+
+    private fun populateHome() {
+        ViewCompat.setAccessibilityPaneTitle(home, appName)
         incoming.addItem(incomingMessage, 0)
         incoming.addItem(widgets.actionPair(accept, decline), GAP)
-        nearby.setPadding(0, 0, 0, dp(SECTION_GAP))
+        val nearby = column().apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            addItem(nearbyStatus, 0)
+            addItem(discoveryError, 0)
+            addItem(incoming, 0)
+            addItem(connectionStatus, 0)
+            addItem(cancelRequest, GAP)
+            addItem(disconnect, GAP)
+            addItem(nearbyRows, 0)
+        }
+        homeContent.addItem(section("Nearby devices"), 0)
+        homeContent.addItem(group(nearby), GAP)
+        homeContent.addItem(notice, GAP)
+        homeContent.setPadding(dp(GUTTER), dp(SECTION_GAP), dp(GUTTER), dp(SECTION_GAP))
+    }
 
-        audio.addItem(section("Audio direction"), 0)
-        val directions = appearance.groupSurfaces.settingsGroup.create(activity)
-        directions.addRow(sendToggle.view, NativeGroupLayout.LayoutParams(MATCH, WRAP))
+    private fun populateSettings() {
+        ViewCompat.setAccessibilityPaneTitle(settings, "Settings")
+        settingsContent.addItem(section("Settings"), 0)
+        settingsContent.addItem(section("Audio direction", TextRole.TITLE_MEDIUM), SECTION_GAP)
+        val directions = group(sendToggle.view)
         directions.addRow(receiveToggle.view, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply {
             dividerTop = true
         })
-        sourceControls.setPadding(dp(12), 0, dp(12), dp(GAP))
+        settingsContent.addItem(directions, GAP)
+        sourceControls.setPadding(dp(12), dp(GAP), dp(12), dp(GAP))
         sourceControls.addItem(sourceSelector, 0)
-        directions.addRow(sourceControls, NativeGroupLayout.LayoutParams(MATCH, WRAP))
-        appearance.groupSurfaces.settingsGroup.bindImmediately(directions, colors)
-        audio.addItem(directions, GAP)
+        settingsContent.addItem(group(sourceControls), SECTION_GAP)
+        settingsContent.addItem(notifications, SECTION_GAP)
+        settingsContent.addItem(settingsNotice, GAP)
+    }
+
+    private fun group(first: View): NativeGroupLayout = appearance.groupSurfaces.settingsGroup.let { recipe ->
+        recipe.create(activity).apply {
+            addRow(first, NativeGroupLayout.LayoutParams(MATCH, WRAP))
+            recipe.bindImmediately(this, colors)
+        }
+    }
+
+    private fun contentColumn() = NarrowColumn(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        isFocusableInTouchMode = true
+        setPadding(dp(GUTTER), dp(SECTION_GAP), dp(GUTTER), 0)
+    }
+
+    private fun layoutPage(page: LinearLayout, topBar: ReverbTopBar, content: LinearLayout) {
+        val scroll = ScrollView(activity).apply {
+            isFillViewport = true
+            addView(content, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        }
+        page.addItem(topBar, 0)
+        page.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
     }
 
     fun bindDiscovery(state: DiscoveryUi) {
@@ -252,10 +311,15 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
 
     private fun updateDiscovery() {
         val offer = discovery.incoming
-        nearbyRows.visibility = if (discovery.devices.isEmpty()) View.GONE else View.VISIBLE
+        val listening = lastState.listener == ListenerPhase.LISTENING
+        val showRows = discovery.devices.isNotEmpty() && listening && !lastState.running && !lastPending
+        nearbyRows.visibility = if (showRows) View.VISIBLE else View.GONE
         val error = discovery.error.orEmpty()
         val status = when {
-            discovery.devices.isNotEmpty() || error.isNotBlank() -> ""
+            showRows || error.isNotBlank() || discovery.hasPendingOffer || lastState.running || lastPending -> ""
+            lastState.listener == ListenerPhase.STOPPED -> "Start listening to find nearby devices"
+            lastState.listener == ListenerPhase.STARTING -> "Starting discovery…"
+            lastState.listener == ListenerPhase.STOPPING -> "Stopping discovery…"
             discoveryLoading -> "Finding devices…"
             else -> "No nearby devices"
         }
@@ -264,17 +328,14 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         discoveryError.updateText(error)
         discoveryError.visibility = if (error.isBlank()) View.GONE else View.VISIBLE
         incomingMessage.updateText(offer?.let { "${it.deviceName} wants to connect" }.orEmpty())
-        incoming.visibility = if (offer == null) View.GONE else View.VISIBLE
+        incoming.visibility = if (offer != null && listening && !lastPending && !lastState.running) View.VISIBLE else View.GONE
         val canChoose = !discovery.hasPendingOffer
         val byName = discovery.devices.groupBy { it.name }
         for (device in discovery.devices) {
             val button = deviceButtons.getValue(device.id)
-            val selected = device.id == discovery.selectedId
             val peers = byName.getValue(device.name)
             val label = if (peers.size == 1) device.name else "${device.name} (${peers.indexOf(device) + 1})"
-            button.isSelected = selected
-            ViewCompat.setStateDescription(button, if (selected) "Selected" else null)
-            widgets.bindButton(button, canChoose, primary = selected, label = label)
+            widgets.bindButton(button, canChoose, label = label)
         }
     }
 
@@ -284,7 +345,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     }
 
     private fun updateNotificationVisibility() {
-        notifications.visibility = if (notificationsAvailable && lastState.phase == Phase.CONNECTED) View.VISIBLE
+        notifications.visibility = if (notificationsAvailable && lastState.listener == ListenerPhase.LISTENING) View.VISIBLE
         else View.GONE
     }
 
@@ -319,9 +380,17 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     fun render(state: BridgeSnapshot, pending: Boolean) {
         val audioChanged = lastState.phase != state.phase || lastState.plan != state.plan ||
             lastState.routePending != state.routePending || lastPending != pending
+        val discoveryVisibilityChanged = lastState.running != state.running || lastPending != pending
+        val listenerChanged = lastState.listener != state.listener
         lastState = state
         lastPending = pending
-        nearby.visibility = if (state.running || pending) View.GONE else View.VISIBLE
+        if (listenerChanged) {
+            root.removeCallbacks(finishDiscoveryLoading)
+            discoveryLoading = state.listener == ListenerPhase.LISTENING && discovery.devices.isEmpty()
+            if (discoveryLoading) root.postDelayed(finishDiscoveryLoading, 1_500)
+            bindListener()
+        }
+        if (discoveryVisibilityChanged || listenerChanged) updateDiscovery()
         if (audioChanged) bindAudio()
         updateNotificationVisibility()
         updateNotice()
@@ -335,19 +404,21 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
 
     private fun updateNotice() {
         val copy = if (lastPending) null else formError ?: lastState.error
-        notice.updateText(copy.orEmpty())
-        notice.visibility = if (copy.isNullOrBlank()) View.GONE else View.VISIBLE
+        for (view in listOf(notice, settingsNotice)) {
+            view.updateText(copy.orEmpty())
+            view.visibility = if (copy.isNullOrBlank()) View.GONE else View.VISIBLE
+        }
     }
 
     private fun bindConnection() {
         val state = lastState
-        val pending = lastPending
-        val selected = discovery.devices.firstOrNull { it.id == discovery.selectedId }
         val status = when {
-            pending -> ""
+            lastPending -> "Waiting for permission…"
             state.running -> listOfNotNull(
                 state.plan?.peerName?.takeIf { it.isNotBlank() },
                 when {
+                    state.phase == Phase.STARTING -> "Connecting…"
+                    state.phase == Phase.STOPPING -> "Disconnecting…"
                     state.routePending -> "Updating audio…"
                     state.phase == Phase.WAITING -> "Waiting for peer"
                     state.phase == Phase.CONNECTED && state.waitingForAudio -> "Waiting for audio"
@@ -355,30 +426,37 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
                     else -> null
                 },
             ).joinToString(" · ")
-            discovery.connectingName != null -> discovery.connectingName.orEmpty()
+            discovery.connectingName != null -> "Connecting to ${discovery.connectingName}…"
             discovery.outgoingName != null -> "Waiting for ${discovery.outgoingName}"
-            discovery.incoming != null -> ""
             else -> ""
         }
         connectionStatus.updateText(status)
         connectionStatus.visibility = if (status.isBlank()) View.GONE else View.VISIBLE
-        val label = when {
-            pending -> "Waiting for permission"
-            state.phase == Phase.STARTING -> "Opening link"
-            state.phase == Phase.STOPPING -> "Disconnecting"
-            state.running -> "Disconnect"
-            discovery.connectingName != null -> "Connecting…"
-            discovery.outgoingName != null -> "Cancel request"
-            else -> "Connect"
+        cancelRequest.visibility = if (!state.running && !lastPending && discovery.outgoingName != null &&
+            discovery.connectingName == null) View.VISIBLE else View.GONE
+        disconnect.visibility = if (state.running) View.VISIBLE else View.GONE
+        widgets.bindButton(disconnect, !lastPending && (state.phase == Phase.WAITING || state.phase == Phase.CONNECTED))
+    }
+
+    private val BridgeSnapshot.listenerChanging: Boolean
+        get() = listener == ListenerPhase.STARTING || listener == ListenerPhase.STOPPING
+
+    private fun bindListener() {
+        val state = lastState
+        val label = when (state.listener) {
+            ListenerPhase.STOPPED -> "Start"
+            ListenerPhase.STARTING -> "Starting…"
+            ListenerPhase.LISTENING -> "Stop"
+            ListenerPhase.STOPPING -> "Stopping…"
         }
+        val listening = state.listener == ListenerPhase.LISTENING
         primary.bind(
             label,
-            !pending && discovery.connectingName == null && state.phase != Phase.STARTING && state.phase != Phase.STOPPING &&
-                (state.running || discovery.outgoingName != null ||
-                    (discovery.incoming == null && selected != null)),
-            if (state.running) colors.buttonPalette.copy(accent = colors.raised, onAccent = colors.ink)
+            !state.listenerChanging,
+            if (listening) colors.buttonPalette.copy(accent = colors.raised, onAccent = colors.ink)
             else colors.buttonPalette,
         )
+        ViewCompat.setStateDescription(primary, if (listening) "Listening" else null)
     }
 
     override fun close() {
@@ -388,6 +466,8 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         sendToggle.close()
         receiveToggle.close()
         notifications.close()
+        cancelRequest.close()
+        disconnect.close()
         accept.close()
         decline.close()
         primary.close()
@@ -397,7 +477,12 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         if (getText() != next) setText(next)
     }
 
-    private fun section(value: String) = text(value, TextRole.TITLE_LARGE).apply {
+    private fun errorNotice() = text("", TextRole.BODY_MEDIUM, colors.error).apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = View.GONE
+    }
+
+    private fun section(value: String, role: TextRole = TextRole.TITLE_LARGE) = text(value, role).apply {
         isAccessibilityHeading = true
     }
 

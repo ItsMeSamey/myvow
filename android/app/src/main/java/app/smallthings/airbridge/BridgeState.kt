@@ -13,6 +13,8 @@ internal const val DEFAULT_RECEIVE = true
 internal enum class AudioSource { MICROPHONE, PLAYBACK }
 internal enum class Phase { IDLE, STARTING, WAITING, CONNECTED, STOPPING, ERROR }
 
+internal enum class ListenerPhase { STOPPED, STARTING, LISTENING, STOPPING }
+
 internal data class SessionPlan(
     val source: AudioSource?,
     val receive: Boolean,
@@ -38,6 +40,7 @@ internal data class BridgeSnapshot(
     val waitingForAudio: Boolean = false,
     val routePending: Boolean = false,
     val error: String? = null,
+    val listener: ListenerPhase = ListenerPhase.STOPPED,
 ) {
     val running: Boolean
         get() = phase == Phase.STARTING || phase == Phase.WAITING ||
@@ -48,10 +51,24 @@ internal data class BridgeSnapshot(
 internal object BridgeRuntime {
     var pending: StartRequest? = null
     var changeRoute: ((RouteChange) -> Unit)? = null
+    var discovery: DiscoveryController? = null
+    var incoming: DiscoveryController.Event? = null
     var snapshot = BridgeSnapshot()
         private set
 
     private val listeners = mutableSetOf<(BridgeSnapshot) -> Unit>()
+    private val discoveryEvents = ArrayDeque<DiscoveryController.Event>()
+
+    fun queueDiscoveryEvent(event: DiscoveryController.Event) {
+        if (discoveryEvents.size == 32) {
+            val dropped = discoveryEvents.removeFirst()
+            if (dropped.reservation.isNotEmpty()) NativeBridge.discardDiscovered(dropped.reservation)
+        }
+        discoveryEvents.addLast(event)
+    }
+
+    fun clearDiscoveryEvents(): List<DiscoveryController.Event> =
+        discoveryEvents.toList().also { discoveryEvents.clear() }
 
     fun observe(listener: (BridgeSnapshot) -> Unit) {
         listeners.add(listener)
@@ -74,7 +91,6 @@ internal data class IncomingOffer(val id: String, val deviceName: String)
 
 internal data class DiscoveryUi(
     val devices: List<NearbyDevice> = emptyList(),
-    val selectedId: String? = null,
     val incoming: IncomingOffer? = null,
     val outgoingName: String? = null,
     val connectingName: String? = null,

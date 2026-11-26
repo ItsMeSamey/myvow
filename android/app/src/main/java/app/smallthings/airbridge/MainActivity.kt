@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.IOException
 
@@ -34,13 +35,12 @@ class MainActivity : ComponentActivity() {
         var offerId = incomingId
     }
 
-    private class Form(val discovery: DiscoveryController) {
+    private class Form {
         var send = DEFAULT_SEND
         var receive = DEFAULT_RECEIVE
         var source = AudioSource.PLAYBACK
-        var selectedId: String? = null
+        var discovery: DiscoveryController? = null
         var devices = emptyList<NearbyDevice>()
-        val incoming = linkedMapOf<String, NearbyDevice>()
         var attempt: Attempt? = null
         var routeConsent: Consent? = null
         var error: String? = null
@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var form: Form
     private lateinit var screen: BridgeScreen
     private var resumed = false
+    private var pollingDiscovery = false
     private var renderedSnapshot: BridgeSnapshot? = null
     private var renderedPending = false
     private var renderedControls: Controls? = null
@@ -58,12 +59,15 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val discoveryPoll = object : Runnable {
         override fun run() {
-            if (!resumed) return
+            if (!pollingDiscovery) return
             refreshDiscovery()
-            main.postDelayed(this, if (form.discovery.isOpen) 350 else 2_000)
+            if (pollingDiscovery) main.postDelayed(this, 350)
         }
     }
-    private val renderBridge: (BridgeSnapshot) -> Unit = { render() }
+    private val renderBridge: (BridgeSnapshot) -> Unit = {
+        render()
+        updateDiscoveryPolling()
+    }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (::screen.isInitialized) updateNotificationOption()
@@ -95,13 +99,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        form = lastCustomNonConfigurationInstance as? Form ?: Form(DiscoveryController(applicationContext))
+        form = lastCustomNonConfigurationInstance as? Form ?: Form().apply {
+            val preferences = getPreferences(MODE_PRIVATE)
+            send = preferences.getBoolean(SEND_AUDIO, DEFAULT_SEND)
+            receive = preferences.getBoolean(RECEIVE_AUDIO, DEFAULT_RECEIVE)
+            val savedSource = preferences.getString(AUDIO_SOURCE, null)
+            source = AudioSource.entries.firstOrNull { it.name == savedSource } ?: AudioSource.PLAYBACK
+        }
         screen = BridgeScreen(this, object : BridgeScreen.Actions {
             override fun selectSource(source: AudioSource) {
                 if (form.attempt != null || form.routeConsent != null ||
                     BridgeRuntime.snapshot.routePending || BridgeRuntime.snapshot.plan?.source != null
                 ) return
                 form.source = source
+                saveAudioSettings()
                 bindSetup()
             }
 
@@ -110,30 +121,46 @@ class MainActivity : ComponentActivity() {
             override fun receiveChanged(receive: Boolean) = changeReceive(receive)
 
             override fun submit() = onSubmit()
+            override fun cancelRequest() = abort(allowCompletion = true)
+            override fun disconnect() {
+                sendServiceAction(BridgeService.ACTION_DISCONNECT, "Could not disconnect.")
+            }
             override fun enableNotifications() = requestNotifications()
             override fun chooseDevice(id: String) {
-                if (form.attempt == null && form.devices.any { it.id == id }) {
-                    form.selectedId = id
-                    form.error = null
-                    render()
-                }
+                if (BridgeRuntime.incoming != null) return
+                val device = form.devices.firstOrNull { it.id == id } ?: return
+                begin(device, null)
             }
 
             override fun acceptOffer(id: String) {
-                val device = form.incoming[id] ?: return
-                begin(device, id)
+                val offer = BridgeRuntime.incoming?.takeIf { it.id == id } ?: return
+                begin(offer.device, id)
             }
 
             override fun declineOffer(id: String) {
                 if (form.attempt?.incomingId == id) {
                     abort()
-                } else if (form.incoming.remove(id) != null) {
-                    discoveryAction("Could not decline the offer.") { form.discovery.decline(id) }
+                } else if (BridgeRuntime.incoming?.id == id) {
+                    val discovery = form.discovery ?: return
+                    if (discoveryAction("Could not decline the offer.") { discovery.decline(id) }) {
+                        BridgeRuntime.incoming = null
+                    }
                     render()
                 }
             }
         })
         setContentView(screen.root)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (screen.closeSettings()) return
+                isEnabled = false
+                try {
+                    onBackPressedDispatcher.onBackPressed()
+                } finally {
+                    isEnabled = true
+                }
+            }
+        })
         updateNotificationOption()
         render()
     }
@@ -147,13 +174,13 @@ class MainActivity : ComponentActivity() {
         super.onPostResume()
         resumed = true
         updateNotificationOption()
-        discoveryPoll.run()
+        updateDiscoveryPolling()
         advanceConsent()
     }
 
     override fun onPause() {
         resumed = false
-        main.removeCallbacks(discoveryPoll)
+        updateDiscoveryPolling()
         super.onPause()
     }
 
@@ -165,7 +192,6 @@ class MainActivity : ComponentActivity() {
         ) {
             abort()
             form.routeConsent = null
-            closeDiscovery()
         }
         super.onStop()
     }
@@ -173,17 +199,19 @@ class MainActivity : ComponentActivity() {
     override fun onRetainCustomNonConfigurationInstance(): Any = form
 
     override fun onDestroy() {
-        if (!isChangingConfigurations) closeDiscovery()
         screen.close()
         super.onDestroy()
     }
 
+    private fun updateDiscoveryPolling() {
+        val next = resumed && BridgeRuntime.snapshot.listener == ListenerPhase.LISTENING
+        if (pollingDiscovery == next) return
+        pollingDiscovery = next
+        if (next) main.post(discoveryPoll) else main.removeCallbacks(discoveryPoll)
+    }
+
     private fun bindSetup() {
         val snapshot = BridgeRuntime.snapshot
-        snapshot.plan?.let {
-            form.send = it.source != null
-            form.receive = it.receive
-        }
         val enabled = form.attempt == null && form.routeConsent == null && !snapshot.routePending &&
             (snapshot.phase == Phase.WAITING || snapshot.phase == Phase.CONNECTED || !snapshot.running)
         val controls = Controls(form.source, form.send, form.receive, enabled)
@@ -193,6 +221,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun render() {
+        syncDiscovery()
         val attempt = form.attempt
         bindSetup()
         val pending = attempt != null && attempt.step != Step.EXCHANGING
@@ -202,12 +231,11 @@ class MainActivity : ComponentActivity() {
             renderedSnapshot = snapshot
             renderedPending = pending
         }
-        val incoming = form.incoming.entries.firstOrNull().takeIf { attempt == null }
+        val incoming = BridgeRuntime.incoming.takeIf { attempt == null && snapshot.listener == ListenerPhase.LISTENING }
         screen.bindDiscovery(
             DiscoveryUi(
                 devices = form.devices,
-                selectedId = form.selectedId,
-                incoming = incoming?.let { IncomingOffer(it.key, it.value.name) },
+                incoming = incoming?.let { IncomingOffer(it.id, it.device.name) },
                 outgoingName = attempt?.takeIf { it.step == Step.EXCHANGING && it.incomingId == null }?.device?.name,
                 connectingName = attempt?.takeIf { it.step == Step.EXCHANGING && it.incomingId != null }?.device?.name,
                 error = form.error,
@@ -216,23 +244,39 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onSubmit() {
+        if (!resumed) return
         val state = BridgeRuntime.snapshot
-        if (state.phase == Phase.WAITING || state.phase == Phase.CONNECTED) {
-            startService(Intent(this, BridgeService::class.java).setAction(BridgeService.ACTION_STOP))
-            return
+        when (state.listener) {
+            ListenerPhase.STOPPED -> {
+                BridgeRuntime.publish(BridgeSnapshot(listener = ListenerPhase.STARTING))
+                try {
+                    startForegroundService(Intent(this, BridgeService::class.java).setAction(BridgeService.ACTION_LISTEN))
+                } catch (_: RuntimeException) {
+                    BridgeRuntime.publish(BridgeSnapshot(error = "Could not start listening."))
+                }
+            }
+            ListenerPhase.LISTENING -> {
+                BridgeRuntime.publish(state.copy(listener = ListenerPhase.STOPPING))
+                if (!sendServiceAction(BridgeService.ACTION_STOP, "Could not stop listening.")) {
+                    BridgeRuntime.publish(state)
+                }
+            }
+            ListenerPhase.STARTING, ListenerPhase.STOPPING -> Unit
         }
-        if (state.running) return
-        if (form.attempt != null) {
-            if (form.attempt?.step == Step.EXCHANGING) abort(allowCompletion = true)
-            return
-        }
-        val device = form.devices.firstOrNull { it.id == form.selectedId } ?: return
-        begin(device, null)
+    }
+
+    private fun sendServiceAction(action: String, error: String): Boolean = try {
+        startService(Intent(this, BridgeService::class.java).setAction(action))
+        true
+    } catch (_: RuntimeException) {
+        screen.setError(error)
+        false
     }
 
     private fun begin(device: NearbyDevice, incomingId: String?) {
-        if (!resumed || BridgeRuntime.snapshot.running || form.attempt != null) return
-        if (!form.discovery.isOpen) return
+        val state = BridgeRuntime.snapshot
+        if (!resumed || state.listener != ListenerPhase.LISTENING || state.running || form.attempt != null) return
+        if (form.discovery?.isOpen != true) return
         form.attempt = Attempt(device, incomingId, form.source.takeIf { form.send }, form.receive)
         form.error = null
         screen.setError(null)
@@ -246,6 +290,7 @@ class MainActivity : ComponentActivity() {
         screen.setError(null)
         if (!state.running) {
             form.send = enabled
+            saveAudioSettings()
             bindSetup()
         } else if (enabled && state.plan?.source == null) {
             val owner = BridgeRuntime.changeRoute ?: return
@@ -253,6 +298,8 @@ class MainActivity : ComponentActivity() {
             render()
             advanceConsent()
         } else if (!enabled) {
+            form.send = false
+            saveAudioSettings()
             BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null))
         }
     }
@@ -260,10 +307,11 @@ class MainActivity : ComponentActivity() {
     private fun changeReceive(enabled: Boolean) {
         if (!resumed || renderedControls?.enabled != true) return
         screen.setError(null)
+        form.receive = enabled
+        saveAudioSettings()
         if (BridgeRuntime.snapshot.running) {
             BridgeRuntime.changeRoute?.invoke(RouteChange.Receive(enabled))
         } else {
-            form.receive = enabled
             bindSetup()
         }
     }
@@ -315,18 +363,22 @@ class MainActivity : ComponentActivity() {
 
         if (owner != null) {
             form.routeConsent = null
+            form.send = true
+            saveAudioSettings()
             owner(RouteChange.Send(consent.source, consent.grant))
             render()
             return
         }
         val attempt = form.attempt ?: return
+        val discovery = form.discovery ?: return
+        if (BridgeRuntime.snapshot.listener != ListenerPhase.LISTENING) return
         if (discoveryAction("The offer could not be completed. Try connecting again.") {
                 val incomingId = attempt.incomingId
                 if (incomingId == null) {
-                    attempt.offerId = form.discovery.offer(attempt.device)
+                    attempt.offerId = discovery.offer(attempt.device)
                 } else {
-                    form.discovery.accept(incomingId)
-                    form.incoming.remove(incomingId)
+                    discovery.accept(incomingId)
+                    if (BridgeRuntime.incoming?.id == incomingId) BridgeRuntime.incoming = null
                 }
                 consent.step = Step.EXCHANGING
             }
@@ -338,24 +390,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshDiscovery() {
-        if (BridgeRuntime.snapshot.running) {
-            if (form.discovery.isOpen) {
-                closeDiscovery()
-                render()
-            }
-            return
-        }
-        val success = discoveryAction("Nearby discovery is unavailable. Check your Wi-Fi connection.") {
-            val wasOpen = form.discovery.isOpen
-            form.discovery.open()
-            if (!wasOpen) form.error = null
-            form.devices = form.discovery.devices().sortedWith(compareBy(NearbyDevice::name, NearbyDevice::id))
-            if (form.devices.none { it.id == form.selectedId }) form.selectedId = null
-            for (event in form.discovery.poll()) handleDiscoveryEvent(event)
-        }
-        if (!success) {
-            form.attempt = null
-            closeDiscovery()
+        syncDiscovery()
+        val discovery = form.discovery ?: return
+        if (BridgeRuntime.snapshot.listener != ListenerPhase.LISTENING) return
+        discoveryAction("Nearby discovery is unavailable.") {
+            form.devices = discovery.devices()
+            for (event in BridgeRuntime.clearDiscoveryEvents()) handleDiscoveryEvent(event)
         }
         render()
     }
@@ -363,15 +403,6 @@ class MainActivity : ComponentActivity() {
     private fun handleDiscoveryEvent(event: DiscoveryController.Event) {
         val attempt = form.attempt
         when (event.kind) {
-            "incoming" -> {
-                if (attempt != null || BridgeRuntime.snapshot.running) {
-                    if (attempt?.offerId != event.id) {
-                        discoveryAction("Could not decline another incoming offer.") { form.discovery.decline(event.id) }
-                    }
-                } else {
-                    form.incoming[event.id] = event.device
-                }
-            }
             "connected" -> {
                 if (attempt?.offerId == event.id && attempt.step == Step.EXCHANGING) {
                     startSession(attempt, event)
@@ -380,9 +411,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             "declined", "expired", "failed" -> {
-                val visibleIncoming = attempt == null && form.incoming.keys.firstOrNull() == event.id
-                form.incoming.remove(event.id)
-                if (attempt?.offerId == event.id || visibleIncoming) {
+                if (attempt?.offerId == event.id) {
                     form.attempt = null
                     form.error = when (event.kind) {
                         "declined" -> "The connection offer was declined."
@@ -398,10 +427,11 @@ class MainActivity : ComponentActivity() {
         val attempt = form.attempt ?: return
         form.error = null
         val id = attempt.offerId
-        if (id != null && form.discovery.isOpen) {
+        val discovery = form.discovery
+        if (id != null && discovery?.isOpen == true) {
             val ended = discoveryAction("The offer is already completing.") {
-                if (attempt.incomingId != null && attempt.step != Step.EXCHANGING) form.discovery.decline(id)
-                else form.discovery.cancel(id)
+                if (attempt.incomingId != null && attempt.step != Step.EXCHANGING) discovery.decline(id)
+                else discovery.cancel(id)
             }
             if (!ended && allowCompletion) {
                 render()
@@ -409,15 +439,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         form.attempt = null
-        if (id != null) form.incoming.remove(id)
+        if (id != null && BridgeRuntime.incoming?.id == id) BridgeRuntime.incoming = null
         if (message != null) form.error = message
         render()
     }
 
-    private fun closeDiscovery() {
-        discoveryAction("Could not stop nearby discovery.") { form.discovery.close() }
-        form.incoming.clear()
+    private fun syncDiscovery() {
+        val discovery = BridgeRuntime.discovery
+        if (form.discovery === discovery) return
+        form.discovery = discovery
         form.devices = emptyList()
+        form.attempt = null
+        form.error = null
     }
 
     private inline fun discoveryAction(message: String, action: () -> Unit): Boolean {
@@ -437,7 +470,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession(attempt: Attempt, event: DiscoveryController.Event) {
-        if (!resumed || event.reservation.isEmpty()) {
+        val state = BridgeRuntime.snapshot
+        if (!resumed || state.listener != ListenerPhase.LISTENING || event.reservation.isEmpty()) {
             discardReservation(event.reservation)
             abort("Could not open the audio link.")
             return
@@ -445,13 +479,13 @@ class MainActivity : ComponentActivity() {
         val plan = SessionPlan(attempt.source, attempt.receive, event.device.name)
         form.attempt = null
         BridgeRuntime.pending = StartRequest(plan, event.reservation, attempt.consent.grant)
-        BridgeRuntime.publish(BridgeSnapshot(Phase.STARTING, plan))
+        BridgeRuntime.publish(BridgeSnapshot(Phase.STARTING, plan, listener = state.listener))
         try {
-            startForegroundService(Intent(this, BridgeService::class.java).setAction(BridgeService.ACTION_START))
+            startService(Intent(this, BridgeService::class.java).setAction(BridgeService.ACTION_START))
         } catch (_: RuntimeException) {
             BridgeRuntime.pending = null
             discardReservation(event.reservation)
-            BridgeRuntime.publish(BridgeSnapshot(Phase.ERROR, error = "Android could not launch the audio session. Keep the app open and try again."))
+            BridgeRuntime.publish(BridgeSnapshot(Phase.ERROR, error = "Could not start the audio link.", listener = state.listener))
         }
     }
 
@@ -466,6 +500,14 @@ class MainActivity : ComponentActivity() {
             Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED,
         )
+    }
+
+    private fun saveAudioSettings() {
+        getPreferences(MODE_PRIVATE).edit()
+            .putString(AUDIO_SOURCE, form.source.name)
+            .putBoolean(SEND_AUDIO, form.send)
+            .putBoolean(RECEIVE_AUDIO, form.receive)
+            .apply()
     }
 
     private fun requestNotifications() {
@@ -488,5 +530,8 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val NOTIFICATION_ASKED = "notification_asked"
+        private const val AUDIO_SOURCE = "audio_source"
+        private const val SEND_AUDIO = "send_audio"
+        private const val RECEIVE_AUDIO = "receive_audio"
     }
 }

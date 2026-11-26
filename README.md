@@ -4,10 +4,10 @@ Live audio between a Linux desktop and an Android phone on the same Wi-Fi networ
 
 ## Connect two devices
 
-1. Open VoiceOver Wi-Fi on both devices and keep the **Connect** screens open. Both devices need a trusted local network with IPv4 reachability and mDNS multicast. Guest networks with client isolation can block discovery or the connection.
-2. Set the audio direction. For desktop **Send**, enable Android **Play peer audio**. For desktop **Receive**, enable Android **Send local audio**. For desktop **Duplex**, enable both Android switches, use headphones on both devices, and confirm headphones on desktop.
+1. Open VoiceOver Wi-Fi on both devices. On Android, tap **Start** to listen for nearby connections. The desktop starts listening when it opens. Both devices need a trusted local network with IPv4 reachability and mDNS multicast. Guest networks with client isolation can block discovery or the connection.
+2. Set the audio direction. On Android, open **Settings** in the top-right corner. For desktop **Send**, enable Android **Play peer audio**. For desktop **Receive**, enable Android **Send local audio**. For desktop **Duplex**, enable both Android switches, use headphones on both devices, and confirm headphones on desktop.
 3. To send the desktop output mix, select **Desktop** and the monitor for the output your app uses. For microphone or line input, choose **Input**. On Android, **Microphone** requires microphone permission. **Device playback** also requires Android’s playback-capture consent.
-4. Select a device in **Nearby devices** and choose **Connect**. The recipient chooses **Accept** or **Decline**. Accept requests from devices you recognize. You can change the audio direction during the session.
+4. On Android, tap a device in **Nearby devices** to send a request. On desktop, select a device and choose **Connect**. The recipient chooses **Accept** or **Decline**. Accept requests from devices you recognize. You can change the audio direction during the session.
 
 VoiceOver Wi-Fi discovers peers through mDNS. Each app tries UDP port 49760 and advances to the next port if it is busy. The selected audio host shares its bound port in the connection offer, so discovery and pairing work when different devices use different ports.
 

@@ -18,6 +18,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 
 class BridgeService : Service() {
@@ -26,9 +27,12 @@ class BridgeService : Service() {
     private lateinit var worker: Handler
     private lateinit var notifications: NotificationManager
     @Volatile private var active = false
-    private var stopping = false
+    private var audioStopping = false
+    private var listenerStopping = false
+    private var listenerError: String? = null
+    private var discovery: DiscoveryController? = null
+    private var postedListenerDetail: String? = null
     private var destroyed = false
-    private var terminalState = BridgeSnapshot()
     private var foregroundType = 0
 
     // The worker owns these resources. CaptureInput finishes its reads before handle destruction.
@@ -55,33 +59,154 @@ class BridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            if (active) finishSession() else if (!stopping) stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_LISTEN -> startListening()
+            ACTION_START -> startAudio()
+            ACTION_DISCONNECT -> {
+                discardPending()
+                if (active) {
+                    finishSession()
+                } else if (!audioStopping && !listenerStopping && BridgeRuntime.snapshot.phase == Phase.STARTING) {
+                    publish(BridgeSnapshot())
+                }
+            }
+            ACTION_STOP -> stopListening()
         }
-        if (active || stopping) return START_NOT_STICKY
-        val request = BridgeRuntime.pending
-        BridgeRuntime.pending = null
-        if (intent?.action != ACTION_START || request == null) {
-            request?.let { discardReservation(it.reservation) }
-            stopSelf(startId)
-            return START_NOT_STICKY
+        if (discovery == null && !audioStopping) stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    private fun startListening() {
+        if (discovery != null || listenerStopping) return
+        publish(BridgeSnapshot(), ListenerPhase.STARTING)
+        try {
+            setForeground(LISTENING_DETAIL, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            val controller = DiscoveryController(applicationContext)
+            discovery = controller
+            controller.open()
+            BridgeRuntime.discovery = controller
+        } catch (_: Exception) {
+            failListening("Could not start listening. Check Android permissions and the network, then try again.")
+            return
+        } catch (_: LinkageError) {
+            failListening("The VOW native library could not load on this device.")
+            return
+        }
+        publish(BridgeSnapshot(), ListenerPhase.LISTENING)
+        main.post(discoveryPoll)
+    }
+
+    private val discoveryPoll = Runnable { pollDiscovery() }
+
+    private fun pollDiscovery() {
+        val controller = discovery ?: return
+        if (destroyed || listenerStopping) return
+        val events = try {
+            controller.poll()
+        } catch (error: Exception) {
+            discoveryPollFailed(error)
+            return
+        } catch (error: LinkageError) {
+            discoveryPollFailed(error)
+            return
         }
 
-        active = true
+        val busy = active || audioStopping || BridgeRuntime.pending != null
+        if (busy) {
+            BridgeRuntime.incoming?.let { declineOffer(controller, it.id) }
+            BridgeRuntime.incoming = null
+        }
+        for (event in events) {
+            val incomingId = BridgeRuntime.incoming?.id
+            if (event.kind == "incoming") {
+                if (busy || (incomingId != null && incomingId != event.id)) {
+                    declineOffer(controller, event.id)
+                } else {
+                    BridgeRuntime.incoming = event
+                }
+                continue
+            }
+            when (event.kind) {
+                "connected", "declined", "expired", "failed" -> {
+                    if (incomingId == event.id) BridgeRuntime.incoming = null
+                }
+            }
+            BridgeRuntime.queueDiscoveryEvent(event)
+        }
+        if (!busy) refreshOfferNotification()
+        main.postDelayed(discoveryPoll, DISCOVERY_POLL_MS)
+    }
+
+    private fun declineOffer(controller: DiscoveryController, id: String) {
+        try {
+            controller.decline(id)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not decline a discovery offer (${error.javaClass.simpleName}).")
+        } catch (error: LinkageError) {
+            Log.w(TAG, "Native discovery could not decline an offer (${error.javaClass.simpleName}).")
+        }
+    }
+
+    private fun discoveryPollFailed(error: Throwable) {
+        Log.w(TAG, "Could not poll nearby discovery (${error.javaClass.simpleName}).")
+        listenerError = "Nearby discovery stopped. Start listening again to retry."
+        stopListening()
+    }
+
+    private fun refreshOfferNotification() {
+        val sender = BridgeRuntime.incoming?.device?.name?.ifBlank { "a nearby device" }
+        val detail = sender?.let { "Request from $it" } ?: LISTENING_DETAIL
+        if (detail != postedListenerDetail && notifyDetail(detail)) postedListenerDetail = detail
+    }
+
+    private fun failListening(error: String) {
+        listenerStopping = true
+        listenerError = error
+        closeDiscovery()
+        discardPending()
+        removeForeground()
+    }
+
+    private fun startAudio() {
+        val request = BridgeRuntime.pending
+        BridgeRuntime.pending = null
+        if (request == null) return
+        if (discovery?.isOpen != true || listenerStopping || active || audioStopping) {
+            discardReservation(request.reservation)
+            if (!listenerStopping && !active && !audioStopping) {
+                publish(BridgeSnapshot(phase = Phase.ERROR, error = "Start listening before connecting audio."))
+            }
+            return
+        }
+
         val plan = request.plan
+        active = true
         try {
             requireCapturePermission(plan.source)
-            setForeground("Connecting to ${plan.peerName}", foregroundTypes(plan))
+            updateNotification("Connecting to ${plan.peerName}", foregroundTypes(plan))
         } catch (_: RuntimeException) {
             discardReservation(request.reservation)
             finishSession("Android could not start audio access. Check permissions and try again.")
-            return START_NOT_STICKY
+            return
         }
 
         BridgeRuntime.changeRoute = ::changeRoute
+        publish(BridgeSnapshot(phase = Phase.STARTING, plan = plan))
         worker.post { openSession(request) }
-        return START_NOT_STICKY
+    }
+
+    private fun publish(snapshot: BridgeSnapshot, listener: ListenerPhase = when {
+        listenerStopping -> ListenerPhase.STOPPING
+        discovery?.isOpen == true -> ListenerPhase.LISTENING
+        else -> ListenerPhase.STOPPED
+    }) {
+        BridgeRuntime.publish(snapshot.copy(listener = listener))
+    }
+
+    private fun discardPending() {
+        val request = BridgeRuntime.pending
+        BridgeRuntime.pending = null
+        request?.let { discardReservation(it.reservation) }
     }
 
     private fun requireCapturePermission(source: AudioSource?) {
@@ -136,13 +261,14 @@ class BridgeService : Service() {
             main.post {
                 if (!active) return@post
                 updatePeerNotification(Phase.WAITING, plan, refreshType = true)
-                BridgeRuntime.publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, error = sendError ?: receiveError))
+                publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, error = sendError ?: receiveError))
             }
             pollStats()
         } catch (_: Exception) {
             discardReservation(request.reservation)
             main.post { finishSession("Could not open the audio link.") }
         } catch (_: LinkageError) {
+            discardReservation(request.reservation)
             main.post { finishSession("The VOW native library could not load on this device.") }
         }
     }
@@ -161,10 +287,10 @@ class BridgeService : Service() {
             val types = foregroundType or foregroundTypes(desired)
             setForeground(peerDetail(state.phase, plan), types)
         } catch (_: RuntimeException) {
-            BridgeRuntime.publish(state.copy(error = "Android could not enable this audio route."))
+            publish(state.copy(error = "Android could not enable this audio route."))
             return
         }
-        BridgeRuntime.publish(state.copy(routePending = true, error = null))
+        publish(state.copy(routePending = true, error = null))
         worker.post {
             if (!active) return@post
             try {
@@ -176,7 +302,7 @@ class BridgeService : Service() {
                     updatePeerNotification(current.phase, applied, refreshType = true)
                     val waiting = current.phase == Phase.CONNECTED && applied.receive &&
                         current.stats?.receivedPackets == 0L
-                    BridgeRuntime.publish(
+                    publish(
                         current.copy(plan = applied, routePending = false, waitingForAudio = waiting, error = error),
                     )
                 }
@@ -249,7 +375,7 @@ class BridgeService : Service() {
             if (!active) return@post
             val state = BridgeRuntime.snapshot
             updatePeerNotification(state.phase, applied, refreshType = !state.routePending)
-            BridgeRuntime.publish(state.copy(plan = applied, error = message))
+            publish(state.copy(plan = applied, error = message))
         }
     }
 
@@ -261,6 +387,7 @@ class BridgeService : Service() {
     }
 
     private fun pollStats() {
+        if (!active) return
         try {
             val stats = NativeBridge.stats(nativeHandle)
             val now = SystemClock.elapsedRealtime()
@@ -281,7 +408,7 @@ class BridgeService : Service() {
                 val phase = if (stats.peer == null) Phase.WAITING else Phase.CONNECTED
                 val waitingForAudio = phase == Phase.CONNECTED && current.plan?.receive == true &&
                     stats.receivedPackets == 0L
-                BridgeRuntime.publish(current.copy(phase = phase, stats = stats, waitingForAudio = waitingForAudio))
+                publish(current.copy(phase = phase, stats = stats, waitingForAudio = waitingForAudio))
                 if (current.phase != phase) {
                     updatePeerNotification(phase, current.plan)
                 }
@@ -299,21 +426,68 @@ class BridgeService : Service() {
         if (!active) return
         active = false
         BridgeRuntime.changeRoute = null
-        stopping = true
-        terminalState = BridgeSnapshot(
-            phase = if (error == null) Phase.IDLE else Phase.ERROR,
-            error = error,
-        )
-        BridgeRuntime.publish(BridgeRuntime.snapshot.copy(phase = Phase.STOPPING))
+        // Keep new audio starts blocked until worker cleanup and earlier callbacks have drained.
+        audioStopping = true
+        publish(BridgeRuntime.snapshot.copy(phase = Phase.STOPPING))
         worker.post {
             closeResources()
-            main.post {
-                if (!destroyed) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+            main.post complete@{
+                if (destroyed) return@complete
+                audioStopping = false
+                if (listenerStopping) {
+                    completeStop()
+                } else {
+                    postedListenerDetail = null
+                    refreshNotification(LISTENING_DETAIL, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                    publish(BridgeSnapshot(phase = if (error == null) Phase.IDLE else Phase.ERROR, error = error))
                 }
             }
         }
+    }
+
+    private fun stopListening() {
+        discardPending()
+        if (listenerStopping) return
+        if (discovery == null && !audioStopping) {
+            return
+        }
+        listenerStopping = true
+        publish(BridgeRuntime.snapshot)
+        closeDiscovery()
+        finishSession()
+        if (!audioStopping) completeStop()
+    }
+
+    private fun completeStop() {
+        removeForeground()
+        stopSelf()
+    }
+
+    private fun closeDiscovery() {
+        main.removeCallbacks(discoveryPoll)
+        BridgeRuntime.incoming = null
+        postedListenerDetail = null
+        for (event in BridgeRuntime.clearDiscoveryEvents()) {
+            if (event.kind == "connected" && event.reservation.isNotEmpty()) {
+                discardReservation(event.reservation)
+            }
+        }
+        val controller = discovery ?: return
+        discovery = null
+        if (BridgeRuntime.discovery === controller) BridgeRuntime.discovery = null
+        try {
+            controller.close()
+        } catch (_: Exception) {
+            // The controller clears its handle and releases its lock during close.
+        } catch (_: LinkageError) {
+            // The controller can still release its Java resources.
+        }
+    }
+
+    private fun removeForeground() {
+        if (foregroundType == 0) return
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundType = 0
     }
 
     private fun closeResources() {
@@ -366,9 +540,13 @@ class BridgeService : Service() {
         destroyed = true
         active = false
         BridgeRuntime.changeRoute = null
-        BridgeRuntime.pending?.let { discardReservation(it.reservation) }
-        BridgeRuntime.pending = null
-        if (BridgeRuntime.snapshot.running) BridgeRuntime.publish(terminalState)
+        discardPending()
+        closeDiscovery()
+        removeForeground()
+        val error = listenerError
+        if (error != null || BridgeRuntime.snapshot.listener != ListenerPhase.STOPPED || BridgeRuntime.snapshot.running) {
+            publish(BridgeSnapshot(phase = if (error == null) Phase.IDLE else Phase.ERROR, error = error), ListenerPhase.STOPPED)
+        }
         worker.post {
             closeResources()
             workerThread.quitSafely()
@@ -386,17 +564,37 @@ class BridgeService : Service() {
     }
 
     private fun updatePeerNotification(phase: Phase, plan: SessionPlan?, refreshType: Boolean = false) {
-        val detail = peerDetail(phase, plan)
-        if (refreshType && plan != null) {
-            try {
-                setForeground(detail, foregroundTypes(plan))
-            } catch (_: RuntimeException) {
-                // Keep the running foreground service even if Android rejects a type update.
-            }
+        val types = if (refreshType && plan != null) foregroundTypes(plan) else foregroundType
+        refreshNotification(peerDetail(phase, plan), types)
+    }
+
+    private fun refreshNotification(detail: String, types: Int) {
+        try {
+            updateNotification(detail, types)
+        } catch (_: RuntimeException) {
+            // If Android rejects a type update, keep the current foreground service.
+            notifyDetail(detail)
         }
-        if (Build.VERSION.SDK_INT < 33 ||
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        ) notifications.notify(NOTIFICATION_ID, notification(detail))
+    }
+
+    private fun updateNotification(detail: String, types: Int) {
+        if (foregroundType != types) {
+            setForeground(detail, types)
+        } else {
+            notifyDetail(detail)
+        }
+    }
+
+    private fun notifyDetail(detail: String): Boolean {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return false
+        return try {
+            notifications.notify(NOTIFICATION_ID, notification(detail))
+            true
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     private fun notification(detail: String): Notification {
@@ -416,12 +614,17 @@ class BridgeService : Service() {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, "Disconnect", stop).build())
+            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
     }
 
     companion object {
+        private const val TAG = "BridgeService"
+        private const val DISCOVERY_POLL_MS = 350L
         private const val AUDIO_START_TIMEOUT_MS = 10_000L
+        private const val LISTENING_DETAIL = "Listening for nearby devices"
+        internal const val ACTION_LISTEN = "app.smallthings.airbridge.LISTEN"
+        internal const val ACTION_DISCONNECT = "app.smallthings.airbridge.DISCONNECT"
         internal const val ACTION_START = "app.smallthings.airbridge.START"
         internal const val ACTION_STOP = "app.smallthings.airbridge.STOP"
         private const val CHANNEL_ID = "sessions"
