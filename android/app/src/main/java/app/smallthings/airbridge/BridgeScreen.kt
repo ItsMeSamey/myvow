@@ -262,19 +262,24 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             root.removeCallbacks(finishDiscoveryLoading)
         }
         if (rowsChanged) {
-            nearbyRows.removeAllViews()
-            deviceButtons.values.forEach { it.close() }
-            deviceButtons.clear()
-            val byName = state.devices.groupBy { it.name }
-            state.devices.forEach { device ->
-                val peers = byName.getValue(device.name)
-                val name = if (peers.size == 1) device.name else {
-                    val index = peers.sortedBy { it.id }.indexOf(device) + 1
-                    "${device.name} ($index)"
+            val present = state.devices.mapTo(mutableSetOf()) { it.id }
+            val buttons = deviceButtons.iterator()
+            while (buttons.hasNext()) {
+                val (id, button) = buttons.next()
+                if (id !in present) {
+                    nearbyRows.removeView(button)
+                    button.close()
+                    buttons.remove()
                 }
-                val button = widgets.button(name, action = { actions.chooseDevice(device.id) })
-                deviceButtons[device.id] = button
-                nearbyRows.addItem(button, GAP)
+            }
+            for (device in state.devices) {
+                deviceButtons.getOrPut(device.id) {
+                    widgets.button(device.name, action = { actions.chooseDevice(device.id) })
+                        .also { nearbyRows.addItem(it, GAP) }
+                }
+            }
+            if (state.devices.indices.any { nearbyRows.getChildAt(it) != deviceButtons.getValue(state.devices[it].id) }) {
+                for (device in state.devices) nearbyRows.bringChildToFront(deviceButtons.getValue(device.id))
             }
         }
         updateDiscovery()
@@ -284,7 +289,9 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private fun updateDiscovery() {
         val offer = discovery.incoming
         val outgoing = discovery.outgoingName
+        val connecting = discovery.connectingName
         val status = when {
+            connecting != null -> "Connecting to $connecting…"
             outgoing != null -> "Waiting for $outgoing to accept"
             discoveryLoading -> "Looking for nearby devices…"
             discovery.devices.isEmpty() && discovery.error == null ->
@@ -297,10 +304,15 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         discoveryError.visibility = if (discovery.error.isNullOrBlank()) View.GONE else View.VISIBLE
         incomingMessage.updateText(offer?.let { "${it.deviceName} wants to connect" }.orEmpty())
         incoming.visibility = if (offer == null) View.GONE else View.VISIBLE
-        deviceButtons.forEach { (id, button) ->
-            val selected = id == discovery.selectedId
+        val byName = discovery.devices.groupBy { it.name }
+        for (device in discovery.devices) {
+            val button = deviceButtons.getValue(device.id)
+            val selected = device.id == discovery.selectedId
+            val peers = byName.getValue(device.name)
+            val label = if (peers.size == 1) device.name else "${device.name} (${peers.indexOf(device) + 1})"
             button.isSelected = selected
-            widgets.bindButton(button, offer == null && outgoing == null, primary = selected)
+            widgets.bindButton(button, offer == null && outgoing == null && connecting == null,
+                primary = selected, label = label)
         }
     }
 
@@ -308,12 +320,13 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         notifications.visibility = if (show) View.VISIBLE else View.GONE
     }
 
-    fun bindSetup(source: AudioSource, send: Boolean, receive: Boolean) {
+    fun bindSetup(source: AudioSource, send: Boolean, receive: Boolean, enabled: Boolean) {
         sourceControls.visibility = if (send) View.VISIBLE else View.GONE
         sourceHelp.visibility = if (source == AudioSource.PLAYBACK) View.VISIBLE else View.GONE
-        sourceSelector.bind("Source", sourceOptions, source, true, environment, help = null)
-        sendToggle.bind(sendState(send), theme)
-        receiveToggle.bind(receiveState(receive), theme)
+        sourceSelector.bind("Source", sourceOptions, source, enabled, environment, help = null)
+        sendToggle.bind(sendState(send).copy(enabled = enabled), theme)
+        receiveToggle.bind(receiveState(receive).copy(enabled = enabled), theme)
+        port.isEnabled = enabled
         setError(null)
         bindPrimary(lastState, lastPending)
     }
@@ -401,12 +414,13 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             state.phase == Phase.STARTING -> "Opening link"
             state.phase == Phase.STOPPING -> "Disconnecting"
             state.running -> "Disconnect"
+            discovery.connectingName != null -> "Connecting…"
             discovery.outgoingName != null -> "Cancel request"
             else -> "Connect"
         }
         primary.bind(
             label,
-            !pending && state.phase != Phase.STARTING && state.phase != Phase.STOPPING &&
+            !pending && discovery.connectingName == null && state.phase != Phase.STARTING && state.phase != Phase.STOPPING &&
                 (state.running || discovery.outgoingName != null ||
                     (discovery.incoming == null && discovery.devices.any { it.id == discovery.selectedId })),
             if (state.running) colors.buttonPalette.copy(accent = colors.raised, onAccent = colors.ink)

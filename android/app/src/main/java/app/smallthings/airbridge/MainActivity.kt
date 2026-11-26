@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
     private var resumed = false
     private var renderedSnapshot: BridgeSnapshot? = null
     private var renderedPending = false
+    private var renderedSetupEnabled = true
     private val main = Handler(Looper.getMainLooper())
     private val discoveryPoll = object : Runnable {
         override fun run() {
@@ -187,10 +188,14 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun bindSetup() = screen.bindSetup(form.source, form.send, form.receive)
+    private fun bindSetup() {
+        renderedSetupEnabled = form.attempt == null
+        screen.bindSetup(form.source, form.send, form.receive, renderedSetupEnabled)
+    }
 
     private fun render() {
         val attempt = form.attempt
+        if (renderedSetupEnabled != (attempt == null)) bindSetup()
         val pending = attempt != null && attempt.step != Step.EXCHANGING
         val snapshot = BridgeRuntime.snapshot
         if (snapshot != renderedSnapshot || pending != renderedPending) {
@@ -204,7 +209,8 @@ class MainActivity : ComponentActivity() {
                 devices = form.devices,
                 selectedId = form.selectedId,
                 incoming = incoming?.let { IncomingOffer(it.key, it.value.name) },
-                outgoingName = attempt?.device?.name?.takeIf { attempt.step == Step.EXCHANGING },
+                outgoingName = attempt?.takeIf { it.step == Step.EXCHANGING && it.incomingId == null }?.device?.name,
+                connectingName = attempt?.takeIf { it.step == Step.EXCHANGING && it.incomingId != null }?.device?.name,
                 error = form.error,
             ),
         )

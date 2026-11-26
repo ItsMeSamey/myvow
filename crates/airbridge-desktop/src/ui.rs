@@ -463,12 +463,13 @@ impl Rows {
             self.theme.strong
         };
         if self.width >= 48 {
-            let lines = wrap(value, self.width - 25);
+            let value_column = 26;
+            let lines = wrap(value, self.width - value_column);
             for (index, line) in lines.into_iter().enumerate() {
                 let column = if index == 0 {
-                    format!("{mark}{label:<23}")
+                    format!("{mark}{label:<23} ")
                 } else {
-                    " ".repeat(25)
+                    " ".repeat(value_column)
                 };
                 self.line(
                     Line::from(vec![Span::styled(column, label_style), Span::raw(line)]),
@@ -550,7 +551,7 @@ impl Rows {
                 }
                 action(self, &label, Field::Peer(index), false);
             }
-            action(self, "Retry discovery", Field::Retry, true);
+            action(self, app.retry_label(), Field::Retry, true);
         }
         self.blank();
 

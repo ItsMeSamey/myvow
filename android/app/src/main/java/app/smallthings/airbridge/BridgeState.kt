@@ -74,5 +74,6 @@ internal data class DiscoveryUi(
     val selectedId: String? = null,
     val incoming: IncomingOffer? = null,
     val outgoingName: String? = null,
+    val connectingName: String? = null,
     val error: String? = null,
 )

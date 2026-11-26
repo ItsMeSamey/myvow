@@ -2,7 +2,7 @@ use std::{
     io,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use airbridge_core::{
@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::audio::{self, Device, DeviceKind, Devices, Phase, Route, Worker};
 
 const DEFAULT_AUDIO_PORT: u16 = 49760;
+const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OfferDirection {
@@ -231,7 +232,8 @@ pub struct Live {
     pub capture: Option<String>,
     pub output: Option<String>,
     pub stats: Stats,
-    received_at_pairing: u64,
+    connection_deadline: Instant,
+    first_audio_deadline: Option<Instant>,
     phase: Phase,
     dropped_frames: u64,
 }
@@ -250,9 +252,18 @@ impl Live {
     }
 
     pub fn waiting_for_audio(&self) -> bool {
-        self.output.is_some()
-            && self.phase() == Phase::Running
-            && self.stats.received_packets == self.received_at_pairing
+        self.output.is_some() && self.phase() == Phase::Running && self.stats.received_packets == 0
+    }
+
+    fn timed_out_without_audio(&mut self, stats: &Stats, now: Instant) -> bool {
+        stats.peer.is_some()
+            && self.output.is_some()
+            && self.capture.is_none()
+            && stats.received_packets == 0
+            && now
+                >= *self
+                    .first_audio_deadline
+                    .get_or_insert(now + AUDIO_START_TIMEOUT)
     }
 }
 
@@ -406,21 +417,36 @@ impl App {
         }
         if let Some(live) = &mut self.live {
             let stats = live.session.stats();
+            let now = Instant::now();
             let phase = live.worker.phase();
             let dropped_frames = live.worker.dropped_frames();
             changed |= stats_changed(&live.stats, &stats)
                 || live.phase != phase
                 || live.dropped_frames != dropped_frames;
-            if stats.peer.is_none() {
-                live.received_at_pairing = stats.received_packets;
-            }
+            let failure = if stats.peer.is_none() && live.stats.peer.is_some() {
+                Some("Other device disconnected. Send a new request to reconnect.".to_owned())
+            } else if stats.peer.is_none() && now >= live.connection_deadline {
+                Some(
+                    "Audio link did not start. Check the network and the host’s listen port."
+                        .to_owned(),
+                )
+            } else if live.timed_out_without_audio(&stats, now) {
+                Some(
+                    "No audio arrived. Enable sending on the other device and try again."
+                        .to_owned(),
+                )
+            } else {
+                live.worker
+                    .finished_error()
+                    .map(|error| format!("Audio disconnected. {error}"))
+            };
             live.stats = stats;
             live.phase = phase;
             live.dropped_frames = dropped_frames;
-            if let Some(error) = live.worker.finished_error() {
+            if let Some(message) = failure {
                 let peer = live.peer.clone();
                 self.disconnect();
-                self.connection_failed(peer, format!("Audio disconnected. {error}"));
+                self.connection_failed(peer, message);
                 self.focus(Field::Retry);
                 changed = true;
             }
@@ -545,6 +571,16 @@ impl App {
             self.focus(Field::Retry);
         }
         self.notice = Some(Notice::Error(message));
+    }
+
+    pub fn retry_label(&self) -> &'static str {
+        match &self.retry_peer {
+            Some(peer) if self.peers.iter().any(|nearby| nearby.id == peer.id) => {
+                "Retry connection"
+            }
+            Some(_) => "Choose a device",
+            None => "Retry discovery",
+        }
     }
 
     fn offer(&mut self, peer: Peer) {
@@ -694,7 +730,15 @@ impl App {
             Field::Peer(index) => self.offer(self.peers[index].clone()),
             Field::Retry => {
                 if let Some(peer) = self.retry_peer.clone() {
-                    self.offer(peer);
+                    if self.peers.iter().any(|nearby| nearby.id == peer.id) {
+                        self.offer(peer);
+                    } else {
+                        self.retry = false;
+                        self.retry_peer = None;
+                        self.focus(self.fields()[0]);
+                        self.notice =
+                            Some(Notice::Info("Select the device when it appears nearby."));
+                    }
                 } else {
                     self.start_discovery();
                 }
@@ -1010,7 +1054,8 @@ impl App {
             capture: capture_title,
             output: output_title,
             stats,
-            received_at_pairing: 0,
+            connection_deadline: Instant::now() + AUDIO_START_TIMEOUT,
+            first_audio_deadline: None,
             phase: Phase::Waiting,
             dropped_frames: 0,
         });

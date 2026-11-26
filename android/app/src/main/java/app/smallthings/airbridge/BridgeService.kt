@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import java.io.IOException
 
 class BridgeService : Service() {
@@ -33,7 +34,10 @@ class BridgeService : Service() {
     private var nativeHandle = 0L
     private var input: CaptureInput? = null
     private var projection: MediaProjection? = null
-    private var receivedAtPairing = 0L
+    private var connectionDeadline = 0L
+    private var firstAudioDeadline = 0L
+    private var hasConnected = false
+    private var receiveOnly = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -102,6 +106,9 @@ class BridgeService : Service() {
             val bind = if (plan.role == Role.HOST) "0.0.0.0:${plan.port}" else "0.0.0.0:0"
             nativeHandle = NativeBridge.start(bind, plan.peer, request.key, JITTER_PACKETS, plan.receive)
             check(nativeHandle != 0L)
+            connectionDeadline = SystemClock.elapsedRealtime() + AUDIO_START_TIMEOUT_MS
+            hasConnected = false
+            receiveOnly = plan.receive && plan.source == null
 
             if (plan.source == AudioSource.PLAYBACK) {
                 failure = "Playback access could not start. Start again and approve Android’s sharing prompt."
@@ -128,7 +135,6 @@ class BridgeService : Service() {
                 BridgeRuntime.publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan))
                 updatePeerNotification(Phase.WAITING, plan)
             }
-            receivedAtPairing = 0
             pollStats()
         } catch (_: Exception) {
             main.post { finishSession(failure) }
@@ -147,14 +153,30 @@ class BridgeService : Service() {
     private fun pollStats() {
         try {
             val stats = NativeBridge.stats(nativeHandle)
-            if (stats.peer == null) receivedAtPairing = stats.receivedPackets
-            val receivedAudio = stats.receivedPackets != receivedAtPairing
+            val now = SystemClock.elapsedRealtime()
+            if (stats.peer != null && !hasConnected) {
+                hasConnected = true
+                firstAudioDeadline = now + AUDIO_START_TIMEOUT_MS
+            }
+            val failure = when {
+                stats.peer == null && hasConnected -> "Other device disconnected. Send a new request to reconnect."
+                stats.peer == null && now >= connectionDeadline ->
+                    "Audio link did not start. Check the network and the host’s listen port."
+                stats.peer != null && receiveOnly && stats.receivedPackets == 0L && now >= firstAudioDeadline ->
+                    "No audio arrived. Enable sending on the other device and try again."
+                else -> null
+            }
+            if (failure != null) {
+                main.post { finishSession(failure) }
+                return
+            }
             worker.postDelayed(statsPoll, 1_000)
             main.post {
                 if (!active) return@post
                 val current = BridgeRuntime.snapshot
                 val phase = if (stats.peer == null) Phase.WAITING else Phase.CONNECTED
-                val waitingForAudio = phase == Phase.CONNECTED && current.plan?.receive == true && !receivedAudio
+                val waitingForAudio = phase == Phase.CONNECTED && current.plan?.receive == true &&
+                    stats.receivedPackets == 0L
                 BridgeRuntime.publish(current.copy(phase = phase, stats = stats, waitingForAudio = waitingForAudio))
                 if (current.phase != phase) {
                     updatePeerNotification(phase, current.plan)
@@ -264,6 +286,7 @@ class BridgeService : Service() {
     }
 
     companion object {
+        private const val AUDIO_START_TIMEOUT_MS = 10_000L
         internal const val ACTION_START = "app.smallthings.airbridge.START"
         internal const val ACTION_STOP = "app.smallthings.airbridge.STOP"
         private const val CHANNEL_ID = "sessions"
