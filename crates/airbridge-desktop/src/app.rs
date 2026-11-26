@@ -270,6 +270,7 @@ pub struct Live {
     pub capture: Option<String>,
     pub output: Option<String>,
     pub stats: Stats,
+    received_at_pairing: u64,
     phase: Phase,
     dropped_frames: u64,
 }
@@ -285,6 +286,12 @@ impl Live {
 
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames
+    }
+
+    pub fn waiting_for_audio(&self) -> bool {
+        self.output.is_some()
+            && self.phase() == Phase::Running
+            && self.stats.received_packets == self.received_at_pairing
     }
 
     pub fn key(&self) -> Option<&str> {
@@ -461,6 +468,9 @@ impl App {
             changed |= stats_changed(&live.stats, &stats)
                 || live.phase != phase
                 || live.dropped_frames != dropped_frames;
+            if stats.peer.is_none() {
+                live.received_at_pairing = stats.received_packets;
+            }
             live.stats = stats;
             live.phase = phase;
             live.dropped_frames = dropped_frames;
@@ -950,6 +960,7 @@ impl App {
             capture: capture_title,
             output: output_title,
             stats,
+            received_at_pairing: 0,
             phase: Phase::Waiting,
             dropped_frames: 0,
         });

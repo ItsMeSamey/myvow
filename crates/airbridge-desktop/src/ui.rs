@@ -1,3 +1,4 @@
+use airbridge_core::SAMPLE_RATE;
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -66,6 +67,9 @@ impl View {
             Some(Phase::Waiting) if app.role == Role::Host => ("Waiting for peer", theme.strong),
             Some(Phase::Waiting) => ("Pairing", theme.strong),
             Some(Phase::Opening) => ("Opening audio", theme.strong),
+            Some(Phase::Running) if app.live.as_ref().is_some_and(Live::waiting_for_audio) => {
+                ("Waiting for audio", theme.strong)
+            }
             Some(Phase::Running) => ("Streaming", theme.accent),
         };
         let header = Rect::new(x, area.y, width, 1);
@@ -635,6 +639,9 @@ impl Rows {
             Phase::Waiting if app.role == Role::Host => "Share a host address and the pairing key.",
             Phase::Waiting => "Check the host address and key if pairing takes too long.",
             Phase::Opening => "Peer paired. Opening the selected audio route.",
+            Phase::Running if live.waiting_for_audio() => {
+                "Peer paired. Check that the peer is sending audio."
+            }
             Phase::Running => "48 kHz · 16-bit stereo PCM",
         };
         self.note(phase, self.theme.dim);
@@ -702,10 +709,13 @@ impl Rows {
             format!("Lost packets            {}", stats.lost_packets),
             format!("Late packets       {}", stats.late_packets),
         );
-        self.metrics(
-            format!("Playback underruns      {}", stats.playback_underruns),
-            format!("Playback queue     {} frames", stats.queued_frames),
-        );
+        if live.output.is_some() {
+            let queue_ms = stats.queued_frames as f32 * 1000.0 / SAMPLE_RATE as f32;
+            self.metrics(
+                format!("Playback underruns      {}", stats.playback_underruns),
+                format!("Playback queue     {queue_ms:.1} ms"),
+            );
+        }
         let rtt = stats
             .rtt_ms
             .map(|ms| format!("{ms:.1} ms"))
@@ -739,8 +749,10 @@ impl Rows {
             Field::Bind => "Enter a local IP address and UDP port. Leave empty for the default, or use port 0 for an ephemeral port.",
             _ => unreachable!(),
         };
-        self.note(desc, self.theme.dim);
-        self.blank();
+        if editor.error.is_none() {
+            self.note(desc, self.theme.dim);
+            self.blank();
+        }
         let text: Vec<char> = if secret {
             vec!['•'; editor.text.len()]
         } else {
@@ -771,14 +783,14 @@ impl Rows {
             Some(hit),
             true,
         );
+        if let Some(error) = editor.error {
+            self.note(&format!("Error · {error}"), self.theme.error);
+        }
         if secret {
             self.note(
                 &format!("{} / 64 characters", editor.text.len()),
                 self.theme.dim,
             );
-        }
-        if let Some(error) = editor.error {
-            self.note(&format!("Error · {error}"), self.theme.error);
         }
         self.blank();
         self.action("Save", Hit::Save, false, true);
@@ -839,4 +851,36 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_key_editor_keeps_validation_with_the_masked_input() {
+        let editor = Editor {
+            field: Field::Key,
+            text: "abc".to_owned().into(),
+            cursor: 3,
+            replace: false,
+            error: Some("Enter the host’s 64 hexadecimal characters."),
+        };
+        // A 38×8 terminal leaves 34 columns and five rows below the panel heading.
+        let mut rows = Rows::new(34, Theme::new(false));
+        let cursor = rows.editor(&editor, Role::Join);
+        let mut scroll = Scroll {
+            offset: 0,
+            follow: true,
+        };
+        fit(&mut scroll, &rows.rows, 5, Some(cursor));
+        let visible = rows.rows[scroll.offset..]
+            .iter()
+            .take(5)
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(visible.contains("› •••"));
+        assert!(visible.contains("Error · Enter the host’s 64 hexadecimal characters."));
+    }
 }

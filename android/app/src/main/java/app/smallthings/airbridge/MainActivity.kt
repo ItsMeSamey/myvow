@@ -236,7 +236,7 @@ class MainActivity : ComponentActivity() {
     private fun copy(label: String, value: String, sensitive: Boolean) {
         val clipboard = getSystemService(ClipboardManager::class.java) ?: return
         val clip = ClipData.newPlainText(label, value)
-        if (sensitive) {
+        if (sensitive && Build.VERSION.SDK_INT >= 33) {
             clip.description.extras = PersistableBundle().apply {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }

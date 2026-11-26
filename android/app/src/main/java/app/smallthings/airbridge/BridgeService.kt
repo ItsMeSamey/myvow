@@ -36,6 +36,7 @@ class BridgeService : Service() {
     private var nativeHandle = 0L
     private var input: CaptureInput? = null
     private var projection: MediaProjection? = null
+    private var receivedAtPairing = 0L
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -133,6 +134,7 @@ class BridgeService : Service() {
                 BridgeRuntime.publish(BridgeSnapshot(Phase.WAITING, plan, endpoint))
                 updateNotification("Waiting for peer")
             }
+            receivedAtPairing = 0
             pollStats()
         } catch (_: Exception) {
             main.post { finishSession(failure) }
@@ -151,12 +153,15 @@ class BridgeService : Service() {
     private fun pollStats() {
         try {
             val stats = NativeBridge.stats(nativeHandle)
+            if (stats.peer == null) receivedAtPairing = stats.receivedPackets
+            val receivedAudio = stats.receivedPackets != receivedAtPairing
             worker.postDelayed(statsPoll, 1_000)
             main.post {
                 if (!active) return@post
                 val current = BridgeRuntime.snapshot
                 val phase = if (stats.peer == null) Phase.WAITING else Phase.CONNECTED
-                BridgeRuntime.publish(current.copy(phase = phase, stats = stats))
+                val waitingForAudio = phase == Phase.CONNECTED && current.plan?.receive == true && !receivedAudio
+                BridgeRuntime.publish(current.copy(phase = phase, stats = stats, waitingForAudio = waitingForAudio))
                 if (current.phase != phase) {
                     updateNotification(if (phase == Phase.CONNECTED) "Peer connected" else "Waiting for peer")
                 }

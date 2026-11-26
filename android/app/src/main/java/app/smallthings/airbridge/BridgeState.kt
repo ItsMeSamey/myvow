@@ -34,6 +34,7 @@ internal data class BridgeSnapshot(
     val plan: SessionPlan? = null,
     val endpoint: String? = null,
     val stats: NativeStats? = null,
+    val waitingForAudio: Boolean = false,
     val error: String? = null,
 ) {
     val running: Boolean

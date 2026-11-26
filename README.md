@@ -11,7 +11,7 @@ Live audio between a Linux desktop and an Android phone on the same Wi-Fi networ
 
 Android playback capture is subject to Android’s app capture policies, including on rooted devices. Apps that opt out of capture stay excluded. [Android playback capture](https://developer.android.com/media/platform/av-capture)
 
-Use Tab and Shift-Tab to move through the terminal interface, Enter to activate, and ? for keyboard help. The connection displays measured network round-trip time separately from playback queue depth and packet counters.
+Use Tab and Shift-Tab to move through the terminal interface, Enter to activate, and ? for keyboard help. **Waiting for audio** means the peer has paired and no audio packets have arrived for that connection. Check that the peer is set to send. The connection displays the network round trip, current playback queue in milliseconds, and packet counters.
 
 ## Run the desktop app
 
@@ -43,3 +43,5 @@ Install `artifacts/vow-android-debug.apk` on Android 10 or later. The APK includ
 - Pairing authenticates both endpoints using a locally generated 256-bit key. Audio datagrams are encrypted and authenticated with XChaCha20-Poly1305. Transfer the displayed key through a trusted channel.
 
 `cargo test --locked --release -p airbridge-core -- --nocapture` checks authenticated pairing and exact PCM in both directions. Its loopback timing measures enqueue to read on one machine and excludes audio hardware and Wi-Fi. For end-to-end latency, measure from a known sound at the sender to the corresponding sound at the receiver.
+
+Device verification requires an Android 10 or later phone and a Linux desktop on the same reachable Wi-Fi network. Test desktop output to phone playback and Android microphone to desktop playback using an audible test signal. Android device-playback testing requires microphone permission and the system playback-capture consent prompt. Use a source that allows capture, then confirm that an opted-out source stays silent. Measure send-to-play latency on each route with the devices' audio outputs and Wi-Fi in use.

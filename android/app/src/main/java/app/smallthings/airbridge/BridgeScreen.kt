@@ -75,16 +75,8 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
         "Pairing key", "64-character key",
         InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, 80,
     ).apply {
-        editor.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             editor.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO
-        }
-        editor.setOnEditorActionListener { _, action, _ ->
-            if (action != EditorInfo.IME_ACTION_DONE) false
-            else {
-                actions.submit()
-                true
-            }
         }
     }
 
@@ -153,6 +145,17 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
     private var formError: String? = null
 
     init {
+        peer.nextFocusForwardId = key.id
+        listOf(port, key).forEach { editor ->
+            editor.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            editor.setOnEditorActionListener { _, action, _ ->
+                if (action != EditorInfo.IME_ACTION_DONE) false
+                else {
+                    actions.submit()
+                    true
+                }
+            }
+        }
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
         WindowCompat.getInsetsController(activity.window, root).apply {
             isAppearanceLightStatusBars = !dark
@@ -278,7 +281,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             Phase.IDLE -> "Ready to link"
             Phase.STARTING -> "Opening link"
             Phase.WAITING -> if (plan?.role == Role.HOST) "Waiting for peer" else "Looking for host"
-            Phase.CONNECTED -> "Peer connected"
+            Phase.CONNECTED -> if (state.waitingForAudio) "Waiting for audio" else "Peer connected"
             Phase.STOPPING -> "Closing link"
             Phase.ERROR -> "Session unavailable"
         }
@@ -288,7 +291,9 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             Phase.WAITING -> if (plan?.role == Role.HOST) {
                 "Use the pairing details on the second device."
             } else "Connecting to ${plan?.peer.orEmpty()}. Check the address and key if pairing takes too long."
-            Phase.CONNECTED -> state.stats?.peer.orEmpty()
+            Phase.CONNECTED -> if (state.waitingForAudio) {
+                "Peer connected. Check that it’s sending audio."
+            } else state.stats?.peer.orEmpty()
             Phase.STOPPING -> "Closing audio and the local connection."
             Phase.ERROR -> "Check the details below and try again."
         }
@@ -323,7 +328,7 @@ internal class BridgeScreen(private val activity: MainActivity, private val acti
             }.orEmpty())
             detailLine.visibility = if (stats == null) View.GONE else View.VISIBLE
             playbackQueue.updateText(stats?.let {
-                val queueMs = String.format(Locale.getDefault(), "%.1f ms", it.queuedFrames / 48.0)
+                val queueMs = String.format(Locale.getDefault(), "%.1f ms", it.queuedFrames * 1000.0 / SAMPLE_RATE)
                 "Playback queue $queueMs · ${it.playbackUnderruns} underruns"
             }.orEmpty())
             playbackQueue.visibility = if (stats != null && plan.receive) View.VISIBLE else View.GONE
