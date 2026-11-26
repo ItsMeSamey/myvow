@@ -20,19 +20,19 @@ internal data class SessionPlan(
     val peer: String?,
     val source: AudioSource?,
     val receive: Boolean,
+    val peerName: String = "",
 )
 
 // Never serialize or log this object. The key and one-use projection grant live only in memory.
 internal class StartRequest(
     val plan: SessionPlan,
-    val key: String?,
+    val key: String,
     val projectionGrant: Intent?,
 )
 
 internal data class BridgeSnapshot(
     val phase: Phase = Phase.IDLE,
     val plan: SessionPlan? = null,
-    val endpoint: String? = null,
     val stats: NativeStats? = null,
     val waitingForAudio: Boolean = false,
     val error: String? = null,
@@ -45,7 +45,6 @@ internal data class BridgeSnapshot(
 /** In-process state, read and updated on the main thread. */
 internal object BridgeRuntime {
     var pending: StartRequest? = null
-    var hostKey: String? = null
     var snapshot = BridgeSnapshot()
         private set
 
@@ -65,3 +64,15 @@ internal object BridgeRuntime {
         listeners.toList().forEach { it(next) }
     }
 }
+
+internal data class NearbyDevice(val id: String, val name: String)
+
+internal data class IncomingOffer(val id: String, val deviceName: String)
+
+internal data class DiscoveryUi(
+    val devices: List<NearbyDevice> = emptyList(),
+    val selectedId: String? = null,
+    val incoming: IncomingOffer? = null,
+    val outgoingName: String? = null,
+    val error: String? = null,
+)

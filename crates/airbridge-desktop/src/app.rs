@@ -1,34 +1,30 @@
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use airbridge_core::{Config, Mode, PairingKey, Session, Stats, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{
+    discovery::{Device as Peer, Discovery, DiscoveryConfig, Event},
+    Config, Session, Stats, PACKET_FRAMES, SAMPLE_RATE,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::audio::{self, Device, DeviceKind, Devices, Phase, Route, Worker};
 
-const HOST_BIND: &str = "0.0.0.0:49760";
-const KEY_LENGTH: usize = 64;
-const REVEAL_TIME: Duration = Duration::from_secs(30);
+const DEFAULT_AUDIO_PORT: u16 = 49760;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Host,
-    Join,
+pub enum OfferDirection {
+    Incoming,
+    Outgoing,
 }
 
-impl Role {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Host => "Host",
-            Self::Join => "Join",
-        }
-    }
+pub struct Pending {
+    pub id: String,
+    pub device: Peer,
+    pub direction: OfferDirection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,18 +53,18 @@ impl Direction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
-    Role,
+    Peer(usize),
+    Accept,
+    Decline,
+    Cancel,
+    Retry,
     Direction,
-    Bind,
-    Remote,
-    Key,
     Capture,
     Output,
     Jitter,
     Headphones,
+    Port,
     Refresh,
-    Start,
-    Reveal,
     Disconnect,
 }
 
@@ -94,7 +90,6 @@ impl Scroll {
 
 #[derive(PartialEq, Eq)]
 enum Value {
-    Role(Role),
     Direction(Direction),
     Capture(String),
     Output(String),
@@ -116,14 +111,13 @@ pub struct Picker {
 
 pub enum Overlay {
     Help,
-    Reveal(Instant),
     Picker(Picker),
     Edit(Editor),
 }
 
 pub struct Editor {
     pub field: Field,
-    pub text: Zeroizing<String>,
+    pub text: String,
     pub cursor: usize,
     pub replace: bool,
     pub error: Option<&'static str>,
@@ -133,7 +127,7 @@ impl Editor {
     fn new(field: Field, text: &str) -> Self {
         Self {
             field,
-            text: Zeroizing::new(text.to_owned()),
+            text: text.to_owned(),
             cursor: text.len(),
             replace: true,
             error: None,
@@ -142,61 +136,30 @@ impl Editor {
 
     pub fn title(&self) -> &'static str {
         match self.field {
-            Field::Bind => "Local bind address",
-            Field::Remote => "Host address",
-            Field::Key => "Pairing key",
+            Field::Port => "Local audio listen port",
             _ => unreachable!(),
         }
     }
 
     fn insert(&mut self, input: &str) {
-        let valid = |c: char| {
-            if self.field == Field::Key {
-                c.is_ascii_hexdigit()
-            } else {
-                c.is_ascii_alphanumeric() || "[]:.%_-".contains(c)
-            }
-        };
         if input.is_empty() {
             return;
         }
-        if !input.chars().all(valid) {
-            self.error = Some(if self.field == Field::Key {
-                "Use hexadecimal characters only (0–9 and A–F)."
-            } else {
-                "Use an IP address and port. Enclose IPv6 addresses in brackets."
-            });
-            return;
-        }
-        let limit = if self.field == Field::Key {
-            KEY_LENGTH
-        } else {
-            96
-        };
-        let at_capacity = if self.replace {
-            input.len()
-        } else {
-            self.text.len() + input.len()
-        } > limit;
-        if at_capacity {
-            self.error = Some(if self.field == Field::Key {
-                "Pairing keys are 64 characters long."
-            } else {
-                "Use up to 96 characters for the address and port."
-            });
+        let current_len = if self.replace { 0 } else { self.text.len() };
+        if !input.bytes().all(|byte| byte.is_ascii_digit()) || current_len + input.len() > 5 {
+            self.error = Some("Enter a port from 1 to 65535.");
             return;
         }
         if self.replace {
             self.clear();
         }
-        let input = Zeroizing::new(input.to_ascii_lowercase());
-        self.text.insert_str(self.cursor, &input);
+        self.text.insert_str(self.cursor, input);
         self.cursor += input.len();
         self.error = None;
     }
 
     fn clear(&mut self) {
-        self.text.zeroize();
+        self.text.clear();
         self.cursor = 0;
         self.replace = false;
         self.error = None;
@@ -249,7 +212,6 @@ impl Editor {
             {
                 let mut bytes = [0; 4];
                 self.insert(c.encode_utf8(&mut bytes));
-                bytes.zeroize();
             }
             _ => {}
         }
@@ -264,9 +226,8 @@ pub enum Notice {
 pub struct Live {
     worker: Worker,
     session: Arc<Session>,
-    host_key: Option<Zeroizing<String>>,
-    pub local: SocketAddr,
-    pub lan: Vec<SocketAddr>,
+    pub peer_name: String,
+    peer: Peer,
     pub capture: Option<String>,
     pub output: Option<String>,
     pub stats: Stats,
@@ -293,19 +254,18 @@ impl Live {
             && self.phase() == Phase::Running
             && self.stats.received_packets == self.received_at_pairing
     }
-
-    pub fn key(&self) -> Option<&str> {
-        self.host_key.as_deref().map(String::as_str)
-    }
 }
 
 pub struct App {
-    pub role: Role,
     pub direction: Direction,
-    host_bind: String,
-    join_bind: String,
-    pub remote: String,
-    join_key: Zeroizing<String>,
+    pub audio_port: u16,
+    pub peers: Vec<Peer>,
+    pub pending: Option<Pending>,
+    pub retry: bool,
+    pub discovery_error: Option<String>,
+    discovery: Option<Discovery>,
+    retry_peer: Option<Peer>,
+    approved: bool,
     capture: Option<String>,
     output: Option<String>,
     pub jitter: usize,
@@ -313,7 +273,6 @@ pub struct App {
     pub focus: Field,
     pub overlay: Option<Overlay>,
     return_from_help: Option<Overlay>,
-    pub reveal_seconds: u64,
     pub body_scroll: Scroll,
     pub overlay_scroll: Scroll,
     pub live: Option<Live>,
@@ -327,20 +286,22 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let mut app = Self {
-            role: Role::Host,
             direction: Direction::Send,
-            host_bind: HOST_BIND.into(),
-            join_bind: String::new(),
-            remote: String::new(),
-            join_key: Zeroizing::default(),
+            audio_port: DEFAULT_AUDIO_PORT,
+            peers: Vec::new(),
+            pending: None,
+            retry: false,
+            discovery_error: None,
+            discovery: None,
+            retry_peer: None,
+            approved: false,
             capture: None,
             output: None,
             jitter: audio::TARGET_PACKETS,
             headphones: false,
-            focus: Field::Role,
+            focus: Field::Direction,
             overlay: None,
             return_from_help: None,
-            reveal_seconds: 0,
             body_scroll: Scroll::default(),
             overlay_scroll: Scroll::default(),
             live: None,
@@ -351,22 +312,12 @@ impl App {
             quit: false,
         };
         app.refresh();
+        app.start_discovery();
         app
     }
 
     pub fn scanning(&self) -> bool {
         self.scan.is_some()
-    }
-
-    pub fn bind_text(&self) -> &str {
-        match self.role {
-            Role::Host => &self.host_bind,
-            Role::Join => &self.join_bind,
-        }
-    }
-
-    pub fn key_len(&self) -> usize {
-        self.join_key.len()
     }
 
     pub fn capture(&self) -> Option<&Device> {
@@ -384,17 +335,23 @@ impl App {
     }
 
     pub fn fields(&self) -> Vec<Field> {
-        if let Some(live) = &self.live {
-            return if live.host_key.is_some() {
-                vec![Field::Reveal, Field::Disconnect]
-            } else {
-                vec![Field::Disconnect]
-            };
+        if self.live.is_some() {
+            return vec![Field::Disconnect];
         }
-        let mut fields = vec![Field::Role, Field::Direction];
-        if self.role == Role::Join {
-            fields.extend([Field::Remote, Field::Key]);
-        }
+        let mut fields = match &self.pending {
+            Some(pending) if self.approved || pending.direction == OfferDirection::Outgoing => {
+                return vec![Field::Cancel];
+            }
+            Some(_) => vec![Field::Decline, Field::Accept],
+            None => {
+                let mut fields: Vec<_> = (0..self.peers.len()).map(Field::Peer).collect();
+                if self.retry {
+                    fields.push(Field::Retry);
+                }
+                fields
+            }
+        };
+        fields.push(Field::Direction);
         if self.direction.capture() {
             fields.push(Field::Capture);
         }
@@ -404,33 +361,19 @@ impl App {
         if self.direction == Direction::Duplex {
             fields.push(Field::Headphones);
         }
-        fields.extend([Field::Bind, Field::Start, Field::Refresh]);
+        if self.pending.is_none() {
+            fields.push(Field::Port);
+        }
+        fields.push(Field::Refresh);
         fields
     }
 
-    pub fn tick_interval(&self) -> Option<Duration> {
-        if self.scanning() {
-            Some(Duration::from_millis(80))
-        } else if self.live.is_some() {
-            Some(Duration::from_millis(150))
-        } else {
-            None
-        }
+    pub fn tick_interval(&self) -> Duration {
+        Duration::from_millis(if self.scanning() { 80 } else { 150 })
     }
 
-    pub fn tick(&mut self, now: Instant) -> bool {
+    pub fn tick(&mut self) -> bool {
         let mut changed = false;
-        if let Some(Overlay::Reveal(end)) = self.overlay {
-            let seconds = end
-                .saturating_duration_since(now)
-                .as_millis()
-                .div_ceil(1_000) as u64;
-            if seconds == 0 {
-                self.close_overlay();
-            }
-            changed = self.reveal_seconds != seconds;
-            self.reveal_seconds = seconds;
-        }
         if self.scan.as_ref().is_some_and(JoinHandle::is_finished) {
             changed = true;
             match self.scan.take().unwrap().join() {
@@ -475,12 +418,202 @@ impl App {
             live.phase = phase;
             live.dropped_frames = dropped_frames;
             if let Some(error) = live.worker.finished_error() {
+                let peer = live.peer.clone();
                 self.disconnect();
-                self.notice = Some(Notice::Error(format!("Audio disconnected. {error}")));
+                self.connection_failed(peer, format!("Audio disconnected. {error}"));
+                self.focus(Field::Retry);
                 changed = true;
             }
         }
+        changed | self.poll_discovery()
+    }
+
+    fn start_discovery(&mut self) {
+        let name = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Desktop".into());
+        match Discovery::start(DiscoveryConfig {
+            name,
+            audio_port: self.audio_port,
+            prefer_host: false,
+        }) {
+            Ok(discovery) => {
+                self.discovery = Some(discovery);
+                self.discovery_error = None;
+                self.retry = false;
+                self.notice = None;
+                self.focus(Field::Direction);
+            }
+            Err(error) => {
+                self.discovery_error = Some(format!("Could not start LAN discovery. {error}"));
+                self.retry = true;
+            }
+        }
+    }
+
+    fn poll_discovery(&mut self) -> bool {
+        let Some(discovery) = &self.discovery else {
+            return false;
+        };
+        let mut peers = discovery.devices();
+        peers.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+        let events = discovery.poll();
+        let mut changed = peers.len() != self.peers.len()
+            || peers
+                .iter()
+                .zip(&self.peers)
+                .any(|(left, right)| left.id != right.id || left.name != right.name);
+        if changed {
+            if let Field::Peer(index) = self.focus {
+                self.focus = self
+                    .peers
+                    .get(index)
+                    .and_then(|peer| peers.iter().position(|candidate| candidate.id == peer.id))
+                    .map_or(Field::Direction, Field::Peer);
+            }
+            self.peers = peers;
+        }
+        for event in events {
+            match event {
+                Event::Incoming(offer) => {
+                    if self.live.is_some() || self.pending.is_some() {
+                        if !self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.id == offer.id)
+                        {
+                            if let Some(discovery) = &self.discovery {
+                                let _ = discovery.decline(&offer.id);
+                            }
+                        }
+                        continue;
+                    }
+                    self.overlay = None;
+                    self.return_from_help = None;
+                    self.pending = Some(Pending {
+                        id: offer.id,
+                        device: offer.device,
+                        direction: OfferDirection::Incoming,
+                    });
+                    self.approved = false;
+                    self.notice = None;
+                    self.focus(Field::Decline);
+                }
+                Event::Connected { id, device, config } if self.awaiting(&id) && self.approved => {
+                    self.pending = None;
+                    self.approved = false;
+                    if let Err((field, reason)) = self.start(config, &device) {
+                        self.connection_failed(device, reason);
+                        self.focus(field);
+                    }
+                }
+                Event::Declined { id, device } if self.awaiting(&id) => {
+                    self.connection_failed(device, "Connection request declined.".into());
+                }
+                Event::Expired { id, device } if self.awaiting(&id) => {
+                    self.connection_failed(device, "Connection request expired.".into());
+                }
+                Event::Failed {
+                    id,
+                    device,
+                    message,
+                } if self.awaiting(&id) => {
+                    self.connection_failed(device, message);
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
         changed
+    }
+
+    fn awaiting(&self, id: &str) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    fn connection_failed(&mut self, peer: Peer, message: String) {
+        self.pending = None;
+        self.approved = false;
+        self.retry_peer = Some(peer);
+        self.retry = true;
+        if matches!(self.focus, Field::Accept | Field::Decline | Field::Cancel) {
+            self.focus(Field::Retry);
+        }
+        self.notice = Some(Notice::Error(message));
+    }
+
+    fn offer(&mut self, peer: Peer) {
+        if let Err((field, reason)) = self.route() {
+            self.focus(field);
+            self.notice = Some(Notice::Error(reason));
+            return;
+        }
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+        match discovery.offer(&peer.id) {
+            Ok(id) => {
+                self.pending = Some(Pending {
+                    id,
+                    device: peer,
+                    direction: OfferDirection::Outgoing,
+                });
+                self.approved = true;
+                self.notice = None;
+                self.focus(Field::Cancel);
+            }
+            Err(error) => self.connection_failed(
+                peer,
+                format!("Could not send the connection request. {error}"),
+            ),
+        }
+    }
+
+    fn respond(&mut self, field: Field) {
+        if field == Field::Accept {
+            if let Err((field, reason)) = self.route() {
+                self.focus(field);
+                self.notice = Some(Notice::Error(reason));
+                return;
+            }
+        }
+        let (Some(discovery), Some(pending)) = (&self.discovery, &self.pending) else {
+            return;
+        };
+        let result = match field {
+            Field::Accept => discovery.accept(&pending.id),
+            Field::Decline => discovery.decline(&pending.id),
+            Field::Cancel => discovery.cancel(&pending.id),
+            _ => unreachable!(),
+        };
+        if let Err(error) = result {
+            self.notice = Some(Notice::Error(format!(
+                "Could not update the connection request. {error}"
+            )));
+            return;
+        }
+        if field == Field::Accept {
+            self.approved = true;
+            self.notice = Some(Notice::Info("Accepted. Connecting…"));
+            self.focus(Field::Cancel);
+            return;
+        }
+        let pending = self.pending.take().unwrap();
+        self.approved = false;
+        if field == Field::Cancel {
+            self.retry = true;
+            self.retry_peer = Some(pending.device);
+            self.notice = Some(Notice::Info("Connection request canceled."));
+            self.focus(Field::Retry);
+        } else {
+            self.notice = Some(Notice::Info("Connection request declined."));
+            self.focus(self.fields()[0]);
+        }
     }
 
     fn refresh(&mut self) {
@@ -528,12 +661,6 @@ impl App {
         self.overlay_scroll.reset();
     }
 
-    pub fn hide_on_focus_loss(&mut self) {
-        if matches!(self.overlay, Some(Overlay::Reveal(_))) {
-            self.close_overlay();
-        }
-    }
-
     pub fn help(&mut self) {
         if matches!(self.overlay, Some(Overlay::Edit(_) | Overlay::Picker(_))) {
             self.return_from_help = self.overlay.take();
@@ -541,28 +668,21 @@ impl App {
         self.open(Overlay::Help);
     }
 
-    fn reveal(&mut self) {
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.host_key.is_some())
-        {
-            self.reveal_seconds = REVEAL_TIME.as_secs();
-            self.open(Overlay::Reveal(Instant::now() + REVEAL_TIME));
-        }
-    }
-
     pub fn activate(&mut self, field: Field) {
+        if !self.fields().contains(&field) {
+            return;
+        }
         self.focus(field);
         match field {
-            Field::Role | Field::Direction | Field::Capture | Field::Output | Field::Jitter => {
+            Field::Direction | Field::Capture | Field::Output | Field::Jitter => {
                 if let Some(picker) = self.picker(field) {
                     self.open(Overlay::Picker(picker));
                 }
             }
-            Field::Bind => self.open(Overlay::Edit(Editor::new(field, self.bind_text()))),
-            Field::Remote => self.open(Overlay::Edit(Editor::new(field, &self.remote))),
-            Field::Key => self.open(Overlay::Edit(Editor::new(field, &self.join_key))),
+            Field::Port => self.open(Overlay::Edit(Editor::new(
+                field,
+                &self.audio_port.to_string(),
+            ))),
             Field::Headphones => {
                 self.headphones = !self.headphones;
                 self.notice = None;
@@ -571,30 +691,21 @@ impl App {
                 self.notice = None;
                 self.refresh();
             }
-            Field::Start => {
-                if let Err((field, reason)) = self.start() {
-                    self.focus(field);
-                    self.notice = Some(Notice::Error(reason));
+            Field::Peer(index) => self.offer(self.peers[index].clone()),
+            Field::Retry => {
+                if let Some(peer) = self.retry_peer.clone() {
+                    self.offer(peer);
+                } else {
+                    self.start_discovery();
                 }
             }
-            Field::Reveal => self.reveal(),
+            Field::Accept | Field::Decline | Field::Cancel => self.respond(field),
             Field::Disconnect => self.disconnect(),
         }
     }
 
     fn picker(&mut self, field: Field) -> Option<Picker> {
         let (title, choices, current) = match field {
-            Field::Role => (
-                "Connection role",
-                [
-                    (Role::Host, "Listen and generate a fresh pairing key"),
-                    (Role::Join, "Enter a host address and its pairing key"),
-                ]
-                .into_iter()
-                .map(|(role, detail)| choice(Value::Role(role), role.title(), detail))
-                .collect(),
-                Some(Value::Role(self.role)),
-            ),
             Field::Direction => (
                 "Audio direction",
                 [
@@ -675,12 +786,6 @@ impl App {
             return;
         };
         match choice.value {
-            Value::Role(role) => {
-                if self.role != role {
-                    self.join_key.zeroize();
-                }
-                self.role = role;
-            }
             Value::Direction(direction) => {
                 if direction == Direction::Duplex
                     && !self.capture().is_some_and(|d| d.kind == DeviceKind::Input)
@@ -712,9 +817,8 @@ impl App {
     }
 
     pub fn paste(&mut self, text: String) {
-        let input = Zeroizing::new(text);
         if let Some(Overlay::Edit(editor)) = &mut self.overlay {
-            editor.insert(input.trim());
+            editor.insert(text.trim());
             self.overlay_scroll.follow = true;
         }
     }
@@ -731,38 +835,25 @@ impl App {
         let Some(Overlay::Edit(editor)) = &mut self.overlay else {
             return;
         };
-        let text = editor.text.as_str();
-        let validation = match editor.field {
-            _ if text.is_empty() => Ok(()),
-            Field::Bind => parse_bind(text).map(|_| ()),
-            Field::Remote => parse_host(text).map(|_| ()),
-            Field::Key if text.len() != KEY_LENGTH => {
-                Err("Enter the host’s 64 hexadecimal characters.")
-            }
-            Field::Key => Ok(()),
-            _ => unreachable!(),
+        let Ok(port) = editor.text.parse::<u16>() else {
+            editor.error = Some("Enter a port from 1 to 65535.");
+            return;
         };
-        if let Err(error) = validation {
-            editor.error = Some(error);
-            self.overlay_scroll.follow = true;
+        if port == 0 {
+            editor.error = Some("Enter a port from 1 to 65535.");
             return;
         }
-        let Some(Overlay::Edit(mut editor)) = self.overlay.take() else {
-            unreachable!();
-        };
-        match editor.field {
-            Field::Bind if self.role == Role::Host => {
-                self.host_bind = if editor.text.is_empty() {
-                    HOST_BIND.into()
-                } else {
-                    editor.text.to_string()
-                };
+        if let Some(discovery) = &self.discovery {
+            if let Err(error) = discovery.set_audio_port(port) {
+                self.notice = Some(Notice::Error(format!(
+                    "Could not update the local audio listen port. {error}"
+                )));
+                self.close_overlay();
+                return;
             }
-            Field::Bind => self.join_bind = editor.text.to_string(),
-            Field::Remote => self.remote = editor.text.to_string(),
-            Field::Key => std::mem::swap(&mut self.join_key, &mut editor.text),
-            _ => unreachable!(),
         }
+        self.audio_port = port;
+        self.close_overlay();
         self.notice = None;
     }
 
@@ -794,8 +885,8 @@ impl App {
                     }
                 },
                 Overlay::Edit(_) => self.save_edit(),
-                Overlay::Help | Overlay::Reveal(_) => match key.code {
-                    KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::F(2) => {
+                Overlay::Help => match key.code {
+                    KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
                         self.close_overlay()
                     }
                     KeyCode::Up => self.overlay_scroll.shift(-1),
@@ -830,7 +921,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.help(),
             KeyCode::Char('d') if self.live.is_some() => self.disconnect(),
-            KeyCode::F(2) => self.reveal(),
+            KeyCode::Esc if self.fields().contains(&Field::Cancel) => self.activate(Field::Cancel),
             KeyCode::Tab | KeyCode::Down => self.move_focus(1),
             KeyCode::BackTab | KeyCode::Up => self.move_focus(-1),
             KeyCode::PageUp => self.body_scroll.shift(-8),
@@ -840,7 +931,7 @@ impl App {
         }
     }
 
-    fn start(&mut self) -> Result<(), (Field, String)> {
+    fn route(&self) -> Result<Route, (Field, String)> {
         let failure = |field, reason: &str| (field, reason.to_owned());
         if self.scanning() {
             return Err(failure(
@@ -880,83 +971,42 @@ impl App {
                 "Confirm headphones before starting duplex.",
             ));
         }
-        let mode = match self.role {
-            Role::Host => Mode::Host,
-            Role::Join => Mode::Join(
-                parse_host(&self.remote).map_err(|reason| failure(Field::Remote, reason))?,
-            ),
-        };
-        let bind: SocketAddr = if self.bind_text().is_empty() {
-            if matches!(mode, Mode::Join(host) if host.is_ipv6()) {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            }
-            .parse()
-            .unwrap()
-        } else {
-            parse_bind(self.bind_text()).map_err(|reason| failure(Field::Bind, reason))?
-        };
-        if matches!(mode, Mode::Join(host) if host.is_ipv4() != bind.is_ipv4()) {
-            return Err(failure(
-                Field::Bind,
-                "The bind address and host must use the same IP family.",
-            ));
-        }
-        let key = match self.role {
-            Role::Host => PairingKey::generate()
-                .map_err(|_| failure(Field::Start, "Could not generate a pairing key."))?,
-            Role::Join => self
-                .join_key
-                .parse()
-                .map_err(|_| failure(Field::Key, "Enter the host’s 64 hexadecimal characters."))?,
-        };
-        let host_key = (self.role == Role::Host).then(|| Zeroizing::new(key.to_string()));
-        let session = Session::start(Config {
-            bind,
-            mode,
-            key,
-            jitter_packets: self.jitter,
-        })
-        .map(Arc::new)
-        .map_err(|error| {
+        Ok(Route { capture, playback })
+    }
+
+    fn start(&mut self, mut config: Config, peer: &Peer) -> Result<(), (Field, String)> {
+        let route = self.route()?;
+        config.jitter_packets = self.jitter;
+        let session = Session::start(config).map(Arc::new).map_err(|error| {
             let field = if matches!(
                 error.kind(),
                 io::ErrorKind::AddrInUse
                     | io::ErrorKind::AddrNotAvailable
                     | io::ErrorKind::PermissionDenied
             ) {
-                Field::Bind
+                Field::Port
             } else {
-                Field::Start
+                Field::Retry
             };
             (
                 field,
                 format!("Could not start the UDP session ({})", error.kind()),
             )
         })?;
-        let local = session.local_addr();
-        let lan = if self.role == Role::Host {
-            lan_addresses(local)
-        } else {
-            Vec::new()
-        };
-        let capture_title = capture.as_ref().map(Device::title);
-        let output_title = playback.as_ref().map(Device::title);
-        let worker =
-            Worker::start(Arc::clone(&session), Route { capture, playback }).map_err(|error| {
-                (
-                    Field::Start,
-                    format!("Could not start audio processing ({})", error.kind()),
-                )
-            })?;
+        let capture_title = route.capture.as_ref().map(Device::title);
+        let output_title = route.playback.as_ref().map(Device::title);
+        let worker = Worker::start(Arc::clone(&session), route).map_err(|error| {
+            (
+                Field::Retry,
+                format!("Could not start audio processing ({})", error.kind()),
+            )
+        })?;
         let stats = session.stats();
         self.live = Some(Live {
             worker,
             session,
-            host_key,
-            local,
-            lan,
+            peer_name: peer.name.clone(),
+            peer: peer.clone(),
             capture: capture_title,
             output: output_title,
             stats,
@@ -964,14 +1014,11 @@ impl App {
             phase: Phase::Waiting,
             dropped_frames: 0,
         });
-        self.join_key.zeroize();
         self.headphones = false;
+        self.retry = false;
+        self.retry_peer = None;
         self.notice = None;
-        self.focus = if self.role == Role::Host {
-            Field::Reveal
-        } else {
-            Field::Disconnect
-        };
+        self.focus = Field::Disconnect;
         self.body_scroll.reset();
         Ok(())
     }
@@ -979,29 +1026,10 @@ impl App {
     fn disconnect(&mut self) {
         self.close_overlay();
         self.live = None;
-        self.focus = Field::Start;
+        self.focus = self.fields()[0];
         self.body_scroll.reset();
         self.notice = Some(Notice::Info("Disconnected. Local audio streams closed."));
     }
-}
-
-fn parse_host(text: &str) -> Result<SocketAddr, &'static str> {
-    let host: SocketAddr = text
-        .parse()
-        .map_err(|_| "Enter the host IP address and port.")?;
-    if host.port() == 0
-        || host.ip().is_unspecified()
-        || host.ip().is_multicast()
-        || host.ip() == IpAddr::from([255; 4])
-    {
-        return Err("Use a unicast host address with a nonzero port.");
-    }
-    Ok(host)
-}
-
-fn parse_bind(text: &str) -> Result<SocketAddr, &'static str> {
-    text.parse()
-        .map_err(|_| "Enter a local IP address and port.")
 }
 
 fn choice(value: Value, label: impl Into<String>, detail: impl Into<String>) -> Choice {
@@ -1026,26 +1054,4 @@ fn stats_changed(old: &Stats, new: &Stats) -> bool {
         || old.playback_underruns != new.playback_underruns
         || old.queued_frames != new.queued_frames
         || old.rtt_ms != new.rtt_ms
-}
-
-fn lan_addresses(local: SocketAddr) -> Vec<SocketAddr> {
-    if !local.ip().is_unspecified() {
-        return vec![local];
-    }
-    let mut addresses: Vec<_> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|interface| interface.ip())
-        .filter(|ip| {
-            ip.is_ipv4() == local.is_ipv4()
-                && !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
-        })
-        .map(|ip| SocketAddr::new(ip, local.port()))
-        .collect();
-    addresses.sort_unstable();
-    addresses.dedup();
-    addresses
 }

@@ -7,5 +7,9 @@ rust-version = "1.95"
 [dependencies]
 chacha20poly1305 = "0.10.1"
 getrandom = "0.3"
+hkdf = "0.12"
+mdns-sd = "0.22"
+sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"

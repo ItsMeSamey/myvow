@@ -25,7 +25,7 @@ use crate::{
     ui::{Hit, View},
 };
 
-pub(crate) const APP_NAME: &str = "VOW Voiceover Wi-Fi";
+pub(crate) const APP_NAME: &str = "VoiceOver Wi-Fi";
 
 const USAGE: &str = "  airbridge-desktop           Open the terminal interface\n  airbridge-desktop --devices List local PulseAudio/PipeWire routes\n  airbridge-desktop --smoke   Test pairing and stereo PCM on loopback\n";
 
@@ -115,34 +115,25 @@ fn terminal_ui() -> io::Result<()> {
     let mut last_tick = Instant::now();
     while !app.quit {
         let now = Instant::now();
-        if app
-            .tick_interval()
-            .is_some_and(|interval| now.duration_since(last_tick) >= interval)
-        {
-            redraw |= app.tick(now);
+        if now.duration_since(last_tick) >= app.tick_interval() {
+            redraw |= app.tick();
             last_tick = now;
         }
         if redraw {
             terminal.draw(|frame| view.draw(frame, &mut app))?;
         }
-        if let Some(interval) = app.tick_interval() {
-            let wait = (last_tick + interval).saturating_duration_since(Instant::now());
-            if !event::poll(wait)? {
-                redraw = false;
-                continue;
-            }
+        let wait = (last_tick + app.tick_interval()).saturating_duration_since(Instant::now());
+        if !event::poll(wait)? {
+            redraw = false;
+            continue;
         }
         let event = event::read()?;
         redraw = matches!(&event,
             Event::Key(key) if key.kind != KeyEventKind::Release
-        ) || matches!(
-            &event,
-            Event::Paste(_) | Event::FocusLost | Event::Resize(_, _)
-        );
+        ) || matches!(&event, Event::Paste(_) | Event::Resize(_, _));
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
             Event::Paste(text) => app.paste(text),
-            Event::FocusLost => app.hide_on_focus_loss(),
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(hit) = view.click(mouse.column, mouse.row) {

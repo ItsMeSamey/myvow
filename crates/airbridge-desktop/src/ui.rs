@@ -9,7 +9,9 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{jitter_label, App, Direction, Editor, Field, Live, Notice, Overlay, Role, Scroll},
+    app::{
+        jitter_label, App, Direction, Editor, Field, Live, Notice, OfferDirection, Overlay, Scroll,
+    },
     audio::Phase,
     APP_NAME,
 };
@@ -63,9 +65,8 @@ impl View {
             .min(94);
         let x = area.x + (area.width - width) / 2;
         let (state, state_style) = match app.live.as_ref().map(Live::phase) {
-            None => ("Setup", theme.dim),
-            Some(Phase::Waiting) if app.role == Role::Host => ("Waiting for peer", theme.strong),
-            Some(Phase::Waiting) => ("Pairing", theme.strong),
+            None => ("", theme.dim),
+            Some(Phase::Waiting) => ("Connecting", theme.strong),
             Some(Phase::Opening) => ("Opening audio", theme.strong),
             Some(Phase::Running) if app.live.as_ref().is_some_and(Live::waiting_for_audio) => {
                 ("Waiting for audio", theme.strong)
@@ -77,20 +78,16 @@ impl View {
             Block::default().style(theme.surface),
             Rect::new(area.x, area.y, area.width, 1),
         );
-        let brand = if usize::from(width) >= APP_NAME.width() + state.width() + 2 {
-            APP_NAME
-        } else {
-            "VOW"
-        };
-        let (wordmark, descriptor) = brand.split_at(3);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(wordmark, theme.accent),
-                Span::styled(descriptor, theme.strong),
-            ])),
-            header,
-        );
-        if usize::from(width) >= brand.width() + state.width() + 2 {
+        let brand = APP_NAME;
+        let icon = "▧";
+        let show_brand = usize::from(width) >= brand.width() + 2;
+        let mut title = vec![Span::styled(icon, theme.accent)];
+        if show_brand {
+            title.push(Span::styled(format!(" {brand}"), theme.strong));
+        }
+        frame.render_widget(Paragraph::new(Line::from(title)), header);
+        let title_width = if show_brand { brand.width() + 2 } else { 1 };
+        if !state.is_empty() && usize::from(width) >= title_width + state.width() + 2 {
             frame.render_widget(
                 Paragraph::new(Span::styled(state, state_style)).right_aligned(),
                 header,
@@ -102,27 +99,17 @@ impl View {
         let mut y = header.bottom() + u16::from(area.height >= 10);
         let footer_y = area.bottom() - 1;
         let mut rows = Rows::new(usize::from(width), theme);
-        let mut countdown_pinned = false;
         if let Some(overlay) = &app.overlay {
             let title = match overlay {
-                Overlay::Help => "VOW help",
-                Overlay::Reveal(_) => "Pairing key",
+                Overlay::Help => "VoiceOver Wi-Fi help",
                 Overlay::Picker(picker) => picker.title,
                 Overlay::Edit(editor) => editor.title(),
             };
             if footer_y.saturating_sub(y) >= 3 {
-                let heading = Rect::new(x, y, width, 1);
-                frame.render_widget(Paragraph::new(Line::styled(title, theme.panel)), heading);
-                if matches!(overlay, Overlay::Reveal(_)) {
-                    let countdown = format!("Hides in {} s", app.reveal_seconds);
-                    if usize::from(width) >= title.width() + countdown.width() + 2 {
-                        frame.render_widget(
-                            Paragraph::new(Line::styled(countdown, theme.accent)).right_aligned(),
-                            heading,
-                        );
-                        countdown_pinned = true;
-                    }
-                }
+                frame.render_widget(
+                    Paragraph::new(Line::styled(title, theme.panel)),
+                    Rect::new(x, y, width, 1),
+                );
                 y += 1;
             } else {
                 rows.heading(title);
@@ -130,7 +117,11 @@ impl View {
         } else if let Some((notice, is_error)) = match &app.notice {
             Some(Notice::Info(text)) => Some((*text, false)),
             Some(Notice::Error(text)) => Some((text.as_str(), true)),
-            None => app.scan_error.as_deref().map(|text| (text, true)),
+            None => app
+                .discovery_error
+                .as_deref()
+                .or(app.scan_error.as_deref())
+                .map(|text| (text, true)),
         } {
             let (notice, style) = if is_error {
                 (format!("Error · {notice}"), theme.error)
@@ -155,26 +146,6 @@ impl View {
         let mut cursor = None;
         match &app.overlay {
             Some(Overlay::Help) => rows.help(),
-            Some(Overlay::Reveal(_)) => {
-                if !countdown_pinned {
-                    rows.note(&format!("Hides in {} s", app.reveal_seconds), theme.dim);
-                }
-                if let Some(key) = app.live.as_ref().and_then(Live::key) {
-                    for start in (0..key.len()).step_by(rows.width) {
-                        let end = (start + rows.width).min(key.len());
-                        rows.line(
-                            Line::from(Span::styled(key[start..end].to_owned(), theme.accent)),
-                            None,
-                            false,
-                        );
-                    }
-                }
-                rows.blank();
-                rows.note(
-                    "Share the key and a host address privately with the joining device.",
-                    theme.dim,
-                );
-            }
             Some(Overlay::Picker(picker)) => {
                 for (index, choice) in picker.choices.iter().enumerate() {
                     let mut label = choice.label.clone();
@@ -191,7 +162,7 @@ impl View {
                     }
                 }
             }
-            Some(Overlay::Edit(editor)) => cursor = Some(rows.editor(editor, app.role)),
+            Some(Overlay::Edit(editor)) => cursor = Some(rows.editor(editor)),
             None => {
                 if let Some(live) = &app.live {
                     rows.live(app, live);
@@ -243,9 +214,6 @@ impl View {
 
     fn footer(&mut self, frame: &mut Frame<'_>, area: Rect, app: &App, indicator: &str) {
         let segments: &[(&str, Option<Hit>)] = match &app.overlay {
-            Some(Overlay::Reveal(_)) => {
-                &[("Esc Hide", Some(Hit::Close)), ("PgUp/PgDn Scroll", None)]
-            }
             Some(Overlay::Edit(_)) => &[
                 ("Esc Cancel", Some(Hit::Close)),
                 ("Enter Save", Some(Hit::Save)),
@@ -438,7 +406,12 @@ impl Rows {
     }
 
     fn action(&mut self, title: &str, hit: Hit, selected: bool, primary: bool) {
-        let prefix = if selected { "› " } else { "  " };
+        let prefix = match (self.width, selected) {
+            (1 | 2, _) => "",
+            (_, true) => "› ",
+            (_, false) => "  ",
+        };
+        let inset = prefix.width();
         let style = if selected {
             self.theme.accent
         } else {
@@ -455,11 +428,12 @@ impl Rows {
             );
             return;
         }
-        for (index, part) in wrap(title, self.width.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
-            let prefix = if index == 0 { prefix } else { "  " };
+        for (index, part) in wrap(title, self.width - inset).into_iter().enumerate() {
+            let prefix = if index == 0 || inset == 0 {
+                prefix
+            } else {
+                "  "
+            };
             self.line(
                 Line::styled(format!("{prefix}{}", part.trim_start()), style),
                 Some(hit),
@@ -469,9 +443,10 @@ impl Rows {
     }
 
     fn action_detail(&mut self, detail: &str, hit: Hit, selected: bool) {
-        for line in wrap(detail, self.width.saturating_sub(4).max(1)) {
+        let indent = if self.width > 4 { "    " } else { "" };
+        for line in wrap(detail, self.width - indent.width()) {
             self.line(
-                Line::styled(format!("    {line}"), self.theme.dim),
+                Line::styled(format!("{indent}{line}"), self.theme.dim),
                 Some(hit),
                 selected,
             );
@@ -518,35 +493,74 @@ impl Rows {
     }
 
     fn setup(&mut self, app: &App) {
-        self.heading("Connection");
-        let focus = app.focus;
-        self.setting("Role", app.role.title(), Field::Role, focus);
-        self.setting(
-            "Audio direction",
-            app.direction.title(),
-            Field::Direction,
-            focus,
-        );
-        if app.role == Role::Join {
-            self.setting(
-                "Host address",
-                if app.remote.is_empty() {
-                    "Enter IP address and port"
-                } else {
-                    &app.remote
-                },
-                Field::Remote,
-                focus,
-            );
-            let key = if app.key_len() == 0 {
-                "Paste or type the host key".into()
-            } else {
-                format!("Masked  ·  {} / 64 characters", app.key_len())
-            };
-            self.setting("Pairing key", &key, Field::Key, focus);
+        self.heading("Connect");
+        let fields = app.fields();
+        let action = |rows: &mut Self, label: &str, field, primary| {
+            if fields.contains(&field) {
+                rows.action(label, Hit::Field(field), app.focus == field, primary);
+            }
+        };
+        if let Some(pending) = &app.pending {
+            match pending.direction {
+                OfferDirection::Incoming if fields.contains(&Field::Cancel) => {
+                    self.note(
+                        &format!("Connecting to {}…", pending.device.name),
+                        self.theme.strong,
+                    );
+                }
+                OfferDirection::Incoming => {
+                    self.note(
+                        &format!("{} wants to connect", pending.device.name),
+                        self.theme.strong,
+                    );
+                    action(self, "Decline", Field::Decline, false);
+                    action(self, "Accept", Field::Accept, true);
+                }
+                OfferDirection::Outgoing => {
+                    self.note(
+                        &format!("Waiting for {} to accept", pending.device.name),
+                        self.theme.strong,
+                    );
+                    action(self, "Cancel request", Field::Cancel, false);
+                }
+            }
+        } else {
+            if app.peers.is_empty() && !app.retry {
+                self.note(
+                    "Looking for nearby devices on this network…",
+                    self.theme.dim,
+                );
+            } else if !app.peers.is_empty() {
+                self.note(
+                    "Select a nearby device to send a connection request.",
+                    self.theme.dim,
+                );
+            }
+            let mut counts = std::collections::HashMap::new();
+            for peer in &app.peers {
+                *counts.entry(peer.name.as_str()).or_insert(0) += 1;
+            }
+            let mut ordinals = std::collections::HashMap::new();
+            for (index, peer) in app.peers.iter().enumerate() {
+                let mut label = peer.name.clone();
+                if counts[peer.name.as_str()] > 1 {
+                    let ordinal = ordinals.entry(peer.name.as_str()).or_insert(0);
+                    *ordinal += 1;
+                    label = format!("{ordinal}. {label}");
+                }
+                action(self, &label, Field::Peer(index), false);
+            }
+            action(self, "Retry discovery", Field::Retry, true);
         }
         self.blank();
-        self.heading("Audio devices");
+
+        let setting = |rows: &mut Self, label: &str, value: &str, field| {
+            if fields.contains(&field) {
+                rows.setting(label, value, field, app.focus);
+            } else {
+                rows.note(&format!("{label}   {value}"), rows.theme.dim);
+            }
+        };
         let device_placeholder = if app.scanning() {
             "Scanning…"
         } else if app.scan_error.is_some() {
@@ -554,34 +568,41 @@ impl Rows {
         } else {
             "Select a device"
         };
+        setting(
+            self,
+            "Audio direction",
+            app.direction.title(),
+            Field::Direction,
+        );
         if app.direction.capture() {
-            self.setting(
+            setting(
+                self,
                 "Capture source",
                 &app.capture()
-                    .map(|d| d.title())
+                    .map(|device| device.title())
                     .unwrap_or_else(|| device_placeholder.into()),
                 Field::Capture,
-                focus,
             );
         }
         if app.direction.playback() {
-            self.setting(
+            setting(
+                self,
                 "Playback output",
                 &app.output()
-                    .map(|d| d.title())
+                    .map(|device| device.title())
                     .unwrap_or_else(|| device_placeholder.into()),
                 Field::Output,
-                focus,
             );
-            self.setting(
+            setting(
+                self,
                 "Receive buffer target",
                 &jitter_label(app.jitter),
                 Field::Jitter,
-                focus,
             );
         }
         if app.direction == Direction::Duplex {
-            self.setting(
+            setting(
+                self,
                 "Headphones",
                 if app.headphones {
                     "[x] I am using headphones"
@@ -589,82 +610,42 @@ impl Rows {
                     "[ ] I am using headphones"
                 },
                 Field::Headphones,
-                focus,
             );
         }
-        self.blank();
-        self.heading("Network");
-        self.setting(
-            "Local bind address",
-            if app.bind_text().is_empty() {
-                "Automatic"
+        setting(
+            self,
+            "Local audio listen port",
+            &app.audio_port.to_string(),
+            Field::Port,
+        );
+        action(
+            self,
+            if app.scanning() {
+                "Scanning sound devices…"
             } else {
-                app.bind_text()
+                "Rescan sound devices"
             },
-            Field::Bind,
-            focus,
-        );
-        self.blank();
-        let primary = if app.role == Role::Host {
-            "Start hosting"
-        } else {
-            "Join session"
-        };
-        self.action(
-            primary,
-            Hit::Field(Field::Start),
-            focus == Field::Start,
-            true,
-        );
-        let refresh = if app.scanning() {
-            "Scanning sound devices…"
-        } else {
-            "Rescan sound devices"
-        };
-        self.action(
-            refresh,
-            Hit::Field(Field::Refresh),
-            focus == Field::Refresh,
+            Field::Refresh,
             false,
         );
     }
 
     fn live(&mut self, app: &App, live: &Live) {
-        self.heading(&format!(
-            "{} session  ·  {}",
-            app.role.title(),
-            app.direction.title()
-        ));
+        self.heading("Connect");
+        self.note(
+            &format!("{}  ·  {}", live.peer_name, app.direction.title()),
+            self.theme.strong,
+        );
         let phase = match live.phase() {
-            Phase::Waiting if app.role == Role::Host => "Share a host address and the pairing key.",
-            Phase::Waiting => "Check the host address and key if pairing takes too long.",
-            Phase::Opening => "Peer paired. Opening the selected audio route.",
+            Phase::Waiting => "Connecting to the selected device…",
+            Phase::Opening => "Opening the selected audio route…",
             Phase::Running if live.waiting_for_audio() => {
-                "Peer paired. Check that the peer is sending audio."
+                "Waiting for the connected device to send audio."
             }
             Phase::Running => "48 kHz · 16-bit stereo PCM",
         };
         self.note(phase, self.theme.dim);
-        if app.role == Role::Host {
-            if live.lan.is_empty() {
-                self.note(
-                    "Host address   No LAN address found for this bind",
-                    self.theme.dim,
-                );
-            }
-            for address in &live.lan {
-                self.note(&format!("Host address   {address}"), self.theme.strong);
-            }
-        }
         self.blank();
-        if live.key().is_some() {
-            self.action(
-                "Reveal pairing key  [F2]",
-                Hit::Field(Field::Reveal),
-                app.focus == Field::Reveal,
-                true,
-            );
-        }
         self.action(
             "Disconnect  [D]",
             Hit::Field(Field::Disconnect),
@@ -672,22 +653,6 @@ impl Rows {
             false,
         );
         self.blank();
-        self.heading("Network");
-        self.note(&format!("Local bind     {}", live.local), self.theme.base);
-        let peer = live
-            .stats
-            .peer
-            .map(|address| address.to_string())
-            .unwrap_or_else(|| {
-                if app.role == Role::Join {
-                    format!("{} (pending)", app.remote)
-                } else {
-                    "—".into()
-                }
-            });
-        self.note(&format!("Peer           {peer}"), self.theme.base);
-        self.blank();
-        self.heading("Audio route");
         if let Some(capture) = &live.capture {
             self.note(&format!("Capture        {capture}"), self.theme.base);
         }
@@ -699,7 +664,6 @@ impl Rows {
             );
         }
         self.blank();
-        self.heading("Transport");
         let stats = &live.stats;
         self.metrics(
             format!("Sent packets            {}", stats.sent_packets),
@@ -740,24 +704,15 @@ impl Rows {
         }
     }
 
-    fn editor(&mut self, editor: &Editor, role: Role) -> Hit {
-        let secret = editor.field == Field::Key;
-        let desc = match editor.field {
-            Field::Key => "Paste or type the host’s 64 hexadecimal characters. The value stays masked.",
-            Field::Remote => "Enter an IPv4 address and port, or [IPv6]:port.",
-            Field::Bind if role == Role::Join => "Leave empty to choose a wildcard bind and an ephemeral UDP port.",
-            Field::Bind => "Enter a local IP address and UDP port. Leave empty for the default, or use port 0 for an ephemeral port.",
-            _ => unreachable!(),
-        };
+    fn editor(&mut self, editor: &Editor) -> Hit {
         if editor.error.is_none() {
-            self.note(desc, self.theme.dim);
+            self.note(
+                "Enter the UDP port this device listens on for audio.",
+                self.theme.dim,
+            );
             self.blank();
         }
-        let text: Vec<char> = if secret {
-            vec!['•'; editor.text.len()]
-        } else {
-            editor.text.chars().collect()
-        };
+        let text: Vec<char> = editor.text.chars().collect();
         let limit = self.width.saturating_sub(4).max(1);
         let start = editor.cursor.saturating_add(1).saturating_sub(limit);
         let before: String = text[start..editor.cursor].iter().collect();
@@ -786,12 +741,6 @@ impl Rows {
         if let Some(error) = editor.error {
             self.note(&format!("Error · {error}"), self.theme.error);
         }
-        if secret {
-            self.note(
-                &format!("{} / 64 characters", editor.text.len()),
-                self.theme.dim,
-            );
-        }
         self.blank();
         self.action("Save", Hit::Save, false, true);
         self.note(
@@ -804,10 +753,10 @@ impl Rows {
     fn help(&mut self) {
         self.heading("Controls");
         self.note("Tab / Shift+Tab or ↑ / ↓ move focus. Use Enter, Space, or click to activate a control. Scroll with the mouse wheel or PgUp / PgDn.", self.theme.base);
-        self.note("F1 or ? opens help. Esc closes a panel. D disconnects an active session. Q or Ctrl+C quits.", self.theme.base);
+        self.note("F1 or ? opens help. Esc closes a panel or cancels an outgoing request. D disconnects an active session. Q or Ctrl+C quits.", self.theme.base);
         self.blank();
-        self.heading("Pair on the same LAN");
-        self.note("Start the host, then share its LAN address and the 64-character key privately. F2 reveals the host key for 30 seconds. On the peer choose Join and enter both values.", self.theme.base);
+        self.heading("Connect");
+        self.note("Connect both devices to the same local network. Select a nearby device to send a request. The recipient can accept or decline, and the sender can cancel while waiting.", self.theme.base);
         self.blank();
         self.heading("Audio directions");
         self.note("Send opens capture only. Choose Desktop to send the output mix from that device, or Input to send a microphone or line input. Receive opens playback only.", self.theme.base);
@@ -858,17 +807,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_key_editor_keeps_validation_with_the_masked_input() {
+    fn compact_port_editor_keeps_validation_with_the_input() {
         let editor = Editor {
-            field: Field::Key,
-            text: "abc".to_owned().into(),
-            cursor: 3,
+            field: Field::Port,
+            text: "70000".to_owned(),
+            cursor: 5,
             replace: false,
-            error: Some("Enter the host’s 64 hexadecimal characters."),
+            error: Some("Enter a port from 1 to 65535."),
         };
         // A 38×8 terminal leaves 34 columns and five rows below the panel heading.
         let mut rows = Rows::new(34, Theme::new(false));
-        let cursor = rows.editor(&editor, Role::Join);
+        let cursor = rows.editor(&editor);
         let mut scroll = Scroll {
             offset: 0,
             follow: true,
@@ -880,7 +829,7 @@ mod tests {
             .map(|row| row.line.to_string())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(visible.contains("› •••"));
-        assert!(visible.contains("Error · Enter the host’s 64 hexadecimal characters."));
+        assert!(visible.contains("› 70000"));
+        assert!(visible.contains("Error · Enter a port from 1 to 65535."));
     }
 }

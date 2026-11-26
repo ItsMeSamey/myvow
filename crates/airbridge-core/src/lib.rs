@@ -3,6 +3,7 @@
 //! Capture and playback callbacks exchange interleaved stereo PCM with workers through
 //! bounded rings. A worker owns UDP reception and reordering; another owns audio sending.
 
+pub mod discovery;
 mod ring;
 mod wire;
 

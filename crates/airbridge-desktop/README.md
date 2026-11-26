@@ -1,20 +1,21 @@
-# VOW Voiceover Wi-Fi for Linux
+# VoiceOver Wi-Fi for Linux
 
-The VOW terminal client sends or receives live audio with one peer over UDP on the same LAN. It uses a running PulseAudio server or PipeWire's PulseAudio server (`pipewire-pulse`) for audio. The Linux build links to `libpulse.so.0` and works without the PulseAudio development package, `pactl`, `parec`, or `pacat`.
+The terminal client sends or receives live audio with one peer over UDP on the same LAN. It uses a running PulseAudio server or PipeWire's PulseAudio server (`pipewire-pulse`) for audio. The Linux build links to `libpulse.so.0` and works without the PulseAudio development package, `pactl`, `parec`, or `pacat`.
 
 ```sh
-cargo run -p airbridge-desktop
-cargo run -p airbridge-desktop -- --devices
-cargo run -p airbridge-desktop -- --smoke
+cargo run --locked --release -p airbridge-desktop
+cargo run --locked --release -p airbridge-desktop -- --devices
+cargo run --locked --release -p airbridge-desktop -- --smoke
 ```
 
 `--devices` lists capture sources and playback outputs with their Pulse names. The backend honors `PULSE_SERVER` through libpulse. `--smoke` uses two ephemeral loopback sockets and checks pairing and exact stereo PCM in both directions. It runs without an audio server or terminal, provided `libpulse.so.0` is installed.
 
-## Pair a peer
+## Connect to a peer
 
-1. In **Host**, choose an audio direction and start hosting. The host binds to UDP `0.0.0.0:49760` by default. Change **Local bind address** to listen on a particular local address or to use another port. Port `0` requests an ephemeral port.
-2. On the host, share a **Host address** reachable by the peer. Use **Reveal pairing key** or **F2** to read the fresh 64-character key and share it privately. The key hides after 30 seconds, on dismissal, or when a supporting terminal reports focus loss. Terminal recording can retain anything shown during the reveal.
-3. On the other device choose **Join**, enter the host IP and port, and paste the key into the masked editor. Use `[IPv6]:port` for an IPv6 address. The joiner defaults to a wildcard bind in the host's address family with an ephemeral port. Pair **Send ↔ Receive** or **Duplex ↔ Duplex**.
+1. Keep **Connect** open on both devices. Nearby devices appear automatically on the same trusted IPv4 LAN when mDNS multicast and direct connections between devices are allowed.
+2. Choose compatible audio directions and routes. Select a nearby device to send a request. The recipient chooses **Accept** or **Decline**. There are no addresses or keys to enter. Discovery names are not verified, so accept only requests you recognize.
+
+**Local audio listen port** defaults to UDP 49760. Only the audio host uses its configured port. Android is preferred as the audio host in a mixed Android–Linux pair, regardless of audio direction.
 
 | Local direction | Audio route | Peer direction |
 | --- | --- | --- |
@@ -34,16 +35,14 @@ Capture and playback streams open after the peer pairs and close when the core r
 | Page Up / Page Down | Scroll the current view. |
 | Esc | Dismiss the current panel or cancel an edit. |
 | F1 / ? | Open help. F1 also works while editing. |
-| F2 | Reveal the active host key. |
 | D | Disconnect from the session screen. |
 | Q / Ctrl+C | Quit from the main screen. Ctrl+C also works in panels. |
 
-Narrow terminals stack labels above values and scroll focused rows into view. `NO_COLOR=1` uses the terminal palette and keeps the focus marker. Terminals that support bracketed paste can paste a key in one action.
+Narrow terminals stack labels above values and scroll focused rows into view. `NO_COLOR=1` uses the terminal palette and keeps the focus marker.
 
 ## Format and latency
 
 - The stream uses 48,000 frames per second, with two signed 16-bit little-endian samples per frame. Each 120-frame packet carries 480 PCM bytes and represents 2.5 ms. Continuous PCM is 1.536 Mbit/s per direction before transport overhead.
 - The **Receive buffer target** accepts 1–8 packets (2.5–20 ms). Its default is 2 packets (5 ms). The client also requests a 5 ms Pulse record fragment and a 5 ms playback target, with a 2.5 ms playback prebuffer and minimum request. PulseAudio, PipeWire, and hardware may negotiate other values. The client's Pulse write and capture work per iteration is bounded.
-- The session screen shows peer and bind addresses, selected audio routes, audio packet counters, local capture drops in frames, and the network round trip. Receive modes also show playback underruns and queued audio in milliseconds. Local capture drops include whole frames rejected by the bounded core capture queue or skipped when a capture fragment exceeds the worker's processing budget. Missing playback samples are filled with silence. End-to-end audio latency also depends on both devices, the receive buffer target, scheduling, and the LAN. [PulseAudio stream buffering](https://www.freedesktop.org/software/pulseaudio/doxygen/streams.html)
-- Use a unicast address and a reachable UDP port. The TUI lists local candidate addresses for a wildcard bind, and the peer needs an address reachable on its own network. The client has no relay or automatic peer discovery.
+- The session screen shows the peer name, selected audio routes, audio packet counters, local capture drops in frames, and the network round trip. Receive modes also show playback underruns and queued audio in milliseconds. Local capture drops include whole frames rejected by the bounded core capture queue or skipped when a capture fragment exceeds the worker's processing budget. Missing playback samples are filled with silence. End-to-end audio latency also depends on both devices, the receive buffer target, scheduling, and the LAN. [PulseAudio stream buffering](https://www.freedesktop.org/software/pulseaudio/doxygen/streams.html)
 - Android-originated audio follows Android's playback capture rules, including consent and the source app's capture policy. Protected app playback remains unavailable through the bridge. [Android playback capture rules](https://developer.android.com/media/platform/av-capture)

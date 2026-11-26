@@ -12,15 +12,12 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import java.io.IOException
-import java.net.Inet4Address
 
 class BridgeService : Service() {
     private val main = Handler(Looper.getMainLooper())
@@ -50,7 +47,7 @@ class BridgeService : Service() {
         worker = Handler(workerThread.looper)
         notifications = requireNotNull(getSystemService(NotificationManager::class.java))
         notifications.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "VOW sessions", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_ID, "${getString(R.string.app_name)} sessions", NotificationManager.IMPORTANCE_LOW),
         )
     }
 
@@ -75,7 +72,8 @@ class BridgeService : Service() {
             if (plan.source != null &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
             ) throw SecurityException()
-            startForeground(NOTIFICATION_ID, notification("Starting session"), foregroundTypes(plan))
+            val detail = if (plan.peerName.isBlank()) "Starting session" else "Connecting to ${plan.peerName}"
+            startForeground(NOTIFICATION_ID, notification(detail), foregroundTypes(plan))
         } catch (_: RuntimeException) {
             finishSession("Android could not start audio access. Check permissions and try again.")
             return START_NOT_STICKY
@@ -99,13 +97,11 @@ class BridgeService : Service() {
 
     private fun openSession(request: StartRequest) {
         val plan = request.plan
-        var failure = "Could not open the audio link. Check the address, port, and device audio output."
+        var failure = "Could not open the audio link. Check the local audio port and device audio output."
         try {
-            val key = request.key ?: NativeBridge.generateKey()
             val bind = if (plan.role == Role.HOST) "0.0.0.0:${plan.port}" else "0.0.0.0:0"
-            nativeHandle = NativeBridge.start(bind, plan.peer, key, JITTER_PACKETS, plan.receive)
+            nativeHandle = NativeBridge.start(bind, plan.peer, request.key, JITTER_PACKETS, plan.receive)
             check(nativeHandle != 0L)
-            val local = NativeBridge.localAddress(nativeHandle)
 
             if (plan.source == AudioSource.PLAYBACK) {
                 failure = "Playback access could not start. Start again and approve Android’s sharing prompt."
@@ -127,12 +123,10 @@ class BridgeService : Service() {
                 }
             }
 
-            val endpoint = if (plan.role == Role.HOST) wifiEndpoint(local.substringAfterLast(':')) else null
             main.post {
                 if (!active) return@post
-                BridgeRuntime.hostKey = key.takeIf { plan.role == Role.HOST }
-                BridgeRuntime.publish(BridgeSnapshot(Phase.WAITING, plan, endpoint))
-                updateNotification("Waiting for peer")
+                BridgeRuntime.publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan))
+                updatePeerNotification(Phase.WAITING, plan)
             }
             receivedAtPairing = 0
             pollStats()
@@ -163,7 +157,7 @@ class BridgeService : Service() {
                 val waitingForAudio = phase == Phase.CONNECTED && current.plan?.receive == true && !receivedAudio
                 BridgeRuntime.publish(current.copy(phase = phase, stats = stats, waitingForAudio = waitingForAudio))
                 if (current.phase != phase) {
-                    updateNotification(if (phase == Phase.CONNECTED) "Peer connected" else "Waiting for peer")
+                    updatePeerNotification(phase, current.plan)
                 }
             }
         } catch (_: Exception) {
@@ -175,24 +169,10 @@ class BridgeService : Service() {
 
     private val statsPoll = Runnable { pollStats() }
 
-    private fun wifiEndpoint(port: String): String? {
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return null
-        val network = manager.activeNetwork ?: return null
-        val capabilities = manager.getNetworkCapabilities(network) ?: return null
-        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        ) return null
-        val address = manager.getLinkProperties(network)?.linkAddresses
-            ?.map { it.address }
-            ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
-        return address?.hostAddress?.let { "$it:$port" }
-    }
-
     private fun finishSession(error: String? = null) {
         if (!active) return
         active = false
         stopping = true
-        BridgeRuntime.hostKey = null
         terminalState = BridgeSnapshot(
             phase = if (error == null) Phase.IDLE else Phase.ERROR,
             error = error,
@@ -241,7 +221,6 @@ class BridgeService : Service() {
     override fun onDestroy() {
         destroyed = true
         active = false
-        BridgeRuntime.hostKey = null
         BridgeRuntime.pending = null
         if (BridgeRuntime.snapshot.running) BridgeRuntime.publish(terminalState)
         worker.post {
@@ -251,7 +230,13 @@ class BridgeService : Service() {
         super.onDestroy()
     }
 
-    private fun updateNotification(detail: String) {
+    private fun updatePeerNotification(phase: Phase, plan: SessionPlan?) {
+        val peerName = plan?.peerName?.takeIf { it.isNotBlank() }
+        val detail = if (phase == Phase.CONNECTED) {
+            peerName?.let { "Connected to $it" } ?: "Peer connected"
+        } else {
+            "Waiting for ${peerName ?: "peer"}"
+        }
         if (Build.VERSION.SDK_INT < 33 ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         ) notifications.notify(NOTIFICATION_ID, notification(detail))
@@ -267,7 +252,7 @@ class BridgeService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("VOW")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(detail)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(open)

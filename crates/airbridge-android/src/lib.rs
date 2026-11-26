@@ -11,6 +11,7 @@ use jni::JNIEnv;
 
 #[cfg(target_os = "android")]
 mod aaudio;
+mod discovery;
 #[cfg(target_os = "android")]
 use aaudio::AudioStream;
 
