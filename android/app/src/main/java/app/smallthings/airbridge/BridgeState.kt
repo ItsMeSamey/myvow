@@ -10,31 +10,33 @@ internal const val JITTER_PACKETS = 2
 internal const val DEFAULT_SEND = false
 internal const val DEFAULT_RECEIVE = true
 
-internal enum class Role { HOST, JOIN }
 internal enum class AudioSource { MICROPHONE, PLAYBACK }
 internal enum class Phase { IDLE, STARTING, WAITING, CONNECTED, STOPPING, ERROR }
 
 internal data class SessionPlan(
-    val role: Role,
-    val port: Int,
-    val peer: String?,
     val source: AudioSource?,
     val receive: Boolean,
     val peerName: String = "",
 )
 
-// Never serialize or log this object. The key and one-use projection grant live only in memory.
+// The native reservation and the one-use projection grant stay in memory.
 internal class StartRequest(
     val plan: SessionPlan,
-    val key: String,
+    val reservation: String,
     val projectionGrant: Intent?,
 )
+
+internal sealed interface RouteChange {
+    class Send(val source: AudioSource?, val projectionGrant: Intent? = null) : RouteChange
+    class Receive(val enabled: Boolean) : RouteChange
+}
 
 internal data class BridgeSnapshot(
     val phase: Phase = Phase.IDLE,
     val plan: SessionPlan? = null,
     val stats: NativeStats? = null,
     val waitingForAudio: Boolean = false,
+    val routePending: Boolean = false,
     val error: String? = null,
 ) {
     val running: Boolean
@@ -45,6 +47,7 @@ internal data class BridgeSnapshot(
 /** In-process state, read and updated on the main thread. */
 internal object BridgeRuntime {
     var pending: StartRequest? = null
+    var changeRoute: ((RouteChange) -> Unit)? = null
     var snapshot = BridgeSnapshot()
         private set
 

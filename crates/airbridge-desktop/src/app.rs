@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::UdpSocket,
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -33,6 +34,7 @@ pub enum Direction {
     Send,
     Receive,
     Duplex,
+    Paused,
 }
 
 impl Direction {
@@ -41,20 +43,22 @@ impl Direction {
             Self::Send => "Send",
             Self::Receive => "Receive",
             Self::Duplex => "Duplex",
+            Self::Paused => "Paused",
         }
     }
 
     pub fn capture(self) -> bool {
-        self != Self::Receive
+        matches!(self, Self::Send | Self::Duplex)
     }
     pub fn playback(self) -> bool {
-        self != Self::Send
+        matches!(self, Self::Receive | Self::Duplex)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Peer(usize),
+    Connect,
     Accept,
     Decline,
     Cancel,
@@ -64,7 +68,6 @@ pub enum Field {
     Output,
     Jitter,
     Headphones,
-    Port,
     Refresh,
     Disconnect,
 }
@@ -113,110 +116,6 @@ pub struct Picker {
 pub enum Overlay {
     Help,
     Picker(Picker),
-    Edit(Editor),
-}
-
-pub struct Editor {
-    pub field: Field,
-    pub text: String,
-    pub cursor: usize,
-    pub replace: bool,
-    pub error: Option<&'static str>,
-}
-
-impl Editor {
-    fn new(field: Field, text: &str) -> Self {
-        Self {
-            field,
-            text: text.to_owned(),
-            cursor: text.len(),
-            replace: true,
-            error: None,
-        }
-    }
-
-    pub fn title(&self) -> &'static str {
-        match self.field {
-            Field::Port => "Local audio listen port",
-            _ => unreachable!(),
-        }
-    }
-
-    fn insert(&mut self, input: &str) {
-        if input.is_empty() {
-            return;
-        }
-        let current_len = if self.replace { 0 } else { self.text.len() };
-        if !input.bytes().all(|byte| byte.is_ascii_digit()) || current_len + input.len() > 5 {
-            self.error = Some("Enter a port from 1 to 65535.");
-            return;
-        }
-        if self.replace {
-            self.clear();
-        }
-        self.text.insert_str(self.cursor, input);
-        self.cursor += input.len();
-        self.error = None;
-    }
-
-    fn clear(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
-        self.replace = false;
-        self.error = None;
-    }
-
-    fn key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.replace = true
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.clear(),
-            KeyCode::Left => {
-                self.cursor = if self.replace {
-                    0
-                } else {
-                    self.cursor.saturating_sub(1)
-                };
-                self.replace = false;
-            }
-            KeyCode::Right => {
-                self.cursor = if self.replace {
-                    self.text.len()
-                } else {
-                    (self.cursor + 1).min(self.text.len())
-                };
-                self.replace = false;
-            }
-            KeyCode::Home => {
-                self.cursor = 0;
-                self.replace = false;
-            }
-            KeyCode::End => {
-                self.cursor = self.text.len();
-                self.replace = false;
-            }
-            KeyCode::Backspace | KeyCode::Delete if self.replace => self.clear(),
-            KeyCode::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
-                self.text.remove(self.cursor);
-                self.error = None;
-            }
-            KeyCode::Delete if self.cursor < self.text.len() => {
-                self.text.remove(self.cursor);
-                self.error = None;
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let mut bytes = [0; 4];
-                self.insert(c.encode_utf8(&mut bytes));
-            }
-            _ => {}
-        }
-    }
 }
 
 pub enum Notice {
@@ -225,15 +124,13 @@ pub enum Notice {
 }
 
 pub struct Live {
-    worker: Worker,
+    worker: Option<Worker>,
+    route: Route,
     session: Arc<Session>,
     pub peer_name: String,
     peer: Peer,
-    pub capture: Option<String>,
-    pub output: Option<String>,
     pub stats: Stats,
     connection_deadline: Instant,
-    first_audio_deadline: Option<Instant>,
     phase: Phase,
     dropped_frames: u64,
 }
@@ -250,40 +147,25 @@ impl Live {
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames
     }
-
-    pub fn waiting_for_audio(&self) -> bool {
-        self.output.is_some() && self.phase() == Phase::Running && self.stats.received_packets == 0
-    }
-
-    fn timed_out_without_audio(&mut self, stats: &Stats, now: Instant) -> bool {
-        stats.peer.is_some()
-            && self.output.is_some()
-            && self.capture.is_none()
-            && stats.received_packets == 0
-            && now
-                >= *self
-                    .first_audio_deadline
-                    .get_or_insert(now + AUDIO_START_TIMEOUT)
-    }
 }
 
 pub struct App {
     pub direction: Direction,
-    pub audio_port: u16,
     pub peers: Vec<Peer>,
     pub pending: Option<Pending>,
     pub retry: bool,
     pub discovery_error: Option<String>,
     discovery: Option<Discovery>,
-    retry_peer: Option<Peer>,
+    selected_peer_id: Option<String>,
     approved: bool,
     capture: Option<String>,
+    duplex_capture: Option<String>,
     output: Option<String>,
     pub jitter: usize,
     pub headphones: bool,
     pub focus: Field,
     pub overlay: Option<Overlay>,
-    return_from_help: Option<Overlay>,
+    help_return: Option<Overlay>,
     pub body_scroll: Scroll,
     pub overlay_scroll: Scroll,
     pub live: Option<Live>,
@@ -294,25 +176,25 @@ pub struct App {
     pub quit: bool,
 }
 
-impl App {
-    pub fn new() -> Self {
-        let mut app = Self {
+impl Default for App {
+    fn default() -> Self {
+        Self {
             direction: Direction::Send,
-            audio_port: DEFAULT_AUDIO_PORT,
             peers: Vec::new(),
             pending: None,
             retry: false,
             discovery_error: None,
             discovery: None,
-            retry_peer: None,
+            selected_peer_id: None,
             approved: false,
             capture: None,
+            duplex_capture: None,
             output: None,
             jitter: audio::TARGET_PACKETS,
             headphones: false,
             focus: Field::Direction,
             overlay: None,
-            return_from_help: None,
+            help_return: None,
             body_scroll: Scroll::default(),
             overlay_scroll: Scroll::default(),
             live: None,
@@ -321,7 +203,13 @@ impl App {
             devices: Devices::default(),
             scan: None,
             quit: false,
-        };
+        }
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        let mut app = Self::default();
         app.refresh();
         app.start_discovery();
         app
@@ -335,7 +223,15 @@ impl App {
         self.devices
             .captures
             .iter()
-            .find(|d| self.capture.as_ref() == Some(&d.name))
+            .find(|d| self.selected_capture().as_ref() == Some(&d.name))
+    }
+
+    fn selected_capture(&self) -> &Option<String> {
+        if self.direction == Direction::Duplex {
+            &self.duplex_capture
+        } else {
+            &self.capture
+        }
     }
 
     pub fn output(&self) -> Option<&Device> {
@@ -346,20 +242,23 @@ impl App {
     }
 
     pub fn fields(&self) -> Vec<Field> {
-        if self.live.is_some() {
-            return vec![Field::Disconnect];
-        }
-        let mut fields = match &self.pending {
-            Some(pending) if self.approved || pending.direction == OfferDirection::Outgoing => {
-                return vec![Field::Cancel];
-            }
-            Some(_) => vec![Field::Decline, Field::Accept],
-            None => {
-                let mut fields: Vec<_> = (0..self.peers.len()).map(Field::Peer).collect();
-                if self.retry {
-                    fields.push(Field::Retry);
+        let mut fields = if self.live.is_some() {
+            vec![Field::Disconnect]
+        } else {
+            match &self.pending {
+                Some(pending) if self.approved || pending.direction == OfferDirection::Outgoing => {
+                    vec![Field::Cancel]
                 }
-                fields
+                Some(_) => vec![Field::Decline, Field::Accept],
+                None => {
+                    let mut fields: Vec<_> = (0..self.peers.len()).map(Field::Peer).collect();
+                    if self.selected_peer().is_some() {
+                        fields.push(Field::Connect);
+                    } else if self.retry && self.discovery.is_none() {
+                        fields.push(Field::Retry);
+                    }
+                    fields
+                }
             }
         };
         fields.push(Field::Direction);
@@ -367,13 +266,13 @@ impl App {
             fields.push(Field::Capture);
         }
         if self.direction.playback() {
-            fields.extend([Field::Output, Field::Jitter]);
+            fields.push(Field::Output);
+            if self.live.is_none() {
+                fields.push(Field::Jitter);
+            }
         }
         if self.direction == Direction::Duplex {
             fields.push(Field::Headphones);
-        }
-        if self.pending.is_none() {
-            fields.push(Field::Port);
         }
         fields.push(Field::Refresh);
         fields
@@ -389,7 +288,7 @@ impl App {
             changed = true;
             match self.scan.take().unwrap().join() {
                 Ok(Ok(devices)) => {
-                    if self.capture.is_none() && self.direction != Direction::Duplex {
+                    if self.capture.is_none() {
                         self.capture = devices
                             .captures
                             .iter()
@@ -404,6 +303,7 @@ impl App {
                             .map(|d| d.name.clone());
                     }
                     self.devices = devices;
+                    self.apply_audio_route();
                 }
                 Ok(Err(error)) => {
                     self.devices = Devices::default();
@@ -418,27 +318,23 @@ impl App {
         if let Some(live) = &mut self.live {
             let stats = live.session.stats();
             let now = Instant::now();
-            let phase = live.worker.phase();
-            let dropped_frames = live.worker.dropped_frames();
+            let audio_error = live.worker.as_mut().and_then(Worker::finished_error);
+            if let Some(error) = audio_error {
+                live.worker = None;
+                self.notice = Some(Notice::Error(error));
+                changed = true;
+            }
+            let phase = live.worker.as_ref().map_or(Phase::Paused, Worker::phase);
+            let dropped_frames = live.worker.as_ref().map_or(0, Worker::dropped_frames);
             changed |= stats_changed(&live.stats, &stats)
                 || live.phase != phase
                 || live.dropped_frames != dropped_frames;
             let failure = if stats.peer.is_none() && live.stats.peer.is_some() {
-                Some("Other device disconnected. Send a new request to reconnect.".to_owned())
+                Some("Peer disconnected.".to_owned())
             } else if stats.peer.is_none() && now >= live.connection_deadline {
-                Some(
-                    "Audio link did not start. Check the network and the host’s listen port."
-                        .to_owned(),
-                )
-            } else if live.timed_out_without_audio(&stats, now) {
-                Some(
-                    "No audio arrived. Enable sending on the other device and try again."
-                        .to_owned(),
-                )
+                Some("Connection timed out.".to_owned())
             } else {
-                live.worker
-                    .finished_error()
-                    .map(|error| format!("Audio disconnected. {error}"))
+                None
             };
             live.stats = stats;
             live.phase = phase;
@@ -447,7 +343,6 @@ impl App {
                 let peer = live.peer.clone();
                 self.disconnect();
                 self.connection_failed(peer, message);
-                self.focus(Field::Retry);
                 changed = true;
             }
         }
@@ -463,7 +358,7 @@ impl App {
             .unwrap_or_else(|| "Desktop".into());
         match Discovery::start(DiscoveryConfig {
             name,
-            audio_port: self.audio_port,
+            audio_port: DEFAULT_AUDIO_PORT,
             prefer_host: false,
         }) {
             Ok(discovery) => {
@@ -480,28 +375,40 @@ impl App {
         }
     }
 
+    pub fn selected_peer(&self) -> Option<&Peer> {
+        let id = self.selected_peer_id.as_deref()?;
+        self.peers.iter().find(|peer| peer.id == id)
+    }
+
+    fn update_peers(&mut self, mut peers: Vec<Peer>) -> bool {
+        peers.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+        if self.peers == peers {
+            return false;
+        }
+        if let Field::Peer(index) = self.focus {
+            self.focus = self
+                .peers
+                .get(index)
+                .and_then(|peer| peers.iter().position(|candidate| candidate.id == peer.id))
+                .map_or(Field::Direction, Field::Peer);
+        }
+        self.peers = peers;
+        if self.selected_peer().is_none() {
+            self.selected_peer_id = None;
+            if self.focus == Field::Connect {
+                self.focus(self.fields()[0]);
+            }
+        }
+        true
+    }
+
     fn poll_discovery(&mut self) -> bool {
         let Some(discovery) = &self.discovery else {
             return false;
         };
-        let mut peers = discovery.devices();
-        peers.sort_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
+        let peers = discovery.devices();
         let events = discovery.poll();
-        let mut changed = peers.len() != self.peers.len()
-            || peers
-                .iter()
-                .zip(&self.peers)
-                .any(|(left, right)| left.id != right.id || left.name != right.name);
-        if changed {
-            if let Field::Peer(index) = self.focus {
-                self.focus = self
-                    .peers
-                    .get(index)
-                    .and_then(|peer| peers.iter().position(|candidate| candidate.id == peer.id))
-                    .map_or(Field::Direction, Field::Peer);
-            }
-            self.peers = peers;
-        }
+        let mut changed = self.update_peers(peers);
         for event in events {
             match event {
                 Event::Incoming(offer) => {
@@ -518,7 +425,7 @@ impl App {
                         continue;
                     }
                     self.overlay = None;
-                    self.return_from_help = None;
+                    self.help_return = None;
                     self.pending = Some(Pending {
                         id: offer.id,
                         device: offer.device,
@@ -528,12 +435,19 @@ impl App {
                     self.notice = None;
                     self.focus(Field::Decline);
                 }
-                Event::Connected { id, device, config } if self.awaiting(&id) && self.approved => {
+                Event::Connected {
+                    id,
+                    device,
+                    config,
+                    socket,
+                } if self.awaiting(&id) && self.approved => {
                     self.pending = None;
                     self.approved = false;
-                    if let Err((field, reason)) = self.start(config, &device) {
-                        self.connection_failed(device, reason);
-                        self.focus(field);
+                    if let Err(error) = self.start(config, socket, &device) {
+                        self.connection_failed(
+                            device,
+                            format!("Could not start UDP session: {error}"),
+                        );
                     }
                 }
                 Event::Declined { id, device } if self.awaiting(&id) => {
@@ -565,30 +479,20 @@ impl App {
     fn connection_failed(&mut self, peer: Peer, message: String) {
         self.pending = None;
         self.approved = false;
-        self.retry_peer = Some(peer);
         self.retry = true;
-        if matches!(self.focus, Field::Accept | Field::Decline | Field::Cancel) {
-            self.focus(Field::Retry);
+        if self.peers.iter().any(|nearby| nearby.id == peer.id) {
+            self.selected_peer_id = Some(peer.id);
         }
+        let focus = if self.selected_peer().is_some() {
+            Field::Connect
+        } else {
+            self.fields()[0]
+        };
+        self.focus(focus);
         self.notice = Some(Notice::Error(message));
     }
 
-    pub fn retry_label(&self) -> &'static str {
-        match &self.retry_peer {
-            Some(peer) if self.peers.iter().any(|nearby| nearby.id == peer.id) => {
-                "Retry connection"
-            }
-            Some(_) => "Choose a device",
-            None => "Retry discovery",
-        }
-    }
-
     fn offer(&mut self, peer: Peer) {
-        if let Err((field, reason)) = self.route() {
-            self.focus(field);
-            self.notice = Some(Notice::Error(reason));
-            return;
-        }
         let Some(discovery) = &self.discovery else {
             return;
         };
@@ -611,13 +515,6 @@ impl App {
     }
 
     fn respond(&mut self, field: Field) {
-        if field == Field::Accept {
-            if let Err((field, reason)) = self.route() {
-                self.focus(field);
-                self.notice = Some(Notice::Error(reason));
-                return;
-            }
-        }
         let (Some(discovery), Some(pending)) = (&self.discovery, &self.pending) else {
             return;
         };
@@ -635,17 +532,19 @@ impl App {
         }
         if field == Field::Accept {
             self.approved = true;
-            self.notice = Some(Notice::Info("Accepted. Connecting…"));
+            self.notice = None;
             self.focus(Field::Cancel);
             return;
         }
-        let pending = self.pending.take().unwrap();
+        self.pending = None;
         self.approved = false;
         if field == Field::Cancel {
-            self.retry = true;
-            self.retry_peer = Some(pending.device);
             self.notice = Some(Notice::Info("Connection request canceled."));
-            self.focus(Field::Retry);
+            if self.selected_peer().is_some() {
+                self.focus(Field::Connect);
+            } else {
+                self.focus(self.fields()[0]);
+            }
         } else {
             self.notice = Some(Notice::Info("Connection request declined."));
             self.focus(self.fields()[0]);
@@ -690,7 +589,7 @@ impl App {
 
     pub fn close_overlay(&mut self) {
         self.overlay = if matches!(self.overlay, Some(Overlay::Help)) {
-            self.return_from_help.take()
+            self.help_return.take()
         } else {
             None
         };
@@ -698,10 +597,12 @@ impl App {
     }
 
     pub fn help(&mut self) {
-        if matches!(self.overlay, Some(Overlay::Edit(_) | Overlay::Picker(_))) {
-            self.return_from_help = self.overlay.take();
+        if matches!(self.overlay, Some(Overlay::Help)) {
+            self.close_overlay();
+        } else {
+            self.help_return = self.overlay.take();
+            self.open(Overlay::Help);
         }
-        self.open(Overlay::Help);
     }
 
     pub fn activate(&mut self, field: Field) {
@@ -715,34 +616,25 @@ impl App {
                     self.open(Overlay::Picker(picker));
                 }
             }
-            Field::Port => self.open(Overlay::Edit(Editor::new(
-                field,
-                &self.audio_port.to_string(),
-            ))),
             Field::Headphones => {
                 self.headphones = !self.headphones;
-                self.notice = None;
+                self.apply_audio_route();
             }
             Field::Refresh => {
                 self.notice = None;
                 self.refresh();
             }
-            Field::Peer(index) => self.offer(self.peers[index].clone()),
-            Field::Retry => {
-                if let Some(peer) = self.retry_peer.clone() {
-                    if self.peers.iter().any(|nearby| nearby.id == peer.id) {
-                        self.offer(peer);
-                    } else {
-                        self.retry = false;
-                        self.retry_peer = None;
-                        self.focus(self.fields()[0]);
-                        self.notice =
-                            Some(Notice::Info("Select the device when it appears nearby."));
-                    }
-                } else {
-                    self.start_discovery();
+            Field::Peer(index) => {
+                self.selected_peer_id = Some(self.peers[index].id.clone());
+                self.notice = None;
+                self.focus(Field::Connect);
+            }
+            Field::Connect => {
+                if let Some(peer) = self.selected_peer().cloned() {
+                    self.offer(peer);
                 }
             }
+            Field::Retry => self.start_discovery(),
             Field::Accept | Field::Decline | Field::Cancel => self.respond(field),
             Field::Disconnect => self.disconnect(),
         }
@@ -753,23 +645,13 @@ impl App {
             Field::Direction => (
                 "Audio direction",
                 [
-                    (
-                        Direction::Send,
-                        "Send a desktop mix or audio input to the peer",
-                    ),
-                    (
-                        Direction::Receive,
-                        "Play the peer’s audio through a local output",
-                    ),
-                    (
-                        Direction::Duplex,
-                        "Use an audio input and output with headphones",
-                    ),
+                    Direction::Send,
+                    Direction::Receive,
+                    Direction::Duplex,
+                    Direction::Paused,
                 ]
                 .into_iter()
-                .map(|(direction, detail)| {
-                    choice(Value::Direction(direction), direction.title(), detail)
-                })
+                .map(|direction| choice(Value::Direction(direction), direction.title(), ""))
                 .collect(),
                 Some(Value::Direction(self.direction)),
             ),
@@ -781,7 +663,7 @@ impl App {
                     .filter(|d| self.direction != Direction::Duplex || d.kind == DeviceKind::Input)
                     .map(|d| choice(Value::Capture(d.name.clone()), d.title(), &d.name))
                     .collect(),
-                self.capture.clone().map(Value::Capture),
+                self.selected_capture().clone().map(Value::Capture),
             ),
             Field::Output => (
                 "Playback output",
@@ -805,9 +687,7 @@ impl App {
         let choices: Vec<Choice> = choices;
         if choices.is_empty() {
             if !self.scanning() && self.scan_error.is_none() {
-                self.notice = Some(Notice::Error(
-                    "No eligible devices found. Check your audio server and rescan.".into(),
-                ));
+                self.notice = Some(Notice::Error("No eligible sound devices.".into()));
             }
             return None;
         }
@@ -823,6 +703,9 @@ impl App {
     }
 
     pub fn choose(&mut self, index: usize) {
+        if !matches!(self.overlay, Some(Overlay::Picker(_))) {
+            return;
+        }
         let Some(Overlay::Picker(picker)) = self.overlay.take() else {
             return;
         };
@@ -831,74 +714,31 @@ impl App {
         };
         match choice.value {
             Value::Direction(direction) => {
-                if direction == Direction::Duplex
-                    && !self.capture().is_some_and(|d| d.kind == DeviceKind::Input)
-                {
-                    self.capture = None;
-                }
-                if direction == Direction::Send && self.capture.is_none() {
-                    self.capture = self
-                        .devices
-                        .captures
-                        .iter()
-                        .find(|d| d.kind == DeviceKind::Monitor && d.is_default)
-                        .map(|d| d.name.clone());
+                if self.direction != direction {
+                    self.headphones = false;
                 }
                 self.direction = direction;
-                self.headphones = false;
             }
             Value::Capture(source) => {
-                self.capture = Some(source);
-                self.headphones = false;
+                if self.direction == Direction::Duplex {
+                    if self.duplex_capture.as_ref() != Some(&source) {
+                        self.headphones = false;
+                    }
+                    self.duplex_capture = Some(source);
+                } else {
+                    self.capture = Some(source);
+                }
             }
             Value::Output(output) => {
+                if self.output.as_ref() != Some(&output) {
+                    self.headphones = false;
+                }
                 self.output = Some(output);
-                self.headphones = false;
             }
             Value::Jitter(jitter) => self.jitter = jitter,
         }
         self.notice = None;
-    }
-
-    pub fn paste(&mut self, text: String) {
-        if let Some(Overlay::Edit(editor)) = &mut self.overlay {
-            editor.insert(text.trim());
-            self.overlay_scroll.follow = true;
-        }
-    }
-
-    pub fn place_cursor(&mut self, index: usize) {
-        if let Some(Overlay::Edit(editor)) = &mut self.overlay {
-            editor.cursor = index.min(editor.text.len());
-            editor.replace = false;
-            self.overlay_scroll.follow = true;
-        }
-    }
-
-    pub fn save_edit(&mut self) {
-        let Some(Overlay::Edit(editor)) = &mut self.overlay else {
-            return;
-        };
-        let Ok(port) = editor.text.parse::<u16>() else {
-            editor.error = Some("Enter a port from 1 to 65535.");
-            return;
-        };
-        if port == 0 {
-            editor.error = Some("Enter a port from 1 to 65535.");
-            return;
-        }
-        if let Some(discovery) = &self.discovery {
-            if let Err(error) = discovery.set_audio_port(port) {
-                self.notice = Some(Notice::Error(format!(
-                    "Could not update the local audio listen port. {error}"
-                )));
-                self.close_overlay();
-                return;
-            }
-        }
-        self.audio_port = port;
-        self.close_overlay();
-        self.notice = None;
+        self.apply_audio_route();
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -906,12 +746,8 @@ impl App {
             self.quit = true;
             return;
         }
-        if key.code == KeyCode::F(1) {
-            if matches!(self.overlay, Some(Overlay::Help)) {
-                self.close_overlay();
-            } else {
-                self.help();
-            }
+        if matches!(key.code, KeyCode::F(1) | KeyCode::Char('?')) {
+            self.help();
             return;
         }
         if let Some(overlay) = &mut self.overlay {
@@ -920,23 +756,12 @@ impl App {
                 return;
             }
             match overlay {
-                Overlay::Edit(editor) if key.code != KeyCode::Enter => match key.code {
-                    KeyCode::PageUp => self.overlay_scroll.shift(-8),
-                    KeyCode::PageDown => self.overlay_scroll.shift(8),
-                    _ => {
-                        editor.key(key);
-                        self.overlay_scroll.follow = true;
-                    }
-                },
-                Overlay::Edit(_) => self.save_edit(),
                 Overlay::Help => match key.code {
-                    KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q') => {
-                        self.close_overlay()
-                    }
                     KeyCode::Up => self.overlay_scroll.shift(-1),
                     KeyCode::Down => self.overlay_scroll.shift(1),
                     KeyCode::PageUp => self.overlay_scroll.shift(-8),
                     KeyCode::PageDown => self.overlay_scroll.shift(8),
+                    KeyCode::Enter | KeyCode::Char('q') => self.close_overlay(),
                     _ => {}
                 },
                 Overlay::Picker(picker) => {
@@ -963,7 +788,6 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.help(),
             KeyCode::Char('d') if self.live.is_some() => self.disconnect(),
             KeyCode::Esc if self.fields().contains(&Field::Cancel) => self.activate(Field::Cancel),
             KeyCode::Tab | KeyCode::Down => self.move_focus(1),
@@ -975,105 +799,91 @@ impl App {
         }
     }
 
-    fn route(&self) -> Result<Route, (Field, String)> {
-        let failure = |field, reason: &str| (field, reason.to_owned());
-        if self.scanning() {
-            return Err(failure(
-                Field::Refresh,
-                "Sound device discovery is still running.",
-            ));
-        }
-        if let Some(error) = &self.scan_error {
-            return Err((Field::Refresh, error.clone()));
-        }
+    fn route(&self) -> Result<Route, &'static str> {
         let capture = if self.direction.capture() {
-            let device = self
-                .capture()
-                .ok_or_else(|| failure(Field::Capture, "Select a capture source."))?;
+            let device = self.capture().ok_or("Select a capture source.")?;
             if self.direction == Direction::Duplex && device.kind != DeviceKind::Input {
-                return Err(failure(
-                    Field::Capture,
-                    "Duplex requires an audio input such as a microphone.",
-                ));
+                return Err("Duplex requires an input source.");
             }
             Some(device.clone())
         } else {
             None
         };
         let playback = if self.direction.playback() {
-            Some(
-                self.output()
-                    .ok_or_else(|| failure(Field::Output, "Select a playback output."))?
-                    .clone(),
-            )
+            Some(self.output().ok_or("Select a playback output.")?.clone())
         } else {
             None
         };
         if self.direction == Direction::Duplex && !self.headphones {
-            return Err(failure(
-                Field::Headphones,
-                "Confirm headphones before starting duplex.",
-            ));
+            return Err("Confirm headphones for duplex.");
         }
         Ok(Route { capture, playback })
     }
 
-    fn start(&mut self, mut config: Config, peer: &Peer) -> Result<(), (Field, String)> {
-        let route = self.route()?;
+    fn apply_audio_route(&mut self) {
+        if self.live.is_none() {
+            return;
+        }
+        let route = self.route();
+        let live = self.live.as_mut().unwrap();
+        let route = match route {
+            Ok(route) => {
+                self.notice = None;
+                route
+            }
+            Err(reason) => {
+                self.notice = Some(Notice::Error(reason.into()));
+                Route::default()
+            }
+        };
+        if live.worker.is_some() && live.route == route {
+            return;
+        }
+        // Close both old streams before opening either new one. In particular,
+        // an output must never overlap capture from a desktop monitor.
+        live.worker = None;
+        live.route = route;
+        live.phase = Phase::Waiting;
+        match Worker::start(Arc::clone(&live.session), live.route.clone()) {
+            Ok(worker) => live.worker = Some(worker),
+            Err(error) => {
+                self.notice = Some(Notice::Error(format!("Could not start audio: {error}")))
+            }
+        }
+    }
+
+    fn start(&mut self, mut config: Config, socket: UdpSocket, peer: &Peer) -> io::Result<()> {
         config.jitter_packets = self.jitter;
-        let session = Session::start(config).map(Arc::new).map_err(|error| {
-            let field = if matches!(
-                error.kind(),
-                io::ErrorKind::AddrInUse
-                    | io::ErrorKind::AddrNotAvailable
-                    | io::ErrorKind::PermissionDenied
-            ) {
-                Field::Port
-            } else {
-                Field::Retry
-            };
-            (
-                field,
-                format!("Could not start the UDP session ({})", error.kind()),
-            )
-        })?;
-        let capture_title = route.capture.as_ref().map(Device::title);
-        let output_title = route.playback.as_ref().map(Device::title);
-        let worker = Worker::start(Arc::clone(&session), route).map_err(|error| {
-            (
-                Field::Retry,
-                format!("Could not start audio processing ({})", error.kind()),
-            )
-        })?;
+        let session = Arc::new(Session::start_with_socket(config, socket)?);
+        self.overlay = None;
+        self.help_return = None;
         let stats = session.stats();
         self.live = Some(Live {
-            worker,
+            worker: None,
+            route: Route::default(),
             session,
             peer_name: peer.name.clone(),
             peer: peer.clone(),
-            capture: capture_title,
-            output: output_title,
             stats,
             connection_deadline: Instant::now() + AUDIO_START_TIMEOUT,
-            first_audio_deadline: None,
             phase: Phase::Waiting,
             dropped_frames: 0,
         });
-        self.headphones = false;
         self.retry = false;
-        self.retry_peer = None;
-        self.notice = None;
         self.focus = Field::Disconnect;
         self.body_scroll.reset();
+        self.apply_audio_route();
         Ok(())
     }
 
     fn disconnect(&mut self) {
-        self.close_overlay();
+        self.overlay = None;
+        self.help_return = None;
         self.live = None;
+        self.headphones = false;
         self.focus = self.fields()[0];
         self.body_scroll.reset();
-        self.notice = Some(Notice::Info("Disconnected. Local audio streams closed."));
+        self.notice = Some(Notice::Info("Disconnected."));
     }
 }
 
@@ -1099,4 +909,180 @@ fn stats_changed(old: &Stats, new: &Stats) -> bool {
         || old.playback_underruns != new.playback_underruns
         || old.queued_frames != new.queued_frames
         || old.rtt_ms != new.rtt_ms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airbridge_core::{Mode, PairingKey};
+    use std::net::SocketAddr;
+
+    const LOOPBACK: SocketAddr =
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+    fn start_host(app: &mut App, key: PairingKey) -> SocketAddr {
+        let socket = UdpSocket::bind(LOOPBACK).unwrap();
+        let bind = socket.local_addr().unwrap();
+        app.start(
+            Config {
+                bind,
+                mode: Mode::Host,
+                key,
+                jitter_packets: 1,
+            },
+            socket,
+            &Peer {
+                id: "test".into(),
+                name: "Loopback".into(),
+            },
+        )
+        .unwrap();
+        bind
+    }
+
+    #[test]
+    fn selecting_a_peer_focuses_connect_and_tracks_its_id() {
+        let mut app = App::default();
+        let mut target = Peer {
+            id: "target".into(),
+            name: "Alpha".into(),
+        };
+        let other = Peer {
+            id: "other".into(),
+            name: "Beta".into(),
+        };
+        app.update_peers(vec![target.clone(), other.clone()]);
+        app.focus(Field::Peer(0));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.focus == Field::Connect);
+        assert_eq!(app.selected_peer(), Some(&target));
+        assert!(app.pending.is_none());
+
+        target.name = "Zulu".into();
+        app.update_peers(vec![target.clone(), other.clone()]);
+        assert_eq!(app.peers[0], other);
+        assert_eq!(app.selected_peer(), Some(&target));
+        assert!(app.focus == Field::Connect);
+
+        let replacement = Peer {
+            id: "replacement".into(),
+            name: target.name,
+        };
+        app.update_peers(vec![other, replacement]);
+        assert!(app.selected_peer().is_none());
+        assert!(!app.fields().contains(&Field::Connect));
+        app.activate(Field::Connect);
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn handshake_timeout_applies_with_audio_paused() {
+        let mut app = App {
+            direction: Direction::Paused,
+            ..App::default()
+        };
+        start_host(&mut app, PairingKey::generate().unwrap());
+        app.live.as_mut().unwrap().connection_deadline = Instant::now();
+        app.tick();
+        assert!(app.live.is_none());
+        assert!(app.retry);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Pulse server with a default null sink and null source"]
+    fn live_direction_changes_keep_the_reserved_socket_and_peer() {
+        let devices = audio::discover().unwrap();
+        let output = devices
+            .outputs
+            .iter()
+            .find(|device| device.is_default)
+            .unwrap();
+        assert_eq!(output.name, "vow_test");
+        let capture = devices
+            .captures
+            .iter()
+            .find(|device| device.name == "vow_test.monitor")
+            .unwrap();
+        let input = devices
+            .captures
+            .iter()
+            .find(|device| device.name == "vow_input" && device.kind == DeviceKind::Input)
+            .unwrap();
+        let mut app = App {
+            duplex_capture: Some(input.name.clone()),
+            capture: Some(capture.name.clone()),
+            output: Some(output.name.clone()),
+            devices,
+            direction: Direction::Paused,
+            ..App::default()
+        };
+        let host_key = PairingKey::generate().unwrap();
+        let join_key = zeroize::Zeroizing::new(host_key.to_string())
+            .parse()
+            .unwrap();
+        let bind = start_host(&mut app, host_key);
+        let join = Session::start(Config {
+            bind: LOOPBACK,
+            mode: Mode::Join(bind),
+            key: join_key,
+            jitter_packets: 1,
+        })
+        .unwrap();
+        let session = Arc::clone(&app.live.as_ref().unwrap().session);
+        let wait = |app: &mut App, phase| {
+            let end = Instant::now() + Duration::from_secs(4);
+            loop {
+                app.tick();
+                let live = app.live.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&live.session, &session));
+                if live.phase() == phase {
+                    assert_eq!(live.stats.peer, Some(join.local_addr()));
+                    break;
+                }
+                assert!(Instant::now() < end, "audio phase timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&mut app, Phase::Paused);
+
+        let select_direction = |app: &mut App, index| {
+            app.activate(Field::Direction);
+            app.choose(index);
+        };
+        select_direction(&mut app, 0); // Send
+        wait(&mut app, Phase::Running);
+        let end = Instant::now() + Duration::from_secs(3);
+        while join.stats().received_packets == 0 {
+            assert!(Instant::now() < end, "no Pulse capture packets received");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        select_direction(&mut app, 2); // Duplex
+        wait(&mut app, Phase::Paused);
+        app.activate(Field::Headphones);
+        wait(&mut app, Phase::Running);
+        app.activate(Field::Headphones);
+        wait(&mut app, Phase::Paused);
+
+        select_direction(&mut app, 3); // Pause
+        wait(&mut app, Phase::Paused);
+        select_direction(&mut app, 1); // Resume receive
+        wait(&mut app, Phase::Running);
+        assert_eq!(session.local_addr(), bind);
+        // A silent peer can remain connected beyond the original receive timeout.
+        let end = Instant::now() + AUDIO_START_TIMEOUT + Duration::from_millis(100);
+        while Instant::now() < end {
+            wait(&mut app, Phase::Running);
+            assert_eq!(session.stats().received_packets, 0);
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        drop(join);
+        let end = Instant::now() + Duration::from_secs(4);
+        while app.live.is_some() && Instant::now() < end {
+            app.tick();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.live.is_none());
+    }
 }

@@ -12,31 +12,24 @@ cargo run --locked --release -p airbridge-desktop -- --smoke
 
 ## Connect to a peer
 
-1. Keep **Connect** open on both devices. Nearby devices appear automatically on the same trusted IPv4 LAN when mDNS multicast and direct connections between devices are allowed.
-2. Choose compatible audio directions and routes. Select a nearby device to send a request. The recipient chooses **Accept** or **Decline**. There are no addresses or keys to enter. Discovery names are not verified, so accept only requests you recognize.
+Select a peer under **Nearby devices** on the same IPv4 LAN, then activate **Connect** under **Connection**. The recipient can **Accept** or **Decline** under **Connection**. Accept requests from devices you recognize. The audio host prefers UDP 49760 and automatically uses an available port when needed. Android is preferred as the audio host in a mixed Android–Linux pair.
 
-**Local audio listen port** defaults to UDP 49760. Only the audio host uses its configured port. Android is preferred as the audio host in a mixed Android–Linux pair, regardless of audio direction.
+Choose **Audio direction** before or during a connection. **Send** opens capture only, **Receive** opens playback only, and **Paused** closes both local streams. A **Desktop** capture source sends the whole mix of the selected output. **Duplex** requires a local input source and headphone confirmation. Use headphones on both devices to avoid feedback.
 
-| Local direction | Audio route | Peer direction |
-| --- | --- | --- |
-| Send (initial setting) | Capture only. A **Desktop** source is the whole mix of one output's monitor. An **Input** source can be a microphone or line input. | Receive |
-| Receive | Playback only, to the selected output. | Send |
-| Duplex | Capture from a selected input and play to a selected output. Both users should use headphones. This client requires local headphone confirmation and excludes monitors from the duplex picker. | Duplex |
-
-Capture and playback streams open after the peer pairs and close when the core reports that the peer has left, on disconnect, or on an audio failure. The client pins streams to their selected Pulse devices. For a device change, disconnect, rescan, and select the desired route. A monitor includes every application routed to its output. Route those applications to a separate output when a separate mix is needed. External audio loopbacks or speaker-to-microphone sound can still cause feedback in duplex.
+A live route change closes the previous Pulse streams before opening the requested streams on their selected devices. This can cause a brief local interruption. The UDP session stays connected through reroutes, pauses, and sound-device failures. A peer can pause sending without triggering a disconnect. The receive buffer target is set when the UDP session starts.
 
 ## Terminal controls
 
 | Control | Action |
 | --- | --- |
-| Tab / Shift+Tab or ↑ / ↓ | Move focus. In a picker, ↑ / ↓ moves through choices. |
-| Enter or Space | Activate a setup or session control, or choose an item in a picker. Use Enter to save text. |
-| Mouse click / wheel | Activate a visible row, place the cursor in an editor, or scroll the current view. |
+| Tab / Shift+Tab or ↑ / ↓ | Move focus or navigate a picker. |
+| Enter or Space | Activate the focused control or select an item. |
+| Mouse click / wheel | Activate a row or scroll. |
 | Page Up / Page Down | Scroll the current view. |
-| Esc | Dismiss the current panel or cancel an edit. |
-| F1 / ? | Open help. F1 also works while editing. |
-| D | Disconnect from the session screen. |
-| Q / Ctrl+C | Quit from the main screen. Ctrl+C also works in panels. |
+| F1 / ? | Open help. |
+| Esc | Close a picker or cancel a pending request. |
+| D | Disconnect. |
+| Q / Ctrl+C | Quit. |
 
 Narrow terminals stack labels above values and scroll focused rows into view. `NO_COLOR=1` uses the terminal palette and keeps the focus marker.
 

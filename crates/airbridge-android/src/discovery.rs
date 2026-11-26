@@ -1,20 +1,35 @@
 use std::collections::HashMap;
 use std::io;
+use std::net::UdpSocket;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use airbridge_core::discovery::{Device, Discovery, DiscoveryConfig, Event, Offer};
-use airbridge_core::Mode;
+use airbridge_core::Config;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring, JNI_FALSE};
 use jni::JNIEnv;
 
 use super::{jni_call, BridgeError};
 
+const MAX_RESERVATIONS: usize = 32;
+const RESERVATION_TTL: Duration = Duration::from_secs(30);
+
+struct Reservation {
+    expires_at: Instant,
+    config: Config,
+    socket: UdpSocket,
+}
+
 #[derive(Default)]
 struct DiscoveryRegistry {
     last_handle: jlong,
+    last_reservation: u64,
     active: HashMap<jlong, Discovery>,
+    reservations: HashMap<String, Reservation>,
+    reaper_running: bool,
 }
 
 fn registry() -> MutexGuard<'static, DiscoveryRegistry> {
@@ -58,72 +73,47 @@ fn string_array(env: &mut JNIEnv<'_>, fields: &[String]) -> Result<jobjectArray,
     Ok(array.into_raw())
 }
 
-fn event_fields(event: Event) -> [String; 8] {
-    let (kind, id, device, bind, remote, key, detail) = match event {
-        Event::Incoming(Offer { id, device }) => (
-            "incoming",
-            id,
-            device,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ),
-        Event::Connected { id, device, config } => {
-            let remote = match config.mode {
-                Mode::Host => String::new(),
-                Mode::Join(peer) => peer.to_string(),
+pub(super) fn take_reservation(token: &str) -> Option<(Config, UdpSocket)> {
+    registry()
+        .reservations
+        .remove(token)
+        .filter(|reservation| reservation.expires_at > Instant::now())
+        .map(|reservation| (reservation.config, reservation.socket))
+}
+
+fn reap_reservations() {
+    loop {
+        let delay = {
+            let mut registry = registry();
+            let now = Instant::now();
+            registry
+                .reservations
+                .retain(|_, reservation| reservation.expires_at > now);
+            let Some(next) = registry.reservations.values().map(|r| r.expires_at).min() else {
+                registry.reaper_running = false;
+                return;
             };
-            (
-                "connected",
-                id,
-                device,
-                config.bind.to_string(),
-                remote,
-                config.key.to_string(),
-                String::new(),
-            )
-        }
-        Event::Declined { id, device } => (
-            "declined",
-            id,
-            device,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ),
-        Event::Expired { id, device } => (
-            "expired",
-            id,
-            device,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ),
-        Event::Failed {
-            id,
-            device,
-            message,
-        } => (
-            "failed",
-            id,
-            device,
-            String::new(),
-            String::new(),
-            String::new(),
-            message,
-        ),
-    };
+            next.saturating_duration_since(now)
+        };
+        thread::sleep(delay);
+    }
+}
+
+fn event_fields(
+    kind: &str,
+    id: String,
+    device: Device,
+    token: String,
+    detail: String,
+) -> [String; 8] {
     [
         kind.into(),
         id,
         device.id,
         device.name,
-        bind,
-        remote,
-        key,
+        String::new(),
+        String::new(),
+        token,
         detail,
     ]
 }
@@ -253,9 +243,82 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_poll(
     handle: jlong,
 ) -> jobjectArray {
     jni_call(env, ptr::null_mut(), |env| {
-        let events = with_discovery(handle, |discovery| Ok(discovery.poll()))?;
-        let fields: Vec<_> = events.into_iter().flat_map(event_fields).collect();
-        string_array(env, &fields)
+        let mut registry = registry();
+        let events = registry
+            .active
+            .get(&handle)
+            .ok_or(BridgeError::Input("Discovery handle is not active"))?
+            .poll();
+        let now = Instant::now();
+        registry
+            .reservations
+            .retain(|_, reservation| reservation.expires_at > now);
+        let mut pending = HashMap::new();
+        let fields: Vec<_> = events
+            .into_iter()
+            .flat_map(|event| {
+                let (kind, id, device, token, detail) = match event {
+                    Event::Incoming(Offer { id, device }) => {
+                        ("incoming", id, device, String::new(), String::new())
+                    }
+                    Event::Connected {
+                        id,
+                        device,
+                        config,
+                        socket,
+                    } => {
+                        let next = registry.last_reservation.checked_add(1).filter(|_| {
+                            registry.reservations.len() + pending.len() < MAX_RESERVATIONS
+                        });
+                        if let Some(next) = next {
+                            registry.last_reservation = next;
+                            let token = next.to_string();
+                            pending.insert(
+                                token.clone(),
+                                Reservation {
+                                    expires_at: now + RESERVATION_TTL,
+                                    config,
+                                    socket,
+                                },
+                            );
+                            ("connected", id, device, token, String::new())
+                        } else {
+                            (
+                                "failed",
+                                id,
+                                device,
+                                String::new(),
+                                "Could not reserve the discovered connection".into(),
+                            )
+                        }
+                    }
+                    Event::Declined { id, device } => {
+                        ("declined", id, device, String::new(), String::new())
+                    }
+                    Event::Expired { id, device } => {
+                        ("expired", id, device, String::new(), String::new())
+                    }
+                    Event::Failed {
+                        id,
+                        device,
+                        message,
+                    } => ("failed", id, device, String::new(), message),
+                };
+                event_fields(kind, id, device, token, detail)
+            })
+            .collect();
+        let array = string_array(env, &fields)?;
+        // Publish only after JNI allocation succeeds. The service can then claim
+        // the socket even if the activity closes discovery before the handoff.
+        if !pending.is_empty() && !registry.reaper_running {
+            thread::Builder::new()
+                .name("airbridge-reservations".into())
+                .spawn(reap_reservations)
+                .map_err(discovery_error)?;
+            registry.reaper_running = true;
+        }
+        registry.reservations.extend(pending);
+        Ok(array)
     })
 }
 

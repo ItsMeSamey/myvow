@@ -7,13 +7,13 @@ Live audio between a Linux desktop and an Android phone on the same Wi-Fi networ
 1. Open VoiceOver Wi-Fi on both devices and keep the **Connect** screens open. Both devices need a trusted local network with IPv4 reachability and mDNS multicast. Guest networks with client isolation can block discovery or the connection.
 2. Set the audio direction. For desktop **Send**, enable Android **Play peer audio**. For desktop **Receive**, enable Android **Send local audio**. For desktop **Duplex**, enable both Android switches, use headphones on both devices, and confirm headphones on desktop.
 3. To send the desktop output mix, select **Desktop** and the monitor for the output your app uses. For microphone or line input, choose **Input**. On Android, **Microphone** requires microphone permission. **Device playback** also requires Android’s playback-capture consent.
-4. Select a device from the automatically discovered nearby list. The recipient chooses **Accept** or **Decline**. There are no addresses or keys to enter. Discovery names are not verified, so accept only requests you recognize.
+4. Select a device in **Nearby devices** and choose **Connect**. The recipient chooses **Accept** or **Decline**. Accept requests from devices you recognize. You can change the audio direction during the session.
 
-The local audio port defaults to UDP 49760. Only the device selected to host the audio transport uses its configured port. Android is preferred as the audio host in an Android–Linux pair, regardless of which device sends audio or starts the request.
+VoiceOver Wi-Fi discovers peers through mDNS. Each app tries UDP port 49760 and advances to the next port if it is busy. The selected audio host shares its bound port in the connection offer, so discovery and pairing work when different devices use different ports.
 
 Android playback capture is subject to Android’s app capture policies, including on rooted devices. Apps that opt out of capture stay excluded. [Android playback capture](https://developer.android.com/media/platform/av-capture)
 
-Use Tab and Shift-Tab to move through the terminal interface, Enter to activate, and ? for keyboard help. **Waiting for audio** means the peer has paired and no audio packets have arrived for that connection. Check that the peer is set to send. The connection displays the network round trip, current playback queue in milliseconds, and packet counters.
+Use Tab and Shift-Tab to move through the terminal interface, Enter to activate, and ? for keyboard help. **Waiting for audio** means the peer is connected and has yet to send audio. You can pause audio and leave the connection open.
 
 ## Run the desktop app
 

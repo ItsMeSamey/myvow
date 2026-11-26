@@ -9,9 +9,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    app::{
-        jitter_label, App, Direction, Editor, Field, Live, Notice, OfferDirection, Overlay, Scroll,
-    },
+    app::{jitter_label, App, Direction, Field, Live, Notice, OfferDirection, Overlay, Scroll},
     audio::Phase,
     APP_NAME,
 };
@@ -22,8 +20,6 @@ pub enum Hit {
     Choice(usize),
     Help,
     Close,
-    Save,
-    Cursor(usize),
 }
 
 pub struct View {
@@ -43,12 +39,7 @@ impl View {
         self.hits
             .iter()
             .find(|(area, _)| x >= area.x && x < area.right() && y >= area.y && y < area.bottom())
-            .map(|(area, hit)| match hit {
-                Hit::Cursor(start) => {
-                    Hit::Cursor(start + usize::from(x - area.x).saturating_sub(2))
-                }
-                other => *other,
-            })
+            .map(|(_, hit)| *hit)
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, app: &mut App) {
@@ -68,10 +59,7 @@ impl View {
             None => ("", theme.dim),
             Some(Phase::Waiting) => ("Connecting", theme.strong),
             Some(Phase::Opening) => ("Opening audio", theme.strong),
-            Some(Phase::Running) if app.live.as_ref().is_some_and(Live::waiting_for_audio) => {
-                ("Waiting for audio", theme.strong)
-            }
-            Some(Phase::Running) => ("Streaming", theme.accent),
+            Some(Phase::Running | Phase::Paused) => ("Connected", theme.accent),
         };
         let header = Rect::new(x, area.y, width, 1);
         frame.render_widget(
@@ -101,9 +89,8 @@ impl View {
         let mut rows = Rows::new(usize::from(width), theme);
         if let Some(overlay) = &app.overlay {
             let title = match overlay {
-                Overlay::Help => "VoiceOver Wi-Fi help",
+                Overlay::Help => "Help",
                 Overlay::Picker(picker) => picker.title,
-                Overlay::Edit(editor) => editor.title(),
             };
             if footer_y.saturating_sub(y) >= 3 {
                 frame.render_widget(
@@ -143,9 +130,17 @@ impl View {
             }
         }
 
-        let mut cursor = None;
         match &app.overlay {
-            Some(Overlay::Help) => rows.help(),
+            Some(Overlay::Help) => {
+                rows.note(
+                    "Tab / ↑ / ↓ move · Enter / Space select · Esc closes",
+                    theme.base,
+                );
+                rows.note("Click to select · Wheel or PgUp / PgDn scroll", theme.base);
+                rows.note("D disconnects · Q or Ctrl+C quits", theme.base);
+                rows.blank();
+                rows.note("Change Audio direction while connected. Duplex requires an input and headphones.", theme.base);
+            }
             Some(Overlay::Picker(picker)) => {
                 for (index, choice) in picker.choices.iter().enumerate() {
                     let mut label = choice.label.clone();
@@ -162,7 +157,6 @@ impl View {
                     }
                 }
             }
-            Some(Overlay::Edit(editor)) => cursor = Some(rows.editor(editor)),
             None => {
                 if let Some(live) = &app.live {
                     rows.live(app, live);
@@ -173,10 +167,10 @@ impl View {
         }
 
         let (scroll, focused) = match &app.overlay {
+            Some(Overlay::Help) => (&mut app.overlay_scroll, None),
             Some(Overlay::Picker(picker)) => {
                 (&mut app.overlay_scroll, Some(Hit::Choice(picker.index)))
             }
-            Some(_) => (&mut app.overlay_scroll, cursor),
             None => (&mut app.body_scroll, Some(Hit::Field(app.focus))),
         };
         let capacity = usize::from(footer_y.saturating_sub(y));
@@ -214,27 +208,15 @@ impl View {
 
     fn footer(&mut self, frame: &mut Frame<'_>, area: Rect, app: &App, indicator: &str) {
         let segments: &[(&str, Option<Hit>)] = match &app.overlay {
-            Some(Overlay::Edit(_)) => &[
-                ("Esc Cancel", Some(Hit::Close)),
-                ("Enter Save", Some(Hit::Save)),
-                ("←/→ Cursor", None),
-            ],
+            Some(Overlay::Help) => &[("Esc Back", Some(Hit::Close))],
             Some(Overlay::Picker(_)) => &[
                 ("Esc Back", Some(Hit::Close)),
                 ("↑/↓ Move", None),
                 ("Enter Select", None),
             ],
-            Some(Overlay::Help) => &[("Esc Back", Some(Hit::Close)), ("PgUp/PgDn Scroll", None)],
-            None if app.live.is_some() => &[
-                ("F1 Help", Some(Hit::Help)),
-                ("D Disconnect", Some(Hit::Field(Field::Disconnect))),
-                ("Q Quit", None),
-                ("Tab Move", None),
-            ],
             None => &[
                 ("F1 Help", Some(Hit::Help)),
                 ("Tab Move", None),
-                ("Enter Select", None),
                 ("Q Quit", None),
             ],
         };
@@ -316,7 +298,6 @@ struct Theme {
     surface: Style,
     panel: Style,
     primary: Style,
-    cursor: Style,
 }
 
 impl Theme {
@@ -334,9 +315,6 @@ impl Theme {
                 surface: plain,
                 panel: bold.add_modifier(Modifier::UNDERLINED),
                 primary: bold.add_modifier(Modifier::UNDERLINED),
-                cursor: plain
-                    .remove_modifier(Modifier::REVERSED)
-                    .add_modifier(Modifier::UNDERLINED),
             };
         }
         Self {
@@ -354,9 +332,6 @@ impl Theme {
                 .add_modifier(Modifier::UNDERLINED),
             primary: bold
                 .bg(Color::Rgb(134, 232, 204))
-                .fg(Color::Rgb(15, 23, 30)),
-            cursor: plain
-                .bg(Color::Rgb(232, 241, 243))
                 .fg(Color::Rgb(15, 23, 30)),
         }
     }
@@ -494,13 +469,40 @@ impl Rows {
     }
 
     fn setup(&mut self, app: &App) {
-        self.heading("Connect");
         let fields = app.fields();
         let action = |rows: &mut Self, label: &str, field, primary| {
             if fields.contains(&field) {
                 rows.action(label, Hit::Field(field), app.focus == field, primary);
             }
         };
+        if app.pending.is_none() {
+            self.heading("Nearby devices");
+            if app.peers.is_empty() {
+                self.note("No devices found", self.theme.dim);
+            }
+            let mut counts = std::collections::HashMap::new();
+            for peer in &app.peers {
+                *counts.entry(peer.name.as_str()).or_insert(0) += 1;
+            }
+            let mut ordinals = std::collections::HashMap::new();
+            let selected = app.selected_peer();
+            for (index, peer) in app.peers.iter().enumerate() {
+                let name = &peer.name;
+                let mut label = if counts[name.as_str()] > 1 {
+                    let ordinal = ordinals.entry(name.as_str()).or_insert(0);
+                    *ordinal += 1;
+                    format!("{name} ({ordinal})")
+                } else {
+                    name.clone()
+                };
+                if selected == Some(peer) {
+                    label.push_str("  ✓ Selected");
+                }
+                action(self, &label, Field::Peer(index), false);
+            }
+            self.blank();
+        }
+        self.heading("Connection");
         if let Some(pending) = &app.pending {
             match pending.direction {
                 OfferDirection::Incoming if fields.contains(&Field::Cancel) => {
@@ -519,48 +521,31 @@ impl Rows {
                 }
                 OfferDirection::Outgoing => {
                     self.note(
-                        &format!("Waiting for {} to accept", pending.device.name),
+                        &format!("Request sent to {}", pending.device.name),
                         self.theme.strong,
                     );
                     action(self, "Cancel request", Field::Cancel, false);
                 }
             }
+        } else if let Some(peer) = app.selected_peer() {
+            self.note(&peer.name, self.theme.strong);
+            action(self, "Connect", Field::Connect, true);
+        } else if fields.contains(&Field::Retry) {
+            action(self, "Retry discovery", Field::Retry, true);
+        } else if !app.peers.is_empty() {
+            self.note("Select a nearby device", self.theme.dim);
         } else {
-            if app.peers.is_empty() && !app.retry {
-                self.note(
-                    "Looking for nearby devices on this network…",
-                    self.theme.dim,
-                );
-            } else if !app.peers.is_empty() {
-                self.note(
-                    "Select a nearby device to send a connection request.",
-                    self.theme.dim,
-                );
-            }
-            let mut counts = std::collections::HashMap::new();
-            for peer in &app.peers {
-                *counts.entry(peer.name.as_str()).or_insert(0) += 1;
-            }
-            let mut ordinals = std::collections::HashMap::new();
-            for (index, peer) in app.peers.iter().enumerate() {
-                let mut label = peer.name.clone();
-                if counts[peer.name.as_str()] > 1 {
-                    let ordinal = ordinals.entry(peer.name.as_str()).or_insert(0);
-                    *ordinal += 1;
-                    label = format!("{ordinal}. {label}");
-                }
-                action(self, &label, Field::Peer(index), false);
-            }
-            action(self, app.retry_label(), Field::Retry, true);
+            self.note("Disconnected", self.theme.dim);
         }
         self.blank();
+        self.audio(app);
+    }
 
+    fn audio(&mut self, app: &App) {
+        self.heading("Audio");
+        let fields = app.fields();
         let setting = |rows: &mut Self, label: &str, value: &str, field| {
-            if fields.contains(&field) {
-                rows.setting(label, value, field, app.focus);
-            } else {
-                rows.note(&format!("{label}   {value}"), rows.theme.dim);
-            }
+            rows.setting(label, value, field, app.focus);
         };
         let device_placeholder = if app.scanning() {
             "Scanning…"
@@ -594,12 +579,14 @@ impl Rows {
                     .unwrap_or_else(|| device_placeholder.into()),
                 Field::Output,
             );
-            setting(
-                self,
-                "Receive buffer target",
-                &jitter_label(app.jitter),
-                Field::Jitter,
-            );
+            if fields.contains(&Field::Jitter) {
+                setting(
+                    self,
+                    "Receive buffer target",
+                    &jitter_label(app.jitter),
+                    Field::Jitter,
+                );
+            }
         }
         if app.direction == Direction::Duplex {
             setting(
@@ -613,40 +600,21 @@ impl Rows {
                 Field::Headphones,
             );
         }
-        setting(
-            self,
-            "Local audio listen port",
-            &app.audio_port.to_string(),
-            Field::Port,
-        );
-        action(
-            self,
+        self.action(
             if app.scanning() {
                 "Scanning sound devices…"
             } else {
                 "Rescan sound devices"
             },
-            Field::Refresh,
+            Hit::Field(Field::Refresh),
+            app.focus == Field::Refresh,
             false,
         );
     }
 
     fn live(&mut self, app: &App, live: &Live) {
-        self.heading("Connect");
-        self.note(
-            &format!("{}  ·  {}", live.peer_name, app.direction.title()),
-            self.theme.strong,
-        );
-        let phase = match live.phase() {
-            Phase::Waiting => "Connecting to the selected device…",
-            Phase::Opening => "Opening the selected audio route…",
-            Phase::Running if live.waiting_for_audio() => {
-                "Waiting for the connected device to send audio."
-            }
-            Phase::Running => "48 kHz · 16-bit stereo PCM",
-        };
-        self.note(phase, self.theme.dim);
-        self.blank();
+        self.heading("Connection");
+        self.note(&live.peer_name, self.theme.strong);
         self.action(
             "Disconnect  [D]",
             Hit::Field(Field::Disconnect),
@@ -654,15 +622,9 @@ impl Rows {
             false,
         );
         self.blank();
-        if let Some(capture) = &live.capture {
-            self.note(&format!("Capture        {capture}"), self.theme.base);
-        }
-        if let Some(output) = &live.output {
-            self.note(&format!("Playback       {output}"), self.theme.base);
-            self.note(
-                &format!("Receive buffer target  {}", jitter_label(app.jitter)),
-                self.theme.base,
-            );
+        self.audio(app);
+        if live.phase() == Phase::Paused && app.direction != Direction::Paused {
+            self.note("Audio paused", self.theme.dim);
         }
         self.blank();
         let stats = &live.stats;
@@ -674,7 +636,7 @@ impl Rows {
             format!("Lost packets            {}", stats.lost_packets),
             format!("Late packets       {}", stats.late_packets),
         );
-        if live.output.is_some() {
+        if app.direction.playback() && live.phase() == Phase::Running {
             let queue_ms = stats.queued_frames as f32 * 1000.0 / SAMPLE_RATE as f32;
             self.metrics(
                 format!("Playback underruns      {}", stats.playback_underruns),
@@ -687,7 +649,7 @@ impl Rows {
             .unwrap_or_else(|| "—".into());
         if app.direction.capture() {
             self.metrics(
-                format!("Local capture drops     {} frames", live.dropped_frames()),
+                format!("Route capture drops     {} frames", live.dropped_frames()),
                 format!("Network round trip  {rtt}"),
             );
         } else {
@@ -703,68 +665,6 @@ impl Rows {
             self.note(&left, self.theme.base);
             self.note(&right, self.theme.base);
         }
-    }
-
-    fn editor(&mut self, editor: &Editor) -> Hit {
-        if editor.error.is_none() {
-            self.note(
-                "Enter the UDP port this device listens on for audio.",
-                self.theme.dim,
-            );
-            self.blank();
-        }
-        let text: Vec<char> = editor.text.chars().collect();
-        let limit = self.width.saturating_sub(4).max(1);
-        let start = editor.cursor.saturating_add(1).saturating_sub(limit);
-        let before: String = text[start..editor.cursor].iter().collect();
-        let at_cursor = text.get(editor.cursor).copied().unwrap_or(' ').to_string();
-        let after: String = text
-            .iter()
-            .skip(editor.cursor + 1)
-            .take(limit.saturating_sub(before.width() + 1))
-            .collect();
-        let normal = if editor.replace {
-            self.theme.accent.add_modifier(Modifier::UNDERLINED)
-        } else {
-            self.theme.accent
-        };
-        let hit = Hit::Cursor(start);
-        self.line(
-            Line::from(vec![
-                Span::styled("› ", self.theme.accent),
-                Span::styled(before, normal),
-                Span::styled(at_cursor, self.theme.cursor),
-                Span::styled(after, normal),
-            ]),
-            Some(hit),
-            true,
-        );
-        if let Some(error) = editor.error {
-            self.note(&format!("Error · {error}"), self.theme.error);
-        }
-        self.blank();
-        self.action("Save", Hit::Save, false, true);
-        self.note(
-            "Click or use ← / → to place the cursor. Ctrl+A selects all.",
-            self.theme.dim,
-        );
-        hit
-    }
-
-    fn help(&mut self) {
-        self.heading("Controls");
-        self.note("Tab / Shift+Tab or ↑ / ↓ move focus. Use Enter, Space, or click to activate a control. Scroll with the mouse wheel or PgUp / PgDn.", self.theme.base);
-        self.note("F1 or ? opens help. Esc closes a panel or cancels an outgoing request. D disconnects an active session. Q or Ctrl+C quits.", self.theme.base);
-        self.blank();
-        self.heading("Connect");
-        self.note("Connect both devices to the same local network. Select a nearby device to send a request. The recipient can accept or decline, and the sender can cancel while waiting.", self.theme.base);
-        self.blank();
-        self.heading("Audio directions");
-        self.note("Send opens capture only. Choose Desktop to send the output mix from that device, or Input to send a microphone or line input. Receive opens playback only.", self.theme.base);
-        self.note("Pair Send ↔ Receive or Duplex ↔ Duplex. Duplex requires an input such as a microphone and headphones on both ends. Desktop monitors are unavailable in duplex.", self.theme.base);
-        self.blank();
-        self.heading("Audio and network limits");
-        self.note("A desktop monitor captures the whole selected output mix. Android follows its app playback-capture policy. Network round trip and the receive buffer target are separate from end-to-end audio delay.", self.theme.base);
     }
 }
 
@@ -806,31 +706,57 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
-    fn compact_port_editor_keeps_validation_with_the_input() {
-        let editor = Editor {
-            field: Field::Port,
-            text: "70000".to_owned(),
-            cursor: 5,
-            replace: false,
-            error: Some("Enter a port from 1 to 65535."),
-        };
-        // A 38×8 terminal leaves 34 columns and five rows below the panel heading.
-        let mut rows = Rows::new(34, Theme::new(false));
-        let cursor = rows.editor(&editor);
-        let mut scroll = Scroll {
-            offset: 0,
-            follow: true,
-        };
-        fit(&mut scroll, &rows.rows, 5, Some(cursor));
-        let visible = rows.rows[scroll.offset..]
+    fn nearby_row_and_connect_are_separate_mouse_targets() {
+        let mut terminal = Terminal::new(TestBackend::new(64, 16)).unwrap();
+        let mut app = App::default();
+        app.peers.push(airbridge_core::discovery::Device {
+            id: "peer".into(),
+            name: "Laptop".into(),
+        });
+        let mut view = View::new();
+        terminal.draw(|frame| view.draw(frame, &mut app)).unwrap();
+        let (row, _) = view
+            .hits
             .iter()
-            .take(5)
-            .map(|row| row.line.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(visible.contains("› 70000"));
-        assert!(visible.contains("Error · Enter a port from 1 to 65535."));
+            .find(|(_, hit)| *hit == Hit::Field(Field::Peer(0)))
+            .unwrap();
+        let Some(Hit::Field(field)) = view.click(row.x, row.y) else {
+            panic!("nearby row should be clickable");
+        };
+        app.activate(field);
+        terminal.draw(|frame| view.draw(frame, &mut app)).unwrap();
+        let (row, _) = view
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == Hit::Field(Field::Connect))
+            .unwrap();
+        assert!(matches!(
+            view.click(row.x, row.y),
+            Some(Hit::Field(Field::Connect))
+        ));
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn help_is_clickable_and_returns_to_an_open_picker() {
+        let mut terminal = Terminal::new(TestBackend::new(64, 16)).unwrap();
+        let mut app = App::default();
+        let mut view = View::new();
+        terminal.draw(|frame| view.draw(frame, &mut app)).unwrap();
+        let (area, _) = view.hits.iter().find(|(_, hit)| *hit == Hit::Help).unwrap();
+        assert!(matches!(view.click(area.x, area.y), Some(Hit::Help)));
+        app.help();
+        assert!(matches!(app.overlay, Some(Overlay::Help)));
+        app.close_overlay();
+
+        app.activate(Field::Direction);
+        app.key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Help)));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
     }
 }

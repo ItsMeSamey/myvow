@@ -37,7 +37,7 @@ pub enum DeviceKind {
     Output,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Device {
     pub name: String,
     pub label: String,
@@ -64,6 +64,7 @@ pub struct Devices {
     pub outputs: Vec<Device>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Route {
     pub capture: Option<Device>,
     pub playback: Option<Device>,
@@ -188,6 +189,7 @@ pub enum Phase {
     Waiting,
     Opening,
     Running,
+    Paused,
 }
 
 #[derive(Default)]
@@ -219,6 +221,7 @@ impl Worker {
         match self.signals.phase.load(Relaxed) {
             1 => Phase::Opening,
             2 => Phase::Running,
+            3 => Phase::Paused,
             _ => Phase::Waiting,
         }
     }
@@ -257,6 +260,14 @@ fn run(session: &Session, route: &Route, signals: &Signals) -> io::Result<()> {
             continue;
         };
         let cancelled = || signals.stop.load(Relaxed) || session.stats().peer != Some(peer);
+        if route.capture.is_none() && route.playback.is_none() {
+            signals.phase.store(Phase::Paused as u8, Relaxed);
+            while !cancelled() {
+                discard_playback(session);
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            continue;
+        }
         signals.phase.store(Phase::Opening as u8, Relaxed);
         let result = run_paired(session, route, signals, &cancelled);
         if let Err(error) = result {
@@ -299,10 +310,19 @@ fn run_paired(
             stream
                 .playback(session)
                 .map_err(|stage| pulse.error(stage))?;
+        } else {
+            discard_playback(session);
         }
         pulse.pump(2_000)?;
     }
     Ok(())
+}
+
+// Keep the bounded core playback queue near its jitter target while output is closed.
+fn discard_playback(session: &Session) {
+    if session.stats().queued_frames >= PACKET_FRAMES {
+        session.pull_playback(&mut [0; PACKET_SAMPLES]);
+    }
 }
 
 struct Pulse {

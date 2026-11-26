@@ -25,25 +25,22 @@ class BridgeService : Service() {
     private lateinit var workerThread: HandlerThread
     private lateinit var worker: Handler
     private lateinit var notifications: NotificationManager
-    private var active = false
+    @Volatile private var active = false
     private var stopping = false
     private var destroyed = false
     private var terminalState = BridgeSnapshot()
+    private var foregroundType = 0
 
     // The worker owns these resources. CaptureInput finishes its reads before handle destruction.
     private var nativeHandle = 0L
+    private var workerPlan: SessionPlan? = null
     private var input: CaptureInput? = null
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var nativeMicrophone = false
+    private var captureGeneration = 0L
     private var connectionDeadline = 0L
-    private var firstAudioDeadline = 0L
     private var hasConnected = false
-    private var receiveOnly = false
-
-    private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() {
-            finishSession("Android ended playback capture. Start a new session to grant access again.")
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -66,6 +63,7 @@ class BridgeService : Service() {
         val request = BridgeRuntime.pending
         BridgeRuntime.pending = null
         if (intent?.action != ACTION_START || request == null) {
+            request?.let { discardReservation(it.reservation) }
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -73,22 +71,28 @@ class BridgeService : Service() {
         active = true
         val plan = request.plan
         try {
-            if (plan.source != null &&
-                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-            ) throw SecurityException()
-            val detail = if (plan.peerName.isBlank()) "Starting session" else "Connecting to ${plan.peerName}"
-            startForeground(NOTIFICATION_ID, notification(detail), foregroundTypes(plan))
+            requireCapturePermission(plan.source)
+            setForeground("Connecting to ${plan.peerName}", foregroundTypes(plan))
         } catch (_: RuntimeException) {
+            discardReservation(request.reservation)
             finishSession("Android could not start audio access. Check permissions and try again.")
             return START_NOT_STICKY
         }
 
+        BridgeRuntime.changeRoute = ::changeRoute
         worker.post { openSession(request) }
         return START_NOT_STICKY
     }
 
+    private fun requireCapturePermission(source: AudioSource?) {
+        if (source != null &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) throw SecurityException()
+    }
+
     private fun foregroundTypes(plan: SessionPlan): Int {
-        var types = if (plan.receive) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        if (plan.receive) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         when (plan.source) {
             AudioSource.PLAYBACK -> types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             AudioSource.MICROPHONE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -99,47 +103,153 @@ class BridgeService : Service() {
         return types
     }
 
-    private fun openSession(request: StartRequest) {
-        val plan = request.plan
-        var failure = "Could not open the audio link. Check the local audio port and device audio output."
+    private fun setForeground(detail: String, types: Int) {
+        if (foregroundType == types) return
+        startForeground(NOTIFICATION_ID, notification(detail), types)
+        foregroundType = types
+    }
+
+    private fun discardReservation(reservation: String) {
         try {
-            val bind = if (plan.role == Role.HOST) "0.0.0.0:${plan.port}" else "0.0.0.0:0"
-            nativeHandle = NativeBridge.start(bind, plan.peer, request.key, JITTER_PACKETS, plan.receive)
+            NativeBridge.discardDiscovered(reservation)
+        } catch (_: Exception) {
+            // A consumed reservation is already released or owned by its native session.
+        } catch (_: LinkageError) {
+            // An unavailable library has no usable reservation.
+        }
+    }
+
+    private fun openSession(request: StartRequest) {
+        if (!active) {
+            discardReservation(request.reservation)
+            return
+        }
+        try {
+            nativeHandle = NativeBridge.startDiscovered(request.reservation, JITTER_PACKETS, false)
             check(nativeHandle != 0L)
             connectionDeadline = SystemClock.elapsedRealtime() + AUDIO_START_TIMEOUT_MS
             hasConnected = false
-            receiveOnly = plan.receive && plan.source == null
-
-            if (plan.source == AudioSource.PLAYBACK) {
-                failure = "Playback access could not start. Start again and approve Android’s sharing prompt."
-                val manager = requireNotNull(getSystemService(MediaProjectionManager::class.java))
-                projection = manager.getMediaProjection(Activity.RESULT_OK, requireNotNull(request.projectionGrant))
-                requireNotNull(projection).registerCallback(projectionCallback, main)
-            }
-
-            plan.source?.let { source ->
-                failure = when (source) {
-                    AudioSource.PLAYBACK -> "This device could not open 48 kHz stereo playback capture."
-                    AudioSource.MICROPHONE -> "This device could not open 48 kHz microphone capture."
-                }
-                if (source != AudioSource.MICROPHONE || !startNativeMicrophone()) {
-                    input = CaptureInput.open(source, projection, nativeHandle) {
-                        main.post { finishSession("Android audio input ended. Start the session again to resume sending.") }
-                    }
-                    requireNotNull(input).start()
-                }
-            }
-
+            workerPlan = request.plan.copy(source = null, receive = false)
+            val receiveError = if (request.plan.receive) applyRoute(RouteChange.Receive(true)) else null
+            val sendError = request.plan.source?.let { applyRoute(RouteChange.Send(it, request.projectionGrant)) }
+            val plan = checkNotNull(workerPlan)
             main.post {
                 if (!active) return@post
-                BridgeRuntime.publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan))
-                updatePeerNotification(Phase.WAITING, plan)
+                updatePeerNotification(Phase.WAITING, plan, refreshType = true)
+                BridgeRuntime.publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, error = sendError ?: receiveError))
             }
             pollStats()
         } catch (_: Exception) {
-            main.post { finishSession(failure) }
+            discardReservation(request.reservation)
+            main.post { finishSession("Could not open the audio link.") }
         } catch (_: LinkageError) {
             main.post { finishSession("The VOW native library could not load on this device.") }
+        }
+    }
+
+    private fun changeRoute(change: RouteChange) {
+        val state = BridgeRuntime.snapshot
+        val plan = state.plan ?: return
+        if (!active || state.routePending || (state.phase != Phase.WAITING && state.phase != Phase.CONNECTED)) return
+        val desired = when (change) {
+            is RouteChange.Send -> plan.copy(source = change.source)
+            is RouteChange.Receive -> plan.copy(receive = change.enabled)
+        }
+        if (desired == plan) return
+        try {
+            if (change is RouteChange.Send) requireCapturePermission(change.source)
+            val types = foregroundType or foregroundTypes(desired)
+            setForeground(peerDetail(state.phase, plan), types)
+        } catch (_: RuntimeException) {
+            BridgeRuntime.publish(state.copy(error = "Android could not enable this audio route."))
+            return
+        }
+        BridgeRuntime.publish(state.copy(routePending = true, error = null))
+        worker.post {
+            if (!active) return@post
+            try {
+                val error = applyRoute(change)
+                val applied = checkNotNull(workerPlan)
+                main.post {
+                    if (!active) return@post
+                    val current = BridgeRuntime.snapshot
+                    updatePeerNotification(current.phase, applied, refreshType = true)
+                    val waiting = current.phase == Phase.CONNECTED && applied.receive &&
+                        current.stats?.receivedPackets == 0L
+                    BridgeRuntime.publish(
+                        current.copy(plan = applied, routePending = false, waitingForAudio = waiting, error = error),
+                    )
+                }
+            } catch (_: LinkageError) {
+                main.post { finishSession("The VOW native library could not change audio routing.") }
+            }
+        }
+    }
+
+    private fun applyRoute(change: RouteChange): String? {
+        val plan = checkNotNull(workerPlan)
+        return when (change) {
+            is RouteChange.Receive -> try {
+                NativeBridge.setPlayback(nativeHandle, change.enabled)
+                workerPlan = plan.copy(receive = change.enabled)
+                null
+            } catch (_: Exception) {
+                "Could not change peer playback."
+            }
+            is RouteChange.Send -> {
+                closeCapture()
+                workerPlan = plan.copy(source = null)
+                try {
+                    change.source?.let { openCapture(it, change.projectionGrant) }
+                    workerPlan = plan.copy(source = change.source)
+                    null
+                } catch (_: Exception) {
+                    closeCapture()
+                    "Could not start audio capture."
+                }
+            }
+        }
+    }
+
+    private fun openCapture(source: AudioSource, grant: Intent?) {
+        check(active)
+        val generation = captureGeneration
+        if (source == AudioSource.PLAYBACK) {
+            val manager = requireNotNull(getSystemService(MediaProjectionManager::class.java))
+            val current = requireNotNull(manager.getMediaProjection(Activity.RESULT_OK, requireNotNull(grant)))
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    captureEnded(generation, "Android ended playback sharing.")
+                }
+            }
+            projection = current
+            projectionCallback = callback
+            current.registerCallback(callback, worker)
+        }
+        check(active)
+        if (source == AudioSource.MICROPHONE && startNativeMicrophone()) {
+            nativeMicrophone = true
+        } else {
+            input = CaptureInput.open(source, projection, nativeHandle) {
+                worker.post { captureEnded(generation, "Android audio input ended.") }
+            }
+            check(active)
+            requireNotNull(input).start()
+        }
+        if (!active) closeCapture()
+    }
+
+    private fun captureEnded(generation: Long, message: String) {
+        val plan = workerPlan ?: return
+        if (captureGeneration != generation || plan.source == null) return
+        closeCapture()
+        val applied = plan.copy(source = null)
+        workerPlan = applied
+        main.post {
+            if (!active) return@post
+            val state = BridgeRuntime.snapshot
+            updatePeerNotification(state.phase, applied, refreshType = !state.routePending)
+            BridgeRuntime.publish(state.copy(plan = applied, error = message))
         }
     }
 
@@ -154,16 +264,10 @@ class BridgeService : Service() {
         try {
             val stats = NativeBridge.stats(nativeHandle)
             val now = SystemClock.elapsedRealtime()
-            if (stats.peer != null && !hasConnected) {
-                hasConnected = true
-                firstAudioDeadline = now + AUDIO_START_TIMEOUT_MS
-            }
+            if (stats.peer != null) hasConnected = true
             val failure = when {
                 stats.peer == null && hasConnected -> "Other device disconnected. Send a new request to reconnect."
-                stats.peer == null && now >= connectionDeadline ->
-                    "Audio link did not start. Check the network and the host’s listen port."
-                stats.peer != null && receiveOnly && stats.receivedPackets == 0L && now >= firstAudioDeadline ->
-                    "No audio arrived. Enable sending on the other device and try again."
+                stats.peer == null && now >= connectionDeadline -> "Could not reach the other device."
                 else -> null
             }
             if (failure != null) {
@@ -194,6 +298,7 @@ class BridgeService : Service() {
     private fun finishSession(error: String? = null) {
         if (!active) return
         active = false
+        BridgeRuntime.changeRoute = null
         stopping = true
         terminalState = BridgeSnapshot(
             phase = if (error == null) Phase.IDLE else Phase.ERROR,
@@ -213,21 +318,8 @@ class BridgeService : Service() {
 
     private fun closeResources() {
         worker.removeCallbacks(statsPoll)
-        try {
-            input?.close()
-        } catch (_: Exception) {
-            // Continue releasing the remaining resources.
-        }
-        input = null
-        try {
-            projection?.let {
-                it.unregisterCallback(projectionCallback)
-                it.stop()
-            }
-        } catch (_: RuntimeException) {
-            // Android may already have revoked the projection.
-        }
-        projection = null
+        closeCapture()
+        workerPlan = null
         if (nativeHandle != 0L) {
             try {
                 NativeBridge.stop(nativeHandle)
@@ -240,9 +332,41 @@ class BridgeService : Service() {
         }
     }
 
+    private fun closeCapture() {
+        captureGeneration += 1
+        if (nativeMicrophone) {
+            nativeMicrophone = false
+            try {
+                NativeBridge.stopMicrophone(nativeHandle)
+            } catch (_: Exception) {
+                // Native shutdown still releases the entire session below if the handle has ended.
+            } catch (_: LinkageError) {
+                // Continue releasing any Java-managed input before native session shutdown.
+            }
+        }
+        try {
+            input?.close()
+        } catch (_: Exception) {
+            // Continue releasing the remaining resources.
+        }
+        input = null
+        try {
+            projection?.let {
+                projectionCallback?.let(it::unregisterCallback)
+                it.stop()
+            }
+        } catch (_: RuntimeException) {
+            // Android may already have revoked the projection.
+        }
+        projection = null
+        projectionCallback = null
+    }
+
     override fun onDestroy() {
         destroyed = true
         active = false
+        BridgeRuntime.changeRoute = null
+        BridgeRuntime.pending?.let { discardReservation(it.reservation) }
         BridgeRuntime.pending = null
         if (BridgeRuntime.snapshot.running) BridgeRuntime.publish(terminalState)
         worker.post {
@@ -252,12 +376,23 @@ class BridgeService : Service() {
         super.onDestroy()
     }
 
-    private fun updatePeerNotification(phase: Phase, plan: SessionPlan?) {
+    private fun peerDetail(phase: Phase, plan: SessionPlan?): String {
         val peerName = plan?.peerName?.takeIf { it.isNotBlank() }
-        val detail = if (phase == Phase.CONNECTED) {
+        return if (phase == Phase.CONNECTED) {
             peerName?.let { "Connected to $it" } ?: "Peer connected"
         } else {
             "Waiting for ${peerName ?: "peer"}"
+        }
+    }
+
+    private fun updatePeerNotification(phase: Phase, plan: SessionPlan?, refreshType: Boolean = false) {
+        val detail = peerDetail(phase, plan)
+        if (refreshType && plan != null) {
+            try {
+                setForeground(detail, foregroundTypes(plan))
+            } catch (_: RuntimeException) {
+                // Keep the running foreground service even if Android rejects a type update.
+            }
         }
         if (Build.VERSION.SDK_INT < 33 ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED

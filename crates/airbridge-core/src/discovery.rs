@@ -6,7 +6,7 @@ mod handshake;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -52,6 +52,7 @@ pub enum Event {
         id: String,
         device: Device,
         config: Config,
+        socket: UdpSocket,
     },
     Declined {
         id: String,
@@ -279,17 +280,37 @@ impl Drop for Discovery {
 }
 
 enum Outcome {
-    Connected(Config),
+    Connected(Config, UdpSocket),
     Declined,
     Expired,
 }
 
 impl Shared {
-    fn metadata(&self) -> Metadata {
+    fn metadata(&self, port: u16) -> Metadata {
         Metadata {
             name: self.device.name.clone(),
-            port: self.audio_port.load(Ordering::Acquire),
+            port,
             prefer_host: self.prefer_host,
+        }
+    }
+
+    fn preferred_port(&self) -> u16 {
+        self.audio_port.load(Ordering::Acquire)
+    }
+
+    fn reserve_audio(&self) -> io::Result<(UdpSocket, SocketAddr)> {
+        let mut port = self.preferred_port();
+        loop {
+            match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                Ok(socket) => {
+                    let bind = socket.local_addr()?;
+                    return Ok((socket, bind));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && port != 0 => {
+                    port = port.checked_add(1).unwrap_or(0);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -406,7 +427,12 @@ impl Shared {
         *pending = None;
         let id = id.to_owned();
         let event = match outcome {
-            Ok(Outcome::Connected(config)) => Event::Connected { id, device, config },
+            Ok(Outcome::Connected(config, socket)) => Event::Connected {
+                id,
+                device,
+                config,
+                socket,
+            },
             Ok(Outcome::Declined) => Event::Declined { id, device },
             Ok(Outcome::Expired) => Event::Expired { id, device },
             Err(error) => Event::Failed {
@@ -460,7 +486,8 @@ impl Shared {
         })?;
         self.socket(id, &stream)?;
         prepare(&stream)?;
-        let local = self.metadata();
+        let (socket, bind) = self.reserve_audio()?;
+        let local = self.metadata(bind.port());
         let exchange = Exchange::outgoing(
             &mut stream,
             &self.secret,
@@ -492,13 +519,15 @@ impl Shared {
             Reply::Accepted => {
                 self.commit(id)?;
                 exchange.acknowledge(&mut stream)?;
-                Ok(Outcome::Connected(audio_config(
+                let config = audio_config(
+                    bind,
                     &local,
                     &remote,
                     address.ip(),
                     true,
                     exchange.audio_key(),
-                )))
+                );
+                Ok(Outcome::Connected(config, socket))
             }
         }
     }
@@ -522,7 +551,11 @@ impl Shared {
             })
             .is_err()
         {
-            return exchange.reply(&mut stream, Reply::Busy, &self.metadata());
+            return exchange.reply(
+                &mut stream,
+                Reply::Busy,
+                &self.metadata(self.preferred_port()),
+            );
         }
         self.event(Event::Incoming(Offer {
             id: id.clone(),
@@ -530,24 +563,30 @@ impl Shared {
         }));
         let outcome = (|| {
             let Some(reply) = await_answer(&stream, &decision)? else {
-                let _ = exchange.reply(&mut stream, Reply::Expired, &self.metadata());
+                let _ = exchange.reply(
+                    &mut stream,
+                    Reply::Expired,
+                    &self.metadata(self.preferred_port()),
+                );
                 return Ok(Outcome::Expired);
             };
-            let accepted = matches!(reply, Reply::Accepted);
-            let local = self.metadata();
-            exchange.reply(&mut stream, reply, &local)?;
-            if accepted {
-                exchange.read_acknowledgment(&mut stream)?;
-                Ok(Outcome::Connected(audio_config(
-                    &local,
-                    &metadata,
-                    address.ip(),
-                    false,
-                    exchange.audio_key(),
-                )))
-            } else {
-                Ok(Outcome::Declined)
+            if !matches!(reply, Reply::Accepted) {
+                exchange.reply(&mut stream, reply, &self.metadata(self.preferred_port()))?;
+                return Ok(Outcome::Declined);
             }
+            let (socket, bind) = self.reserve_audio()?;
+            let local = self.metadata(bind.port());
+            exchange.reply(&mut stream, reply, &local)?;
+            exchange.read_acknowledgment(&mut stream)?;
+            let config = audio_config(
+                bind,
+                &local,
+                &metadata,
+                address.ip(),
+                false,
+                exchange.audio_key(),
+            );
+            Ok(Outcome::Connected(config, socket))
         })();
         self.finish(&id, device, outcome);
         Ok(())
@@ -586,6 +625,7 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 }
 
 fn audio_config(
+    bind: SocketAddr,
     local: &Metadata,
     remote: &Metadata,
     address: IpAddr,
@@ -597,7 +637,6 @@ fn audio_config(
     } else {
         local.prefer_host
     };
-    let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, if host { local.port } else { 0 }));
     let mode = if host {
         Mode::Host
     } else {

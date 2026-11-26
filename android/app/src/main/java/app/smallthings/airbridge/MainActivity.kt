@@ -11,14 +11,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.widget.doAfterTextChanged
 import java.io.IOException
 
 class MainActivity : ComponentActivity() {
     private enum class Step { MICROPHONE, ASKING_MICROPHONE, PROJECTION, ASKING_PROJECTION, READY, EXCHANGING }
+
+    private class Consent(val source: AudioSource?, val routeOwner: ((RouteChange) -> Unit)? = null) {
+        var step = if (source == null) Step.READY else Step.MICROPHONE
+        var grant: Intent? = null
+    }
 
     private class Attempt(
         val device: NearbyDevice,
@@ -26,13 +29,12 @@ class MainActivity : ComponentActivity() {
         val source: AudioSource?,
         val receive: Boolean,
     ) {
-        var step = if (source == null) Step.READY else Step.MICROPHONE
+        val consent = Consent(source)
+        val step get() = consent.step
         var offerId = incomingId
-        var grant: Intent? = null
     }
 
-    private class Form(val discovery: DiscoveryController, var savedPort: Int) {
-        var port = savedPort.toString()
+    private class Form(val discovery: DiscoveryController) {
         var send = DEFAULT_SEND
         var receive = DEFAULT_RECEIVE
         var source = AudioSource.PLAYBACK
@@ -40,15 +42,19 @@ class MainActivity : ComponentActivity() {
         var devices = emptyList<NearbyDevice>()
         val incoming = linkedMapOf<String, NearbyDevice>()
         var attempt: Attempt? = null
+        var routeConsent: Consent? = null
         var error: String? = null
     }
+
+    private data class Controls(val source: AudioSource, val send: Boolean, val receive: Boolean, val enabled: Boolean)
 
     private lateinit var form: Form
     private lateinit var screen: BridgeScreen
     private var resumed = false
     private var renderedSnapshot: BridgeSnapshot? = null
     private var renderedPending = false
-    private var renderedSetupEnabled = true
+    private var renderedControls: Controls? = null
+    private val consent get() = form.routeConsent ?: form.attempt?.consent
     private val main = Handler(Looper.getMainLooper())
     private val discoveryPoll = object : Runnable {
         override fun run() {
@@ -64,50 +70,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        form.attempt?.takeIf { it.step == Step.ASKING_MICROPHONE }?.let { attempt ->
+        consent?.takeIf { it.step == Step.ASKING_MICROPHONE }?.let { consent ->
             if (granted) {
-                attempt.step = Step.PROJECTION
+                consent.step = Step.PROJECTION
                 advanceConsent()
             } else {
-                abort("Microphone permission is required by Android for either capture source.")
+                rejectConsent("Android needs microphone permission to send audio.")
             }
         }
     }
 
     private val playbackConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        form.attempt?.takeIf { it.step == Step.ASKING_PROJECTION }?.let { attempt ->
+        consent?.takeIf { it.step == Step.ASKING_PROJECTION }?.let { consent ->
             val grant = result.data
             if (result.resultCode == Activity.RESULT_OK && grant != null) {
-                attempt.grant = grant
-                attempt.step = Step.READY
+                consent.grant = grant
+                consent.step = Step.READY
                 advanceConsent()
             } else {
-                abort("Playback capture was declined. Choose Microphone or approve playback sharing to send audio.")
+                rejectConsent("Playback sharing was declined.")
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        form = lastCustomNonConfigurationInstance as? Form ?: Form(
-            DiscoveryController(applicationContext),
-            getPreferences(MODE_PRIVATE).getInt(LOCAL_PORT, DEFAULT_PORT),
-        )
+        form = lastCustomNonConfigurationInstance as? Form ?: Form(DiscoveryController(applicationContext))
         screen = BridgeScreen(this, object : BridgeScreen.Actions {
             override fun selectSource(source: AudioSource) {
+                if (form.attempt != null || form.routeConsent != null ||
+                    BridgeRuntime.snapshot.routePending || BridgeRuntime.snapshot.plan?.source != null
+                ) return
                 form.source = source
                 bindSetup()
             }
 
-            override fun sendChanged(send: Boolean) {
-                form.send = send
-                bindSetup()
-            }
+            override fun sendChanged(send: Boolean) = changeSend(send)
 
-            override fun receiveChanged(receive: Boolean) {
-                form.receive = receive
-                bindSetup()
-            }
+            override fun receiveChanged(receive: Boolean) = changeReceive(receive)
 
             override fun submit() = onSubmit()
             override fun enableNotifications() = requestNotifications()
@@ -134,17 +134,6 @@ class MainActivity : ComponentActivity() {
             }
         })
         setContentView(screen.root)
-        screen.setPort(form.port)
-        screen.port.doAfterTextChanged { value ->
-            form.port = value.toString()
-            parsePort(form.port.trim())?.let { port ->
-                if (form.savedPort != port) {
-                    form.savedPort = port
-                    getPreferences(MODE_PRIVATE).edit().putInt(LOCAL_PORT, port).apply()
-                }
-            }
-        }
-        bindSetup()
         updateNotificationOption()
         render()
     }
@@ -170,11 +159,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         BridgeRuntime.remove(renderBridge)
-        val step = form.attempt?.step
+        val step = consent?.step
         if (!isChangingConfigurations && step != Step.ASKING_MICROPHONE && step != Step.ASKING_PROJECTION &&
             step != Step.PROJECTION && step != Step.READY
         ) {
             abort()
+            form.routeConsent = null
             closeDiscovery()
         }
         super.onStop()
@@ -189,13 +179,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bindSetup() {
-        renderedSetupEnabled = form.attempt == null
-        screen.bindSetup(form.source, form.send, form.receive, renderedSetupEnabled)
+        val snapshot = BridgeRuntime.snapshot
+        snapshot.plan?.let {
+            form.send = it.source != null
+            form.receive = it.receive
+        }
+        val enabled = form.attempt == null && form.routeConsent == null && !snapshot.routePending &&
+            (snapshot.phase == Phase.WAITING || snapshot.phase == Phase.CONNECTED || !snapshot.running)
+        val controls = Controls(form.source, form.send, form.receive, enabled)
+        if (controls == renderedControls) return
+        renderedControls = controls
+        screen.bindSetup(controls.source, controls.send, controls.receive, controls.enabled)
     }
 
     private fun render() {
         val attempt = form.attempt
-        if (renderedSetupEnabled != (attempt == null)) bindSetup()
+        bindSetup()
         val pending = attempt != null && attempt.step != Step.EXCHANGING
         val snapshot = BridgeRuntime.snapshot
         if (snapshot != renderedSnapshot || pending != renderedPending) {
@@ -233,37 +232,69 @@ class MainActivity : ComponentActivity() {
 
     private fun begin(device: NearbyDevice, incomingId: String?) {
         if (!resumed || BridgeRuntime.snapshot.running || form.attempt != null) return
-        if (!form.send && !form.receive) {
-            screen.setError("Turn on sending, receiving, or both.")
-            return
-        }
-        val port = parsePort(form.port.trim())
-        if (port == null) {
-            screen.showPortError("Enter a port from 1 to 65535.")
-            return
-        }
         if (!form.discovery.isOpen) return
-        if (!discoveryAction("Could not update the local audio port.") { form.discovery.setPort(port) }) return
         form.attempt = Attempt(device, incomingId, form.source.takeIf { form.send }, form.receive)
         form.error = null
         screen.setError(null)
-        getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(screen.root.windowToken, 0)
-        currentFocus?.clearFocus()
         render()
         advanceConsent()
     }
 
+    private fun changeSend(enabled: Boolean) {
+        val state = BridgeRuntime.snapshot
+        if (!resumed || renderedControls?.enabled != true) return
+        screen.setError(null)
+        if (!state.running) {
+            form.send = enabled
+            bindSetup()
+        } else if (enabled && state.plan?.source == null) {
+            val owner = BridgeRuntime.changeRoute ?: return
+            form.routeConsent = Consent(form.source, owner)
+            render()
+            advanceConsent()
+        } else if (!enabled) {
+            BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null))
+        }
+    }
+
+    private fun changeReceive(enabled: Boolean) {
+        if (!resumed || renderedControls?.enabled != true) return
+        screen.setError(null)
+        if (BridgeRuntime.snapshot.running) {
+            BridgeRuntime.changeRoute?.invoke(RouteChange.Receive(enabled))
+        } else {
+            form.receive = enabled
+            bindSetup()
+        }
+    }
+
+    private fun rejectConsent(message: String) {
+        if (form.routeConsent != null) {
+            form.routeConsent = null
+            render()
+            screen.setError(message)
+        } else {
+            abort(message)
+        }
+    }
+
     private fun advanceConsent() {
-        val attempt = form.attempt ?: return
+        val consent = consent ?: return
         if (!resumed) return
-        when (attempt.step) {
+        val owner = consent.routeOwner
+        if (owner != null && owner !== BridgeRuntime.changeRoute) {
+            form.routeConsent = null
+            render()
+            return
+        }
+        when (consent.step) {
             Step.MICROPHONE -> {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    attempt.step = Step.ASKING_MICROPHONE
+                    consent.step = Step.ASKING_MICROPHONE
                     try {
                         microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
                     } catch (_: RuntimeException) {
-                        abort("Android’s microphone permission prompt is unavailable on this device.")
+                        rejectConsent("Android’s microphone prompt is unavailable.")
                     }
                     return
                 }
@@ -271,17 +302,24 @@ class MainActivity : ComponentActivity() {
             Step.PROJECTION, Step.READY -> Unit
             else -> return
         }
-        if (attempt.step != Step.READY && attempt.source == AudioSource.PLAYBACK) {
-            attempt.step = Step.ASKING_PROJECTION
+        if (consent.step != Step.READY && consent.source == AudioSource.PLAYBACK) {
+            consent.step = Step.ASKING_PROJECTION
             try {
                 val projection = requireNotNull(getSystemService(MediaProjectionManager::class.java))
                 playbackConsent.launch(projection.createScreenCaptureIntent())
             } catch (_: RuntimeException) {
-                abort("Android’s playback sharing prompt is unavailable on this device.")
+                rejectConsent("Android’s playback sharing prompt is unavailable.")
             }
             return
         }
 
+        if (owner != null) {
+            form.routeConsent = null
+            owner(RouteChange.Send(consent.source, consent.grant))
+            render()
+            return
+        }
+        val attempt = form.attempt ?: return
         if (discoveryAction("The offer could not be completed. Try connecting again.") {
                 val incomingId = attempt.incomingId
                 if (incomingId == null) {
@@ -290,7 +328,7 @@ class MainActivity : ComponentActivity() {
                     form.discovery.accept(incomingId)
                     form.incoming.remove(incomingId)
                 }
-                attempt.step = Step.EXCHANGING
+                consent.step = Step.EXCHANGING
             }
         ) {
             render()
@@ -309,9 +347,8 @@ class MainActivity : ComponentActivity() {
         }
         val success = discoveryAction("Nearby discovery is unavailable. Check your Wi-Fi connection.") {
             val wasOpen = form.discovery.isOpen
-            form.discovery.open(form.savedPort)
+            form.discovery.open()
             if (!wasOpen) form.error = null
-            if (form.attempt == null) form.discovery.setPort(form.savedPort)
             form.devices = form.discovery.devices().sortedWith(compareBy(NearbyDevice::name, NearbyDevice::id))
             if (form.devices.none { it.id == form.selectedId }) form.selectedId = null
             for (event in form.discovery.poll()) handleDiscoveryEvent(event)
@@ -338,6 +375,8 @@ class MainActivity : ComponentActivity() {
             "connected" -> {
                 if (attempt?.offerId == event.id && attempt.step == Step.EXCHANGING) {
                     startSession(attempt, event)
+                } else {
+                    discardReservation(event.reservation)
                 }
             }
             "declined", "expired", "failed" -> {
@@ -398,22 +437,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSession(attempt: Attempt, event: DiscoveryController.Event) {
-        val remote = event.remote.ifEmpty { null }
-        val role = if (remote == null) Role.HOST else Role.JOIN
-        val port = if (role == Role.HOST) parsePort(event.bind.substringAfterLast(':')) else form.savedPort
-        if (!resumed || port == null || event.key.isEmpty()) {
-            abort("The connection did not provide a valid audio session. Try connecting again.")
+        if (!resumed || event.reservation.isEmpty()) {
+            discardReservation(event.reservation)
+            abort("Could not open the audio link.")
             return
         }
-        val plan = SessionPlan(role, port, remote, attempt.source, attempt.receive, event.device.name)
+        val plan = SessionPlan(attempt.source, attempt.receive, event.device.name)
         form.attempt = null
-        BridgeRuntime.pending = StartRequest(plan, event.key, attempt.grant)
+        BridgeRuntime.pending = StartRequest(plan, event.reservation, attempt.consent.grant)
         BridgeRuntime.publish(BridgeSnapshot(Phase.STARTING, plan))
         try {
             startForegroundService(Intent(this, BridgeService::class.java).setAction(BridgeService.ACTION_START))
         } catch (_: RuntimeException) {
             BridgeRuntime.pending = null
+            discardReservation(event.reservation)
             BridgeRuntime.publish(BridgeSnapshot(Phase.ERROR, error = "Android could not launch the audio session. Keep the app open and try again."))
+        }
+    }
+
+    private fun discardReservation(reservation: String) {
+        if (reservation.isNotEmpty()) discoveryAction("Could not close the connection offer.") {
+            NativeBridge.discardDiscovered(reservation)
         }
     }
 
@@ -442,13 +486,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun parsePort(text: String): Int? {
-        if (text.length !in 1..5 || text.any { it !in '0'..'9' }) return null
-        return text.toInt().takeIf { it in 1..65535 }
-    }
-
     companion object {
         private const val NOTIFICATION_ASKED = "notification_asked"
-        private const val LOCAL_PORT = "local_audio_port"
     }
 }

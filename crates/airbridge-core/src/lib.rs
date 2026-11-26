@@ -128,8 +128,7 @@ pub struct Stats {
 
 pub struct Session {
     inner: Arc<Shared>,
-    tx: Option<JoinHandle<()>>,
-    rx: Option<JoinHandle<()>>,
+    workers: Mutex<Option<[JoinHandle<()>; 2]>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,6 +166,30 @@ struct Shared {
 
 impl Session {
     pub fn start(config: Config) -> io::Result<Self> {
+        Self::validate_config(&config)?;
+        let socket = UdpSocket::bind(config.bind)?;
+        Self::start_bound(config, socket)
+    }
+
+    /// Start with an already bound UDP socket. The local address must match
+    /// `config.bind`. A port of zero accepts any bound port at that address.
+    pub fn start_with_socket(config: Config, socket: UdpSocket) -> io::Result<Self> {
+        Self::validate_config(&config)?;
+        let addr = socket.local_addr()?;
+        let mut expected = config.bind;
+        if expected.port() == 0 {
+            expected.set_port(addr.port());
+        }
+        if addr.port() == 0 || addr != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP socket local address must match the configured bind address",
+            ));
+        }
+        Self::start_bound(config, socket)
+    }
+
+    fn validate_config(config: &Config) -> io::Result<()> {
         if !(1..=8).contains(&config.jitter_packets) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -185,7 +208,11 @@ impl Session {
             }
         }
 
-        let socket = UdpSocket::bind(config.bind)?;
+        Ok(())
+    }
+
+    fn start_bound(config: Config, socket: UdpSocket) -> io::Result<Self> {
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(Duration::from_millis(40)))?;
         socket.set_write_timeout(Some(Duration::from_millis(2)))?;
         let fd = SockRef::from(&socket);
@@ -247,8 +274,7 @@ impl Session {
         };
         Ok(Self {
             inner,
-            tx: Some(tx),
-            rx: Some(rx),
+            workers: Mutex::new(Some([tx, rx])),
         })
     }
 
@@ -338,18 +364,22 @@ impl Session {
             dropped_playback_frames: s.dropped_playback.load(Ordering::Relaxed),
         }
     }
+    /// Stop transport and join its workers on the calling control thread.
+    pub fn shutdown(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        let Some([tx, rx]) = workers.take() else {
+            return;
+        };
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.wake_sender();
+        let _ = tx.join();
+        let _ = rx.join();
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.inner.stopped.store(true, Ordering::Release);
-        self.inner.wake_sender();
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.join();
-        }
-        if let Some(rx) = self.rx.take() {
-            let _ = rx.join();
-        }
+        self.shutdown();
     }
 }
 

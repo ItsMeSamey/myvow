@@ -12,7 +12,11 @@ object NativeBridge {
 
     @JvmStatic external fun generateKey(): String
     @JvmStatic external fun start(bind: String, peer: String?, key: String, jitterPackets: Int, playback: Boolean): Long
+    @JvmStatic external fun startDiscovered(reservation: String, jitterPackets: Int, playback: Boolean): Long
+    @JvmStatic external fun discardDiscovered(reservation: String)
     @JvmStatic external fun startMicrophone(handle: Long)
+    @JvmStatic external fun stopMicrophone(handle: Long)
+    @JvmStatic external fun setPlayback(handle: Long, enabled: Boolean)
     @JvmStatic external fun localAddress(handle: Long): String
     @JvmStatic external fun pushCapture(handle: Long, samples: ShortArray, count: Int): Int
     @JvmStatic external fun pushMonoCapture(handle: Long, samples: ShortArray, count: Int): Int

@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::SocketAddr,
+    net::{SocketAddr, UdpSocket},
     thread,
     time::{Duration, Instant},
 };
@@ -16,12 +16,16 @@ pub fn run() -> io::Result<()> {
         .parse()
         .map_err(|_| io::Error::other("Parsing the generated smoke pairing key failed."))?;
     let start = |mode, key| {
-        Session::start(Config {
-            bind,
-            mode,
-            key,
-            jitter_packets: 1,
-        })
+        let socket = UdpSocket::bind(bind)?;
+        Session::start_with_socket(
+            Config {
+                bind: socket.local_addr()?,
+                mode,
+                key,
+                jitter_packets: 1,
+            },
+            socket,
+        )
         .map_err(|error| {
             io::Error::other(format!(
                 "Starting a loopback session failed ({})",

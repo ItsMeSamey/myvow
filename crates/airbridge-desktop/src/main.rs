@@ -12,8 +12,8 @@ use std::{
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind,
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyEventKind, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -79,7 +79,6 @@ impl TerminalMode {
             io::stdout(),
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste,
             EnableFocusChange
         )?;
         Ok(guard)
@@ -91,7 +90,6 @@ impl Drop for TerminalMode {
         let _ = execute!(
             io::stdout(),
             DisableFocusChange,
-            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen,
             crossterm::cursor::Show
@@ -104,7 +102,7 @@ fn terminal_ui() -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "A terminal is required for the interface. Use --smoke or --devices without one.",
+            "A terminal is required. Use --smoke or --devices without one.",
         ));
     }
     let _mode = TerminalMode::enter()?;
@@ -130,10 +128,9 @@ fn terminal_ui() -> io::Result<()> {
         let event = event::read()?;
         redraw = matches!(&event,
             Event::Key(key) if key.kind != KeyEventKind::Release
-        ) || matches!(&event, Event::Paste(_) | Event::Resize(_, _));
+        ) || matches!(&event, Event::Resize(_, _));
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
-            Event::Paste(text) => app.paste(text),
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(hit) = view.click(mouse.column, mouse.row) {
@@ -143,8 +140,6 @@ fn terminal_ui() -> io::Result<()> {
                             Hit::Choice(index) => app.choose(index),
                             Hit::Help => app.help(),
                             Hit::Close => app.close_overlay(),
-                            Hit::Save => app.save_edit(),
-                            Hit::Cursor(index) => app.place_cursor(index),
                         }
                     }
                 }

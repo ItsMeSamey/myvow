@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-#[cfg(not(target_os = "android"))]
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -62,6 +61,7 @@ fn sessions() -> MutexGuard<'static, SessionRegistry> {
 enum BridgeError {
     Input(&'static str),
     Inactive,
+    MissingReservation,
     Io(String),
     Jni,
 }
@@ -86,6 +86,10 @@ fn jni_call<'local, T>(
                     BridgeError::Inactive => {
                         ("java/lang/IllegalStateException", "Session is not active")
                     }
+                    BridgeError::MissingReservation => (
+                        "java/lang/IllegalStateException",
+                        "Discovered connection reservation is not available",
+                    ),
                     BridgeError::Io(message) => ("java/io/IOException", message.as_str()),
                     BridgeError::Jni => {
                         ("java/lang/RuntimeException", "JNI bridge operation failed")
@@ -146,35 +150,127 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_start(
                 ))?
         };
 
-        let session = Session::start(Config {
-            bind,
-            mode,
-            key,
-            jitter_packets,
-        })
-        .map_err(|error| BridgeError::Io(format!("Transport start failed: {}", error.kind())))?;
-        let session = Arc::new(session);
-        let playback = if playback == JNI_FALSE {
-            None
-        } else {
-            Some(
-                AudioStream::playback(Arc::clone(&session))
-                    .map_err(|error| BridgeError::Io(error.to_string()))?,
-            )
-        };
-        let active = ActiveSession {
-            microphone: None,
+        register_session(
+            Session::start(Config {
+                bind,
+                mode,
+                key,
+                jitter_packets,
+            }),
             playback,
-            session,
-        };
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startDiscovered(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    reservation: JString<'_>,
+    jitter_packets: jint,
+    playback: jboolean,
+) -> jlong {
+    jni_call(env, 0, |env| {
+        let token = String::from(env.get_string(&reservation)?);
+        let (mut config, socket) =
+            discovery::take_reservation(&token).ok_or(BridgeError::MissingReservation)?;
+        config.jitter_packets = usize::try_from(jitter_packets)
+            .map_err(|_| BridgeError::Input("Jitter packet count must be non-negative"))?;
+        register_session(Session::start_with_socket(config, socket), playback)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_discardDiscovered(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    reservation: JString<'_>,
+) {
+    jni_call(env, (), |env| {
+        let token = String::from(env.get_string(&reservation)?);
+        drop(discovery::take_reservation(&token));
+        Ok(())
+    })
+}
+
+fn register_session(
+    session: io::Result<Session>,
+    playback: jboolean,
+) -> Result<jlong, BridgeError> {
+    let session = session
+        .map_err(|error| BridgeError::Io(format!("Transport start failed: {}", error.kind())))?;
+    let mut active = ActiveSession {
+        microphone: None,
+        playback: None,
+        session: Arc::new(session),
+    };
+    active.set_playback(playback != JNI_FALSE)?;
+    let mut sessions = sessions();
+    let handle = sessions
+        .last_handle
+        .checked_add(1)
+        .ok_or_else(|| BridgeError::Io("Native session handles exhausted".into()))?;
+    sessions.last_handle = handle;
+    sessions.active.insert(handle, active);
+    Ok(handle)
+}
+
+impl ActiveSession {
+    fn set_playback(&mut self, enabled: bool) -> Result<(), BridgeError> {
+        if enabled {
+            if self.playback.is_none() {
+                self.playback = Some(
+                    AudioStream::playback(Arc::clone(&self.session))
+                        .map_err(|error| BridgeError::Io(error.to_string()))?,
+                );
+            }
+        } else {
+            self.playback = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.microphone = None;
+        self.playback = None;
+        // An in-flight callback may hold a short-lived reference after a failed AAudio close.
+        // Join here so the callback cannot inherit transport teardown when it exits.
+        self.session.shutdown();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setPlayback(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    jni_call(env, (), |_| {
+        sessions()
+            .active
+            .get_mut(&handle)
+            .ok_or(BridgeError::Inactive)?
+            .set_playback(enabled != JNI_FALSE)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stopMicrophone(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    jni_call(env, (), |_| {
         let mut sessions = sessions();
-        let handle = sessions
-            .last_handle
-            .checked_add(1)
-            .ok_or_else(|| BridgeError::Io("Native session handles exhausted".into()))?;
-        sessions.last_handle = handle;
-        sessions.active.insert(handle, active);
-        Ok(handle)
+        let active = sessions
+            .active
+            .get_mut(&handle)
+            .ok_or(BridgeError::Inactive)?;
+        active.microphone = None;
+        Ok(())
     })
 }
 

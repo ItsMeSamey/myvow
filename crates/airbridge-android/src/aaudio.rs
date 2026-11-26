@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Weak};
 use std::thread::{self, JoinHandle, Thread};
 
 use airbridge_core::{Session, CHANNELS, SAMPLE_RATE};
@@ -164,9 +164,18 @@ impl Drop for Builder {
 }
 
 struct CallbackState {
-    session: Arc<Session>,
+    session: Weak<Session>,
     state: Arc<StreamState>,
     worker: Thread,
+}
+
+impl CallbackState {
+    fn active_session(&self) -> Option<Arc<Session>> {
+        if self.state.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        self.session.upgrade()
+    }
 }
 
 struct Stream {
@@ -189,7 +198,7 @@ impl Stream {
             NonNull::new(builder).ok_or_else(|| io::Error::other("Missing AAudio builder"))?,
         );
         let callback = Arc::new(CallbackState {
-            session,
+            session: Arc::downgrade(&session),
             state: Arc::clone(&state),
             worker: thread::current(),
         });
@@ -323,7 +332,10 @@ unsafe extern "C" fn render(
     };
     // SAFETY: Stream keeps this state alive until AAudio has shut down callbacks.
     let callback = unsafe { &*user_data.cast::<CallbackState>() };
-    callback.session.pull_playback(output);
+    let Some(session) = callback.active_session() else {
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    };
+    session.pull_playback(output);
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
@@ -341,13 +353,13 @@ unsafe extern "C" fn record<const INPUT_CHANNELS: usize>(
     // this callback, and the worker retains the callback state until the stream closes.
     let input = unsafe { std::slice::from_raw_parts(input, frames as usize * INPUT_CHANNELS) };
     let callback = unsafe { &*user_data.cast::<CallbackState>() };
-    if callback.state.stopping.load(Ordering::Acquire) {
+    let Some(session) = callback.active_session() else {
         return AAUDIO_CALLBACK_RESULT_STOP;
-    }
+    };
     if INPUT_CHANNELS == 1 {
-        crate::push_mono(&callback.session, input);
+        crate::push_mono(&session, input);
     } else {
-        callback.session.push_capture(input);
+        session.push_capture(input);
     }
     AAUDIO_CALLBACK_RESULT_CONTINUE
 }
