@@ -7,8 +7,16 @@ plugins {
 }
 
 val rustWorkspace = rootProject.layout.projectDirectory.dir("..")
-val nativeOutput = layout.buildDirectory.dir("generated/airbridge/jniLibs")
 val supportedAbis = listOf("arm64-v8a", "x86_64")
+val requestedAbi = providers.gradleProperty("vowAndroidAbi").orNull
+require(requestedAbi == null || requestedAbi in supportedAbis) {
+    "vowAndroidAbi must be arm64-v8a or x86_64."
+}
+val packagedAbis = requestedAbi?.let { listOf(it) } ?: supportedAbis
+val nativeOutput = layout.buildDirectory.dir(
+    if (requestedAbi == null) "generated/airbridge/jniLibs"
+    else "generated/airbridge/$requestedAbi/jniLibs",
+)
 
 android {
     namespace = "app.smallthings.airbridge"
@@ -22,8 +30,16 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 7
-        versionName = "0.3.1"
-        ndk.abiFilters.addAll(supportedAbis)
+        versionName = "0.1.0"
+        ndk.abiFilters.addAll(packagedAbis)
+    }
+
+    buildTypes {
+        release {
+            optimization {
+                enable = true
+            }
+        }
     }
 
     compileOptions {
@@ -33,6 +49,7 @@ android {
 
     sourceSets.named("main") {
         jniLibs.srcDir(nativeOutput.get().asFile)
+        assets.srcDir(rustWorkspace.dir("crates/airbridge-core/vendor/notices"))
     }
 }
 
@@ -48,10 +65,11 @@ val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
         include("Cargo.toml", "Cargo.lock", ".cargo/**", "crates/airbridge-core/**", "crates/airbridge-android/**")
         exclude("**/target/**")
     }).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property("abis", packagedAbis)
     outputs.dir(nativeOutput)
     commandLine(
         "cargo", "ndk",
-        *supportedAbis.flatMap { listOf("-t", it) }.toTypedArray(),
+        *packagedAbis.flatMap { listOf("-t", it) }.toTypedArray(),
         "--platform", "29",
         "-o", nativeOutput.get().asFile.absolutePath,
         "build", "--locked", "--release", "--package", "airbridge-android",
@@ -64,5 +82,6 @@ tasks.named("preBuild") {
 
 dependencies {
     implementation(project(":native-ui"))
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core:1.18.0")
 }

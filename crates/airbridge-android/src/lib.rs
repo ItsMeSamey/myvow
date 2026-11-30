@@ -1,16 +1,30 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
-use airbridge_core::{Config, Mode, PairingKey, Session, CHANNELS, PACKET_FRAMES};
-use jni::objects::{JClass, JObject, JShortArray, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jobject, jstring, JNI_FALSE};
+use airbridge_core::{
+    monotonic_ns, AudioDiagnostics, CaptureTiming, Config, LatencyOrigin, LatencySnapshot, Mode,
+    OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope, SendChannels, SendCodec,
+    SendCodecPreference, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
+};
+use jni::objects::{JByteBuffer, JClass, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{jboolean, jint, jlong, jlongArray, jobject, jstring, JNI_FALSE};
 use jni::JNIEnv;
 
 #[cfg(target_os = "android")]
 mod aaudio;
+#[cfg(any(target_os = "android", test))]
+mod aaudio_device;
+#[cfg(any(target_os = "android", test))]
+mod aaudio_timing;
 mod discovery;
+mod media;
+mod preferences;
+mod receive_burst;
+mod routes;
 #[cfg(target_os = "android")]
 use aaudio::AudioStream;
 
@@ -33,15 +47,57 @@ impl AudioStream {
         ))
     }
 
+    fn started(&self) -> bool {
+        false
+    }
+
+    fn request_stop(&self) {}
+
     fn check(&self, _: &str) -> io::Result<()> {
         Ok(())
+    }
+
+    fn buffer_frames(&self) -> i32 {
+        0
+    }
+
+    fn output_device_xruns(&self, _: u64) -> Option<(u64, u32)> {
+        None
+    }
+
+    fn append_device_diagnostics(
+        &self,
+        _: &str,
+        _: u64,
+        _: Option<(&Session, (u64, u64))>,
+        _: &mut String,
+    ) {
     }
 }
 
 struct ActiveSession {
     microphone: Option<AudioStream>,
+    input_transition: bool,
     playback: Option<AudioStream>,
+    record_capture: Option<Arc<RecordCapture>>,
     session: Arc<Session>,
+    diagnostics: AudioDiagnostics,
+}
+
+// Each AudioRecord activation has its own publication gate. Reading from the
+// Android device never holds it, so revoking an input can discard a late read.
+struct RecordCapture(Mutex<Option<Arc<Session>>>);
+
+impl RecordCapture {
+    fn new(session: Option<Arc<Session>>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(session)))
+    }
+
+    fn target(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
@@ -50,10 +106,33 @@ struct SessionRegistry {
     active: HashMap<jlong, ActiveSession>,
 }
 
-fn sessions() -> MutexGuard<'static, SessionRegistry> {
+fn session_registry() -> &'static Mutex<SessionRegistry> {
     static SESSIONS: OnceLock<Mutex<SessionRegistry>> = OnceLock::new();
-    SESSIONS
-        .get_or_init(Mutex::default)
+    SESSIONS.get_or_init(Mutex::default)
+}
+
+fn sessions() -> MutexGuard<'static, SessionRegistry> {
+    session_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Opening a replacement speaker must wait for the old callback to drain.
+// Media commands and status readers never take this hardware transition lock.
+fn speaker_transition() -> MutexGuard<'static, ()> {
+    static TRANSITION: Mutex<()> = Mutex::new(());
+    TRANSITION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Hardware input operations may wait for Android. Serialize their ownership
+// without holding the registry used by status, media and route controls.
+// Always acquire this before the registry (and before the speaker transition
+// when removing a whole session).
+fn input_transition() -> MutexGuard<'static, ()> {
+    static TRANSITION: Mutex<()> = Mutex::new(());
+    TRANSITION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -122,7 +201,6 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_start(
     bind: JString<'_>,
     peer: JString<'_>,
     key: JString<'_>,
-    jitter_packets: jint,
     playback: jboolean,
 ) -> jlong {
     jni_call(env, 0, |env| {
@@ -138,8 +216,6 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_start(
                     .map_err(|_| BridgeError::Input("Peer must be a numeric socket address"))?,
             )
         };
-        let jitter_packets = usize::try_from(jitter_packets)
-            .map_err(|_| BridgeError::Input("Jitter packet count must be non-negative"))?;
         let key = {
             let java_key = env.get_string(&key)?;
             std::str::from_utf8(java_key.to_bytes())
@@ -150,15 +226,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_start(
                 ))?
         };
 
-        register_session(
-            Session::start(Config {
-                bind,
-                mode,
-                key,
-                jitter_packets,
-            }),
-            playback,
-        )
+        register_session(Session::start(Config { bind, mode, key }), playback)
     })
 }
 
@@ -167,15 +235,12 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startDiscover
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     reservation: JString<'_>,
-    jitter_packets: jint,
     playback: jboolean,
 ) -> jlong {
     jni_call(env, 0, |env| {
         let token = String::from(env.get_string(&reservation)?);
-        let (mut config, socket) =
+        let (config, socket) =
             discovery::take_reservation(&token).ok_or(BridgeError::MissingReservation)?;
-        config.jitter_packets = usize::try_from(jitter_packets)
-            .map_err(|_| BridgeError::Input("Jitter packet count must be non-negative"))?;
         register_session(Session::start_with_socket(config, socket), playback)
     })
 }
@@ -201,10 +266,16 @@ fn register_session(
         .map_err(|error| BridgeError::Io(format!("Transport start failed: {}", error.kind())))?;
     let mut active = ActiveSession {
         microphone: None,
+        input_transition: false,
         playback: None,
+        record_capture: None,
         session: Arc::new(session),
+        diagnostics: AudioDiagnostics::default(),
     };
-    active.set_playback(playback != JNI_FALSE)?;
+    let _transition = (playback != JNI_FALSE).then(speaker_transition);
+    if playback != JNI_FALSE {
+        active.enable_playback()?;
+    }
     let mut sessions = sessions();
     let handle = sessions
         .last_handle
@@ -216,23 +287,38 @@ fn register_session(
 }
 
 impl ActiveSession {
-    fn set_playback(&mut self, enabled: bool) -> Result<(), BridgeError> {
-        if enabled {
-            if self.playback.is_none() {
-                self.playback = Some(
-                    AudioStream::playback(Arc::clone(&self.session))
-                        .map_err(|error| BridgeError::Io(error.to_string()))?,
-                );
-            }
-        } else {
-            self.playback = None;
+    fn revoke_record_capture(&mut self) {
+        if let Some(capture) = self.record_capture.take() {
+            capture.target().take();
         }
-        Ok(())
+    }
+
+    fn playback_ready(&self) -> bool {
+        self.playback.as_ref().is_some_and(AudioStream::started)
+    }
+
+    fn begin_output_stop(&self) {
+        if let Some(stream) = &self.playback {
+            stream.request_stop();
+        }
+    }
+
+    fn enable_playback(&mut self) -> Result<bool, BridgeError> {
+        if self.playback.is_none() {
+            self.playback = Some(
+                AudioStream::playback(Arc::clone(&self.session))
+                    .map_err(|error| BridgeError::Io(error.to_string()))?,
+            );
+        }
+        Ok(self.playback_ready())
     }
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
+        self.revoke_record_capture();
+        self.begin_output_stop();
+        self.session.close_media_event_observers();
         self.microphone = None;
         self.playback = None;
         // An in-flight callback may hold a short-lived reference after a failed AAudio close.
@@ -247,13 +333,111 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setPlayback(
     _class: JClass<'_>,
     handle: jlong,
     enabled: jboolean,
+) -> jboolean {
+    jni_call(env, JNI_FALSE, |_| {
+        update_playback(handle, enabled != JNI_FALSE).map(u8::from)
+    })
+}
+
+fn update_playback(handle: jlong, enabled: bool) -> Result<bool, BridgeError> {
+    let _transition = speaker_transition();
+    let retired = {
+        let mut registry = sessions();
+        let active = registry
+            .active
+            .get_mut(&handle)
+            .ok_or(BridgeError::Inactive)?;
+        if enabled {
+            return active.enable_playback();
+        }
+        active.begin_output_stop();
+        active.playback.take()
+    };
+    drop(retired);
+    Ok(false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_playbackReady(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    jni_call(env, JNI_FALSE, |_| {
+        sessions()
+            .active
+            .get(&handle)
+            .map(|active| u8::from(active.playback_ready()))
+            .ok_or(BridgeError::Inactive)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setPlaybackGainPercent(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    percent: jint,
 ) {
     jni_call(env, (), |_| {
         sessions()
             .active
-            .get_mut(&handle)
+            .get(&handle)
             .ok_or(BridgeError::Inactive)?
-            .set_playback(enabled != JNI_FALSE)
+            .session
+            .set_playback_gain_percent(u32::try_from(percent).unwrap_or_default());
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setSendCodecPreference(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    codec: jint,
+    lc3_bitrate_kbps: jint,
+    lc3_channels: jint,
+    opus_bitrate_kbps: jint,
+    opus_channels: jint,
+    opus_signal: jint,
+) {
+    fn channels(value: jint) -> Result<SendChannels, BridgeError> {
+        match value {
+            0 => Ok(SendChannels::Auto),
+            1 => Ok(SendChannels::Mono),
+            2 => Ok(SendChannels::Stereo),
+            _ => Err(BridgeError::Input("Unsupported sending channel setting")),
+        }
+    }
+    fn bitrate(value: jint) -> Result<u16, BridgeError> {
+        u16::try_from(value).map_err(|_| BridgeError::Input("Unsupported sending codec bitrate"))
+    }
+    jni_call(env, (), |_| {
+        let preference = SendCodecPreference {
+            codec: match codec {
+                0 => SendCodec::Lc3,
+                1 => SendCodec::Opus,
+                _ => return Err(BridgeError::Input("Unsupported sending codec")),
+            },
+            lc3_bitrate_kbps: bitrate(lc3_bitrate_kbps)?,
+            lc3_channels: channels(lc3_channels)?,
+            opus_bitrate_kbps: bitrate(opus_bitrate_kbps)?,
+            opus_channels: channels(opus_channels)?,
+            opus_signal: match opus_signal {
+                0 => OpusSignal::Music,
+                1 => OpusSignal::Voice,
+                2 => OpusSignal::Auto,
+                _ => return Err(BridgeError::Input("Unsupported Opus content hint")),
+            },
+        };
+        sessions()
+            .active
+            .get(&handle)
+            .ok_or(BridgeError::Inactive)?
+            .session
+            .set_send_codec_preference(preference)
+            .map_err(|_| BridgeError::Input("Unsupported sending codec bitrate"))
     })
 }
 
@@ -263,15 +447,94 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stopMicrophon
     _class: JClass<'_>,
     handle: jlong,
 ) {
-    jni_call(env, (), |_| {
-        let mut sessions = sessions();
-        let active = sessions
+    jni_call(env, (), |_| stop_microphone(handle))
+}
+
+fn stop_microphone(handle: jlong) -> Result<(), BridgeError> {
+    let _transition = input_transition();
+    let (session, retired) = {
+        let mut registry = sessions();
+        let active = registry
             .active
             .get_mut(&handle)
             .ok_or(BridgeError::Inactive)?;
-        active.microphone = None;
-        Ok(())
-    })
+        let Some(stream) = active.microphone.take() else {
+            return Ok(());
+        };
+        active.input_transition = true;
+        active.session.invalidate_receive_burst_scope();
+        (Arc::clone(&active.session), stream)
+    };
+    // Drop joins the AAudio worker. Other registry users stay responsive.
+    drop(retired);
+    let mut registry = sessions();
+    let active = registry
+        .active
+        .get_mut(&handle)
+        .filter(|active| Arc::ptr_eq(&active.session, &session))
+        .ok_or(BridgeError::Inactive)?;
+    active.session.retire_capture_source();
+    if active.record_capture.is_some() {
+        // The old reader keeps its revoked gate. Only a subsequent reader may
+        // publish after the microphone has completely stopped.
+        active.record_capture = Some(RecordCapture::new(Some(Arc::clone(&active.session))));
+    }
+    active.input_transition = false;
+    Ok(())
+}
+
+fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
+    let _transition = input_transition();
+    let (session, framework_capture) = {
+        let mut registry = sessions();
+        let active = registry
+            .active
+            .get_mut(&handle)
+            .ok_or(BridgeError::Inactive)?;
+        if active.microphone.is_some() {
+            return Ok(());
+        }
+        active.input_transition = true;
+        active.session.invalidate_receive_burst_scope();
+        (Arc::clone(&active.session), active.record_capture.clone())
+    };
+    // Pause the existing framework producer while Android opens. The gate is
+    // independent of the registry and remains usable if hardware startup fails.
+    let mut framework_input = framework_capture.as_deref().map(RecordCapture::target);
+    session.reset_capture_timing();
+    let (mut stream, failure) = match AudioStream::microphone(Arc::clone(&session)) {
+        Ok(stream) => (Some(stream), None),
+        Err(error) => (None, Some(BridgeError::Io(error.to_string()))),
+    };
+    let result = {
+        let mut registry = sessions();
+        match registry
+            .active
+            .get_mut(&handle)
+            .filter(|active| Arc::ptr_eq(&active.session, &session))
+        {
+            Some(active) => {
+                active.input_transition = false;
+                if let Some(stream) = stream.take() {
+                    active.microphone = Some(stream);
+                    if let Some(target) = &mut framework_input {
+                        target.take();
+                    }
+                }
+                failure.map_or(Ok(()), Err)
+            }
+            None => {
+                if let Some(target) = &mut framework_input {
+                    target.take();
+                }
+                Err(BridgeError::Inactive)
+            }
+        }
+    };
+    drop(framework_input);
+    // A retired owner's late stream must also close outside the registry.
+    drop(stream);
+    result
 }
 
 #[no_mangle]
@@ -280,21 +543,43 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startMicropho
     _class: JClass<'_>,
     handle: jlong,
 ) {
-    jni_call(env, (), |_| {
-        // Serialize startup with removal so stop also waits for any in-progress open.
-        // AAudio callbacks never touch the JNI session registry.
-        let mut sessions = sessions();
-        let active = sessions
-            .active
-            .get_mut(&handle)
-            .ok_or(BridgeError::Inactive)?;
-        if active.microphone.is_none() {
-            active.microphone = Some(
-                AudioStream::microphone(Arc::clone(&active.session))
-                    .map_err(|error| BridgeError::Io(error.to_string()))?,
-            );
+    jni_call(env, (), |_| start_microphone(handle))
+}
+
+fn update_record_capture(handle: jlong, enabled: bool) -> Result<(), BridgeError> {
+    let _transition = input_transition();
+    if let Some(active) = sessions().active.get_mut(&handle) {
+        if active.record_capture.is_some() != enabled {
+            active.session.invalidate_receive_burst_scope();
+            active.revoke_record_capture();
+            if enabled {
+                active.session.reset_capture_timing();
+                active.record_capture = Some(RecordCapture::new(
+                    active
+                        .microphone
+                        .is_none()
+                        .then(|| Arc::clone(&active.session)),
+                ));
+            } else if active.microphone.is_none() {
+                active.session.retire_capture_source();
+            }
         }
-        Ok(())
+    } else if enabled {
+        return Err(BridgeError::Inactive);
+    }
+    Ok(())
+}
+
+fn record_capture(handle: jlong) -> Result<Option<Arc<RecordCapture>>, BridgeError> {
+    // A reader that arrives during an attempted microphone open waits outside
+    // the registry. If the open fails it can still use the original input.
+    let _transition = input_transition();
+    let registry = sessions();
+    let active = registry.active.get(&handle).ok_or(BridgeError::Inactive)?;
+    Ok(if active.microphone.is_some() {
+        None
+    } else {
+        active.record_capture.clone()
     })
 }
 
@@ -316,76 +601,152 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_localAddress(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_pushCapture(
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setRecordCaptureEnabled(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    samples: JShortArray<'_>,
-    count: jint,
-) -> jint {
-    jni_call(env, 0, |env| {
-        push_capture(env, handle, samples, count, false)
-    })
+    enabled: jboolean,
+) {
+    jni_call(env, (), |_| update_record_capture(handle, enabled != JNI_FALSE));
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_pushMonoCapture(
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    samples: JShortArray<'_>,
-    count: jint,
-) -> jint {
-    jni_call(env, 0, |env| {
-        push_capture(env, handle, samples, count, true)
+    record: JObject<'_>,
+    mono: jboolean,
+) -> jboolean {
+    jni_call(env, JNI_FALSE, |env| {
+        let Some(capture) = record_capture(handle)? else {
+            return Ok(JNI_FALSE);
+        };
+        // Android requires an AudioRecord configured with MediaProjection for app playback.
+        // Its blocking read writes native-endian PCM into this thread's reusable direct buffer.
+        let mono = mono != JNI_FALSE;
+        let frame_bytes = size_of::<i16>() * if mono { 1 } else { CHANNELS };
+        let buffer_bytes = PACKET_FRAMES * frame_bytes;
+        let buffer = JByteBuffer::from(
+            env.call_static_method(
+                "java/nio/ByteBuffer",
+                "allocateDirect",
+                "(I)Ljava/nio/ByteBuffer;",
+                &[JValue::Int(buffer_bytes as jint)],
+            )?
+            .l()?,
+        );
+        let address = env.get_direct_buffer_address(&buffer)?.cast::<i16>();
+        if !address.is_aligned() || env.get_direct_buffer_capacity(&buffer)? != buffer_bytes {
+            return Err(BridgeError::Input(
+                "Capture buffer does not hold aligned PCM",
+            ));
+        }
+        let record_class = env.get_object_class(&record)?;
+        let read = env.get_method_id(&record_class, "read", "(Ljava/nio/ByteBuffer;II)I")?;
+        let recording_state = env.get_method_id(&record_class, "getRecordingState", "()I")?;
+        const READ_BLOCKING: jint = 0; // AudioRecord.READ_BLOCKING
+        const RECORDING: jint = 3; // AudioRecord.RECORDSTATE_RECORDING
+        const ERROR_DEAD_OBJECT: jint = -6; // AudioRecord.ERROR_DEAD_OBJECT
+        const EMPTY_READ_TIMEOUT: Duration = Duration::from_millis(500);
+        let args = [
+            JValue::Object(&buffer).as_jni(),
+            JValue::Int(buffer_bytes as jint).as_jni(),
+            JValue::Int(READ_BLOCKING).as_jni(),
+        ];
+        let mut empty_since = None;
+        loop {
+            let read_started_ns = monotonic_ns();
+            // SAFETY: read was resolved against record's class with the exact signature above.
+            // The buffer and class stay live for the whole call, with no Rust borrow during read.
+            let count = unsafe {
+                env.call_method_unchecked(
+                    &record,
+                    read,
+                    ReturnType::Primitive(Primitive::Int),
+                    &args,
+                )
+            }?
+            .i()?;
+            let ingress = capture_ingress(read_started_ns);
+            // An unrelated speaker close can block in Android for many audio
+            // periods. Publication synchronizes only with this input's owner.
+            let target = capture.target();
+            let Some(session) = target.as_deref() else {
+                return Ok(JNI_FALSE);
+            };
+            if count < 0 {
+                return Ok(u8::from(count == ERROR_DEAD_OBJECT));
+            }
+            let count = count as usize;
+            if count == 0 {
+                drop(target);
+                if empty_since.get_or_insert_with(Instant::now).elapsed() >= EMPTY_READ_TIMEOUT {
+                    return Ok(JNI_FALSE);
+                }
+                // SAFETY: this ID also matches the record's class and exact no-argument signature.
+                let state = unsafe {
+                    env.call_method_unchecked(
+                        &record,
+                        recording_state,
+                        ReturnType::Primitive(Primitive::Int),
+                        &[],
+                    )
+                }?
+                .i()?;
+                if state != RECORDING {
+                    return Ok(JNI_FALSE);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            empty_since = None;
+            if count > buffer_bytes || !count.is_multiple_of(frame_bytes) {
+                return Err(BridgeError::Input(
+                    "Capture read did not return whole PCM frames",
+                ));
+            }
+            // SAFETY: the direct buffer is aligned, privately owned by this thread, and
+            // AudioRecord wrote the validated number of bytes before returning from read.
+            let pcm = unsafe { std::slice::from_raw_parts(address, count / size_of::<i16>()) };
+            if mono {
+                push_mono(pcm, |samples| session.push_capture_timed(samples, ingress));
+            } else {
+                session.push_capture_timed(pcm, ingress);
+            }
+        }
     })
 }
 
-fn push_capture(
-    env: &JNIEnv<'_>,
-    handle: jlong,
-    samples: JShortArray<'_>,
-    count: jint,
-    mono: bool,
-) -> Result<jint, BridgeError> {
-    let input_channels = if mono { 1 } else { CHANNELS };
-    if count < 0
-        || !(count as usize).is_multiple_of(input_channels)
-        || count > env.get_array_length(&samples)?
-    {
-        return Err(BridgeError::Input(
-            "Capture count must describe whole frames in the array",
-        ));
+fn capture_ingress(read_started_ns: u64) -> CaptureTiming {
+    let read_finished_ns = monotonic_ns();
+    // The first frame reached our direct buffer during this read. Either clock
+    // observation can be separated from that transfer by a scheduling pause.
+    let width = read_finished_ns.checked_sub(read_started_ns).unwrap_or(u64::MAX);
+    CaptureTiming {
+        time_ns: read_started_ns.midpoint(read_finished_ns),
+        uncertainty_ns: width.div_ceil(2) + 1_000,
     }
-
-    let mut scratch = [0; PACKET_FRAMES * CHANNELS * 4];
-    let mut accepted = 0;
-    while accepted < count {
-        let batch = (PACKET_FRAMES * input_channels * 4).min((count - accepted) as usize);
-        let pcm = &mut scratch[..batch];
-        env.get_short_array_region(&samples, accepted, pcm)?;
-        // Removal by stop and the core enqueue share this lock. JNI copies happen
-        // outside it, and AAudio never takes it.
-        let pushed = sessions()
-            .active
-            .get(&handle)
-            .filter(|active| active.microphone.is_none())
-            .map_or(0, |active| {
-                if mono {
-                    push_mono(&active.session, pcm)
-                } else {
-                    active.session.push_capture(pcm)
-                }
-            });
-        accepted += pushed as jint;
-        if pushed < batch {
-            break;
-        }
-    }
-    Ok(accepted)
 }
 
-fn push_mono(session: &Session, input: &[i16]) -> usize {
+#[test]
+fn capture_ingress_includes_transfer_before_the_reader_resumes() {
+    // The provider copied the samples after 2.5 ms. The reader resumed 120 ms later.
+    let resumed_ns = monotonic_ns();
+    let read_started_ns = resumed_ns.saturating_sub(122_500_000);
+    let transferred_ns = resumed_ns.saturating_sub(120_000_000);
+    let timing = capture_ingress(read_started_ns);
+    let observed_by_ns = monotonic_ns();
+
+    let earliest_ns = timing.time_ns.saturating_sub(timing.uncertainty_ns);
+    let latest_ns = timing.time_ns.saturating_add(timing.uncertainty_ns);
+    assert!((earliest_ns..=latest_ns).contains(&transferred_ns));
+    // Include both ends of the read, allowing the clock error and midpoint rounding.
+    assert!((read_started_ns.saturating_sub(1_001)..=read_started_ns).contains(&earliest_ns));
+    assert!((resumed_ns..=observed_by_ns.saturating_add(1_000)).contains(&latest_ns));
+}
+
+fn push_mono(input: &[i16], mut push: impl FnMut(&[i16]) -> usize) -> usize {
     let mut stereo = [0; PACKET_FRAMES * CHANNELS];
     let mut accepted = 0;
     for chunk in input.chunks(PACKET_FRAMES) {
@@ -394,13 +755,200 @@ fn push_mono(session: &Session, input: &[i16]) -> usize {
         for (frame, &sample) in frames.iter_mut().zip(chunk) {
             frame.fill(sample);
         }
-        let pushed = session.push_capture(stereo) / CHANNELS;
+        let pushed = push(stereo) / CHANNELS;
         accepted += pushed;
         if pushed < chunk.len() {
             break;
         }
     }
     accepted
+}
+
+fn receive_burst_allowed(active: &ActiveSession) -> bool {
+    active.playback.is_some()
+        && !active.input_transition
+        && active.microphone.is_none()
+        && active.record_capture.is_none()
+}
+
+fn receive_burst_session(handle: jlong) -> Option<Arc<Session>> {
+    let registry = session_registry().try_lock().ok()?;
+    let active = registry.active.get(&handle)?;
+    receive_burst_allowed(active).then(|| Arc::clone(&active.session))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_receiveBurstScope(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jlongArray {
+    let scope = || {
+        let scope = {
+            let registry = session_registry().try_lock().ok()?;
+            let active = registry.active.get(&handle)?;
+            if !receive_burst_allowed(active) {
+                return None;
+            }
+            active.session.receive_burst_scope()?
+        };
+        let array = env.new_long_array(3).ok()?;
+        env.set_long_array_region(
+            &array,
+            0,
+            &[
+                scope.route as jlong,
+                scope.link_generation as jlong,
+                scope.authorization_generation as jlong,
+            ],
+        )
+        .ok()?;
+        Some(array.into_raw())
+    };
+    scope().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_readReceiveBurst(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    armed: jboolean,
+    process_start_ms: jlong,
+    process_start_ns: jlong,
+    audio_session: jlong,
+    expected_route: jlong,
+    expected_link_generation: jlong,
+    expected_authorization_generation: jlong,
+    expires_monotonic_ns: jlong,
+) -> jstring {
+    let read = || {
+        if [
+            process_start_ms,
+            process_start_ns,
+            audio_session,
+            expected_route,
+            expected_link_generation,
+            expected_authorization_generation,
+            expires_monotonic_ns,
+        ]
+        .into_iter()
+        .any(|value| value <= 0)
+        {
+            return None;
+        }
+        let enabled = armed != JNI_FALSE;
+        let session = if enabled {
+            receive_burst_session(handle)?
+        } else {
+            // The diagnostics worker issues one disarm. Do not lose it to registry contention.
+            Arc::clone(&sessions().active.get(&handle)?.session)
+        };
+        let authorization = ReceiveBurstAuthorization {
+            process_start_ms: process_start_ms as u64,
+            process_start_ns: process_start_ns as u64,
+            audio_session: audio_session as u64,
+            expires_monotonic_ns: expires_monotonic_ns as u64,
+            scope: ReceiveBurstScope {
+                route: expected_route as u64,
+                link_generation: expected_link_generation as u64,
+                authorization_generation: expected_authorization_generation as u64,
+            },
+        };
+        let until = if enabled {
+            // The Instant is sampled before CLOCK_MONOTONIC, rounding the authorization earlier.
+            let local = Instant::now();
+            let remaining_ns = authorization
+                .expires_monotonic_ns
+                .checked_sub(monotonic_ns())?;
+            let remaining = Duration::from_nanos(remaining_ns);
+            if remaining.is_zero() || remaining > Duration::from_secs(600) {
+                return None;
+            }
+            Some(local.checked_add(remaining)?)
+        } else {
+            None
+        };
+        let burst = session.take_receive_burst(authorization, until)?;
+        let encoded = receive_burst::archive(&burst)?;
+        if !session.is_receive_burst_current(burst.generation) {
+            return None;
+        }
+        env.new_string(encoded).ok().map(JString::into_raw)
+    };
+    read().unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_isReceiveBurstCurrent(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    generation: jlong,
+) -> jboolean {
+    u8::from(
+        generation > 0
+            && receive_burst_session(handle)
+                .is_some_and(|session| session.is_receive_burst_current(generation as u64)),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum LatencyDirection {
+    Receive,
+    Send,
+}
+
+// Scope is always the first three longs, including active routes without a reading.
+// IDs are opaque bit patterns. Durations and absolute local times must fit a JVM long.
+fn latency_snapshot_fields(snapshot: LatencySnapshot, direction: LatencyDirection) -> Vec<jlong> {
+    let scope = snapshot.scope;
+    let mut fields = Vec::with_capacity(9);
+    fields.extend([
+        scope.session as jlong,
+        scope.epoch as jlong,
+        scope.route as jlong,
+    ]);
+    let Some(observation) = snapshot.observation else {
+        return fields;
+    };
+    let event = observation.event;
+    let origin = match (direction, event.origin) {
+        (LatencyDirection::Receive, LatencyOrigin::PresentedAt(time))
+        | (LatencyDirection::Send, LatencyOrigin::MappedEarliest(time)) => time,
+        _ => return fields,
+    };
+    let reading = observation.reading;
+    if let (Ok(origin), Ok(lower), Ok(upper), Ok(expires)) = (
+        jlong::try_from(origin),
+        jlong::try_from(reading.bounds.lower_ns),
+        jlong::try_from(reading.bounds.upper_ns),
+        jlong::try_from(reading.expires_at_ns),
+    ) {
+        fields.extend([
+            event.id as jlong,
+            event.source_time as jlong,
+            origin,
+            lower,
+            upper,
+            expires,
+        ]);
+    }
+    fields
+}
+
+fn latency_snapshot_array<'local>(
+    env: &JNIEnv<'local>,
+    snapshot: Option<LatencySnapshot>,
+    direction: LatencyDirection,
+) -> jni::errors::Result<JObject<'local>> {
+    let Some(snapshot) = snapshot else {
+        return Ok(JObject::null());
+    };
+    let fields = latency_snapshot_fields(snapshot, direction);
+    let array = env.new_long_array(fields.len() as jint)?;
+    env.set_long_array_region(&array, 0, &fields)?;
+    Ok(array.into())
 }
 
 #[no_mangle]
@@ -410,43 +958,221 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
     handle: jlong,
 ) -> jobject {
     jni_call(env, std::ptr::null_mut(), |env| {
-        let stats = {
-            let sessions = sessions();
-            let active = sessions.active.get(&handle).ok_or(BridgeError::Inactive)?;
-            if let Some(playback) = &active.playback {
-                playback
-                    .check("AAudio output failed")
-                    .map_err(|error| BridgeError::Io(error.to_string()))?;
-            }
-            if let Some(microphone) = &active.microphone {
-                microphone
-                    .check("AAudio microphone failed")
-                    .map_err(|error| BridgeError::Io(error.to_string()))?;
-            }
-            active.session.stats()
+        let (
+            stats,
+            output_buffer_frames,
+            playback_open,
+            playback_failed,
+            microphone_failed,
+            diagnostic,
+            output_xruns,
+            receive_latency,
+            send_latency,
+            peer_supports_codec_profiles,
+        ) = {
+            let mut sessions = sessions();
+            let active = sessions
+                .active
+                .get_mut(&handle)
+                .ok_or(BridgeError::Inactive)?;
+            let shortfall_scope = active.session.output_shortfall_scope();
+            let stats = active.session.stats();
+            let playback_failed = active
+                .playback
+                .as_ref()
+                .is_some_and(|stream| stream.check("AAudio output failed").is_err());
+            let microphone_failed = active
+                .microphone
+                .as_ref()
+                .is_some_and(|stream| stream.check("AAudio microphone failed").is_err());
+            let diagnostic = active.diagnostics.observe(
+                Instant::now(),
+                &stats,
+                active.session.audio_evidence(),
+                playback_failed || microphone_failed,
+            );
+            let output_xruns = active
+                .playback
+                .as_ref()
+                .filter(|_| diagnostic.is_some() && !playback_failed)
+                .and_then(|stream| stream.output_device_xruns(monotonic_ns()));
+            let diagnostic = diagnostic.map(|event| {
+                let now_ns = monotonic_ns();
+                let mut row = event.to_string();
+                if let Some(stream) = active.playback.as_ref().filter(|_| !playback_failed) {
+                    stream.append_device_diagnostics(
+                        "aaudio_output",
+                        now_ns,
+                        shortfall_scope
+                            .filter(|_| stats.peer.is_some() && !stats.remote_disconnected)
+                            .map(|scope| (active.session.as_ref(), scope)),
+                        &mut row,
+                    );
+                }
+                if let Some(stream) = active.microphone.as_ref().filter(|_| !microphone_failed) {
+                    stream.append_device_diagnostics("aaudio_input", now_ns, None, &mut row);
+                }
+                row
+            });
+            let playback_open = active.playback_ready();
+            (
+                stats,
+                active
+                    .playback
+                    .as_ref()
+                    .filter(|_| playback_open)
+                    .map_or(0, AudioStream::buffer_frames),
+                playback_open,
+                playback_failed,
+                microphone_failed,
+                diagnostic,
+                output_xruns,
+                (stats.peer.is_some() && playback_open)
+                    .then(|| active.session.latest_presentation_snapshot()),
+                (stats.peer.is_some()
+                    && ((active.microphone.is_some() && !microphone_failed)
+                        || active.record_capture.is_some()))
+                .then(|| active.session.latest_peer_presentation_snapshot()),
+                active.session.peer_supports_codec_profiles(),
+            )
         };
         let peer = match stats.peer {
             Some(peer) => env.new_string(peer.to_string())?.into(),
             None => JObject::null(),
         };
+        let (output_xrun_route, output_device_xruns) = output_xruns
+            .map_or((-1_i128, -1_i64), |(route, count)| {
+                (i128::from(route), i64::from(count))
+            });
+        let diagnostic = match diagnostic {
+            Some(event) => env.new_string(format!("{event} output_buffer_frames={output_buffer_frames} playback_open={playback_open} playback_failed={playback_failed} microphone_failed={microphone_failed} output_device_xruns={output_device_xruns} output_device_xrun_route={output_xrun_route}"))?.into(),
+            None => JObject::null(),
+        };
         let count = |value: u64| JValue::Long(jlong::try_from(value).unwrap_or(jlong::MAX));
+        let receive = latency_snapshot_array(env, receive_latency, LatencyDirection::Receive)?;
+        let send = latency_snapshot_array(env, send_latency, LatencyDirection::Send)?;
+        let codec_code = |codec| match codec {
+            SendCodec::Lc3 => 0,
+            SendCodec::Opus => 1,
+        };
+        let bitrate_code = |bps| jint::try_from(bps).unwrap_or(jint::MAX);
+        let (tx_codec, tx_bitrate_bps) = stats
+            .tx_audio_encoding
+            .map_or((-1, 0), |(codec, bps)| (codec_code(codec), bitrate_code(bps)));
+        let (rx_codec, rx_bitrate_bps, rx_channels) =
+            stats.rx_audio_encoding.map_or((-1, 0, 0), |encoding| {
+                (
+                    codec_code(encoding.codec),
+                    encoding.bitrate_bps.map_or(0, bitrate_code),
+                    jint::from(encoding.channels),
+                )
+            });
         Ok(env
             .new_object(
                 "app/smallthings/airbridge/NativeStats",
-                "(Ljava/lang/String;JJJJJJF)V",
+                "(Ljava/lang/String;JJJJJJJJJFIZZZLjava/lang/String;[J[JIIIIIZ)V",
                 &[
                     JValue::Object(&peer),
                     count(stats.sent_packets),
                     count(stats.received_packets),
+                    count(stats.sent_signal_packets),
+                    count(stats.received_signal_packets),
                     count(stats.lost_packets),
                     count(stats.late_packets),
                     count(stats.playback_underruns),
                     count(stats.queued_frames as u64),
+                    JValue::Long(jlong::from(output_buffer_frames)),
                     JValue::Float(stats.rtt_ms.unwrap_or(f32::NAN)),
+                    JValue::Int(stats.audio_error_permille.map_or(-1, i32::from)),
+                    JValue::Bool(u8::from(stats.remote_disconnected)),
+                    JValue::Bool(u8::from(playback_failed)),
+                    JValue::Bool(u8::from(microphone_failed)),
+                    JValue::Object(&diagnostic),
+                    JValue::Object(&receive),
+                    JValue::Object(&send),
+                    JValue::Int(tx_codec),
+                    JValue::Int(tx_bitrate_bps),
+                    JValue::Int(rx_codec),
+                    JValue::Int(rx_bitrate_bps),
+                    JValue::Int(rx_channels),
+                    JValue::Bool(u8::from(peer_supports_codec_profiles)),
                 ],
             )?
             .into_raw())
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_hasAuthenticatedPeer(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    let Ok(registry) = session_registry().try_lock() else {
+        return JNI_FALSE;
+    };
+    u8::from(
+        registry
+            .active
+            .get(&handle)
+            .is_some_and(|active| active.session.has_authenticated_peer()),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_keepSocketAfterSoftTimeout(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    jni_call(env, JNI_FALSE, |_| {
+        let sessions = sessions();
+        let active = sessions.active.get(&handle).ok_or(BridgeError::Inactive)?;
+        Ok(u8::from(active.session.keep_socket_after_soft_timeout()))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_softTimeoutState(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    jni_call(env, 3, |_| {
+        let sessions = match session_registry().try_lock() {
+            Ok(sessions) => sessions,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(3),
+        };
+        let active = sessions.active.get(&handle).ok_or(BridgeError::Inactive)?;
+        Ok(match active.session.try_soft_timeout_state() {
+            Some(SoftTimeoutState::Expired) => 1,
+            Some(SoftTimeoutState::RemoteDisconnected) => 2,
+            Some(SoftTimeoutState::Keep) => 0,
+            None => 3,
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_disconnect(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    jni_call(env, (), |_| {
+        let _input_transition = input_transition();
+        let session = sessions()
+            .active
+            .get(&handle)
+            .map(|active| {
+                active.begin_output_stop();
+                Arc::clone(&active.session)
+            })
+            .ok_or(BridgeError::Inactive)?;
+        session.disconnect();
+        Ok(())
+    });
 }
 
 #[no_mangle]
@@ -455,7 +1181,25 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stop(
     _class: JClass<'_>,
     handle: jlong,
 ) {
-    let active = sessions().active.remove(&handle);
-    // Teardown joins the audio workers outside the registry lock.
+    stop_session(handle);
+}
+
+fn stop_session(handle: jlong) {
+    let _input_transition = input_transition();
+    let transition = speaker_transition();
+    let mut active = {
+        let mut registry = sessions();
+        let mut active = registry.active.remove(&handle);
+        if let Some(active) = &mut active {
+            active.begin_output_stop();
+            active.revoke_record_capture();
+        }
+        active
+    };
+    if let Some(active) = &mut active {
+        active.session.close_media_event_observers();
+        drop(active.playback.take());
+    }
+    drop(transition);
     drop(active);
 }

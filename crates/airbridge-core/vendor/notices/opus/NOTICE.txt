@@ -1,0 +1,5 @@
+Opus and libopus_sys 0.4.0
+https://crates.io/crates/libopus_sys/0.4.0
+
+COPYING and LICENSE_PLEASE_READ.txt are from the bundled opus directory.
+libopus_sys-LICENSE and libopus_sys-LICENSE-old are from the crate root.

@@ -15,81 +15,74 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class CaptureInput private constructor(
     private val record: AudioRecord,
     private val mono: Boolean,
-    handle: Long,
-    onError: () -> Unit,
+    private val handle: Long,
+    onError: (Boolean) -> Unit,
 ) : Closeable {
     private val running = AtomicBoolean(true)
-    private val reader = Thread({ runCapture(handle, onError) }, "VOW capture")
+    private val reader = Thread({ runCapture(onError) }, "VOW capture")
+    private var prepared = false
 
     fun start() {
         record.startRecording()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             throw IOException("Android did not start audio capture")
         }
+        NativeBridge.setRecordCaptureEnabled(handle, true)
+        prepared = true
         reader.start()
     }
 
-    private fun runCapture(handle: Long, onError: () -> Unit) {
-        val input = ShortArray(if (mono) PACKET_FRAMES else PACKET_FRAMES * CHANNELS)
-        try {
+    private fun runCapture(onError: (Boolean) -> Unit) {
+        val deadRecorder = try {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: SecurityException) {
                 // Capture can continue at the process's normal thread priority.
             }
-            while (running.get()) {
-                val count = record.read(input, 0, input.size, AudioRecord.READ_NON_BLOCKING)
-                when {
-                    count > 0 -> {
-                        if (mono) {
-                            NativeBridge.pushMonoCapture(handle, input, count)
-                        } else {
-                            val samples = count - count % CHANNELS
-                            if (samples > 0) NativeBridge.pushCapture(handle, input, samples)
-                        }
-                    }
-                    count == 0 -> Thread.sleep(1)
-                    else -> throw IOException("Android audio input ended")
-                }
-            }
-        } catch (_: InterruptedException) {
-            if (running.get()) onError()
+            running.get() && NativeBridge.runCapture(handle, record, mono)
         } catch (_: Exception) {
-            if (running.get()) onError()
+            false
         } catch (_: LinkageError) {
-            if (running.get()) onError()
+            false
         }
+        if (running.get()) onError(deadRecorder)
     }
 
     override fun close() {
-        running.set(false)
-        reader.interrupt()
+        if (!running.getAndSet(false)) return
         var interrupted = false
         try {
-            while (reader.isAlive) {
-                try {
-                    reader.join()
-                } catch (_: InterruptedException) {
-                    interrupted = true
-                }
-            }
-            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+            if (prepared) NativeBridge.setRecordCaptureEnabled(handle, false)
         } finally {
             try {
-                record.release()
+                // Stop wakes the framework's blocking read. Native capture discards a late return.
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
             } finally {
-                if (interrupted) Thread.currentThread().interrupt()
+                try {
+                    // Release also asks Android to stop the input if the first stop failed.
+                    record.release()
+                } finally {
+                    while (reader.isAlive) {
+                        try {
+                            reader.join()
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
             }
         }
     }
 
     companion object {
-        fun open(source: AudioSource, projection: MediaProjection?, handle: Long, onError: () -> Unit): CaptureInput {
+        fun open(source: AudioSource, projection: MediaProjection?, handle: Long, onError: (Boolean) -> Unit): CaptureInput {
             val playbackConfig = if (source == AudioSource.PLAYBACK) {
                 AudioPlaybackCaptureConfiguration.Builder(requireNotNull(projection))
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .excludeUid(Process.myUid()) // Keep received VOW playback out of the outgoing mix.
                     .build()
             } else null
 

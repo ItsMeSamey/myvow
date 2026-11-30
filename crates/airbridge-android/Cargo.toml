@@ -9,5 +9,5 @@ name = "airbridge_android"
 crate-type = ["cdylib"]
 
 [dependencies]
-airbridge-core = { path = "../airbridge-core" }
+airbridge-core = { path = "../airbridge-core", features = ["audio-latency", "receive-burst-diagnostics"] }
 jni = { version = "0.21.1", default-features = false }

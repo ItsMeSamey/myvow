@@ -1,0 +1,88 @@
+use super::{Shared, codec};
+#[cfg(feature = "audio-latency")]
+use super::CHANNELS;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+impl codec::DemandOutput for Shared {
+    fn active_debt_route(&self) -> Option<u64> {
+        if self.stopped.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+            return None;
+        }
+        self.playout.active_debt_route()
+    }
+
+    fn park_at(
+        &self,
+        route: u64,
+        condition: codec::DemandCondition,
+        deadline: Instant,
+        expires: Instant,
+        pcm: &[i16],
+        tag: Option<codec::AudioTag>,
+    ) -> Option<usize> {
+        let _publication = self.playback_publication.lock().unwrap();
+        let registration_epoch = self.playback.demand_registration_epoch();
+        let receipt = self.playout.demand_output_receipt()?;
+        let eligible = self.playout.demand_route(condition, receipt.device);
+        if let codec::DemandCondition::StableCallback(frames) = condition {
+            let ordinary = self.playback.nominal_len() / crate::CHANNELS;
+            if crate::playout::missing_callback_frames(ordinary, frames) == 0 {
+                return None;
+            }
+        }
+        if eligible != Some(route) || route != receipt.route || deadline > expires
+            || self.stopped.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.playback.push_demand_timed_with(
+            route, receipt.device, registration_epoch, condition, self.start, deadline, expires, pcm, |cursor, written| {
+                #[cfg(feature = "audio-latency")]
+                if let Some(tag) = tag.filter(|t| t.frame < written / CHANNELS) {
+                    // The parked range already owns these absolute cursors. If
+                    // cancelled, the reader skips them without supplying a map.
+                    self.latency.playback.store(super::latency::LocatedTag {
+                        cursor: cursor.wrapping_add(tag.frame * CHANNELS),
+                        timing: tag.timing,
+                        epoch: self.latency.epoch.load(Ordering::Acquire),
+                        route_epoch: route,
+                    });
+                }
+                #[cfg(not(feature = "audio-latency"))]
+                let _ = (tag, cursor, written);
+            },
+        )
+    }
+
+    fn promote(&self, route: u64, start: usize, state: codec::OutputState, recovery: usize) -> bool {
+        let _publication = self.playback_publication.lock().unwrap();
+        let Some(receipt) = self.playout.demand_output_receipt() else {
+            return false;
+        };
+        if receipt.route != route || self.stopped.load(Ordering::Acquire)
+            || !self.connected.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.playback.publish_demand_with(route, receipt.device, start, || {
+            self.playout.set_buffered_source(route, state.buffered);
+            if state.interrupts_clean_playback {
+                self.playout.interrupt_buffered_qualification();
+            }
+            if recovery != 0 {
+                self.playout.add_recovery_frames_for(route, recovery);
+            }
+        })
+    }
+
+    fn cancel(&self, route: u64, start: usize) {
+        let _publication = self.playback_publication.lock().unwrap();
+        if self.playout.recovery_epoch() == route {
+            let _ = self.playback.cancel_demand(route, start);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

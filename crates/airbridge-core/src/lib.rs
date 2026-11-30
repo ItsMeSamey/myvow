@@ -1,11 +1,74 @@
-//! Authenticated peer-to-peer PCM transport for two devices on a LAN.
+//! Authenticated peer-to-peer stereo audio transport for two devices on a LAN.
 //!
 //! Capture and playback callbacks exchange interleaved stereo PCM with workers through
 //! bounded rings. A worker owns UDP reception and reordering; another owns audio sending.
 
+mod audio_preferences;
+mod codec;
+mod demand_output;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod decode_wake;
+mod diagnostics;
+#[cfg(feature = "audio-latency")]
+mod latency;
+mod lc3;
+mod liveness_queue;
+mod transition_activity;
+#[cfg(feature = "audio-latency")]
+pub use latency::{
+    monotonic_ns, CaptureTiming, DeviceFrameTime, LatencyBounds, LatencyEvent, LatencyObservation,
+    LatencyOrigin, LatencyReading, LatencyScope, LatencySnapshot, PlaybackTiming,
+};
 pub mod discovery;
+mod media;
+mod playback_gain;
+mod playback_preroll;
+mod playout;
+mod quality;
+#[cfg(any(unix, test))]
+mod ready_audio;
+#[cfg(feature = "receive-burst-diagnostics")]
+mod receive_burst;
+#[cfg(feature = "receive-burst-diagnostics")]
+pub use receive_burst::{
+    ReceiveBurst, ReceiveBurstAuthorization, ReceiveBurstScope, ReceiveRepairSummary,
+};
+#[cfg(feature = "receive-burst-diagnostics")]
+mod render_probe;
+#[cfg(feature = "receive-burst-diagnostics")]
+pub use render_probe::{
+    PollObservation, PollScalars, RenderEvidence, RenderObservation, RenderScalars,
+};
 mod ring;
+mod capture_queue;
+mod capture_interval;
+#[cfg(all(test, feature = "audio-latency"))]
+mod interval_tests;
+use capture_interval::{CaptureEnd, CaptureReader, PaddedCapture};
+mod send_codec_preference;
+mod silence_run;
+mod standby;
+mod standby_delivery;
+mod routes;
 mod wire;
+
+pub use audio_preferences::{
+    CodecProfileRegister, AudioPolicyRequest, AudioPreferenceField, AudioPreferenceRegister, AudioPreferenceSnapshot,
+    AudioPreferences, AudioProtectionPreference, AUDIO_PREFERENCE_MAX_REVISION,
+};
+pub use diagnostics::{AudioDiagnostics, AudioEvidence, TransitionAges};
+pub use media::{
+    MediaAction, MediaActionStatus, MediaControl, MediaControlResult, MediaEvents, MediaPlayback,
+    MediaPlayer, MediaSeek, MediaSnapshot, MAX_MEDIA_ARTWORK_BYTES, MAX_MEDIA_ARTWORK_EDGE,
+    MAX_MEDIA_PLAYERS, MEDIA_SEEK_SECONDS,
+};
+pub use playback_gain::{PLAYBACK_GAIN_MAX_PERCENT, PLAYBACK_GAIN_MIN_PERCENT};
+pub use playback_preroll::PlaybackPreroll;
+pub use routes::{AudioRoute, AudioRouteRequest, AudioRouteResult, AudioRouteStatus};
+pub use send_codec_preference::{
+    OpusSignal, SendChannels, SendCodec, SendCodecPreference, SEND_CODEC_BITRATES_KBPS,
+};
+use transition_activity::ReceiveActivity;
 
 use std::fmt;
 use std::io;
@@ -18,17 +81,77 @@ use std::time::{Duration, Instant};
 
 use ring::SampleRing;
 use socket2::SockRef;
-use wire::{Frame, Kind, ReplayWindow, Wire, AUDIO_BYTES, MAX_FRAME};
+#[cfg(test)]
+use wire::MAX_FRAME;
+use wire::{Frame, Kind, ReplayWindow, Wire};
 use zeroize::Zeroize;
+
+const RX_ENCODING_MAX_AGE: Duration = Duration::from_secs(1);
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 pub const PACKET_FRAMES: usize = 120;
 const PACKET_SAMPLES: usize = PACKET_FRAMES * CHANNELS;
+// Require both rejected program and elapsed time before expiring a full queue.
+const CAPTURE_STALE_SAMPLES: usize = codec::MAX_SAMPLES * 2;
+const CAPTURE_STALE_TIME: Duration = Duration::from_millis(
+    CAPTURE_STALE_SAMPLES as u64 * 1000 / (SAMPLE_RATE as u64 * CHANNELS as u64),
+);
+const CAPTURE_BURST_SAMPLES: usize = codec::FRAME_SAMPLES * 3;
+const PLAYOUT_TARGET_FRAMES: usize = codec::MAX_SAMPLES / CHANNELS;
+// Ping timestamps are opaque cookies to the responder, including older peers.
+// One bit advertises the initiating peer's decoder. An echoed Pong cannot
+// advertise capability because a legacy peer echoes the same bytes.
+const PING_OPUS_DECODER: u64 = 1 << 63;
+const PING_CODEC_PROFILES: u64 = 1 << 62;
 const HEARTBEAT: Duration = Duration::from_millis(350);
+const HELLO_RETRY: Duration = Duration::from_millis(150);
 const LINK_TIMEOUT: Duration = Duration::from_secs(3);
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(2);
-const REORDER_SLOTS: usize = 64;
+const ACTIVE_RECEIVE_WAIT: Duration = Duration::from_millis(4);
+const IDLE_RECEIVE_WAIT: Duration = Duration::from_millis(40);
+// An active worker normally revisits decode after one short receive wait.
+const RECEIVE_STALL_THRESHOLD: Duration = Duration::from_millis(12);
+
+#[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputShortfall {
+    /// Native link generation and completed output-scope revision.
+    pub scope: (u64, u64),
+    pub requested_frames: u32,
+    pub furnished_frames: u32,
+}
+
+#[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+#[derive(Default)]
+struct OutputShortfallFence(AtomicU64);
+
+#[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+struct OutputShortfallChange<'a>(&'a AtomicU64);
+
+#[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+impl OutputShortfallFence {
+    // A peer transition can nest a playout reset. Advancing the revision
+    // even on entry distinguishes old callbacks after the changes finish.
+    const ACTIVE: u64 = u16::MAX as u64;
+
+    fn change(&self) -> OutputShortfallChange<'_> {
+        self.0.fetch_add(Self::ACTIVE + 2, Ordering::AcqRel);
+        OutputShortfallChange(&self.0)
+    }
+
+    fn current(&self) -> Option<u64> {
+        let value = self.0.load(Ordering::Acquire);
+        (value & Self::ACTIVE == 0).then_some(value)
+    }
+}
+
+#[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+impl Drop for OutputShortfallChange<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Clone)]
 pub struct PairingKey([u8; 32]);
@@ -103,27 +226,92 @@ pub enum Mode {
     Join(SocketAddr),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoftTimeoutState {
+    Keep,
+    Expired,
+    RemoteDisconnected,
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub bind: SocketAddr,
     pub mode: Mode,
     pub key: PairingKey,
-    /// Playout target, in 2.5 ms packets. Valid values are 1 through 8.
-    pub jitter_packets: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Stats {
+    /// Monotonic observations frozen at the last authenticated link transition.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub transition_ages: TransitionAges,
     pub peer: Option<SocketAddr>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub remote_disconnected: bool,
     pub sent_packets: u64,
     pub received_packets: u64,
+    pub sent_signal_packets: u64,
+    pub received_signal_packets: u64,
     pub lost_packets: u64,
     pub late_packets: u64,
+    /// Peer-reported primary-delivery error in a resolved source cohort.
+    /// Cohorts freeze every 250 ms; pending classification can delay a report.
+    pub peer_error_permille: Option<u16>,
+    /// Higher of the fresh inbound and peer-reported outbound audio error shares,
+    /// in parts per thousand. Absent when neither direction has a recent sample.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub audio_error_permille: Option<u16>,
     pub playback_underruns: u64,
     pub queued_frames: usize,
     pub rtt_ms: Option<f32>,
     pub dropped_capture_frames: u64,
     pub dropped_playback_frames: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub playback_recovery_pending_frames: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub playback_recovery_spliced_frames: u64,
+    /// Configured primary LC3 payload bitrate in bits per second. Excludes repair data and transport framing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lc3_target_bps: Option<u32>,
+    /// Codec and primary payload target in bits per second of the most recent
+    /// successful audio packet for the current link and capture source.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tx_audio_encoding: Option<(SendCodec, u32)>,
+    /// Encoding of a recent, successfully decoded primary from the current peer.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rx_audio_encoding: Option<ReceivedAudioEncoding>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReceivedAudioEncoding {
+    pub codec: SendCodec,
+    pub channels: u8,
+    /// LC3 primary payload bits per second, excluding repair and framing bytes.
+    /// The sender's Opus target cannot be inferred from its variable-size packets.
+    pub bitrate_bps: Option<u32>,
+}
+
+/// The first stereo frame of a block on one continuous, selected-sink mix clock.
+/// Renew the clock identity whenever that source timeline is replaced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureMixFrame {
+    pub clock: u64,
+    pub frame: u64,
+}
+
+/// The accepted end of an explicitly finishable capture interval.
+#[cfg(feature = "audio-latency")]
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureInterval {
+    session: u64,
+    source: u64,
+    generation: u64,
+    capture_generation: u64,
+    end: u64,
+    latest_capture_end_ns: Option<u64>,
+    mix_end: Option<CaptureMixFrame>,
 }
 
 pub struct Session {
@@ -137,31 +325,378 @@ struct Peer {
     epoch: [u8; 16],
 }
 
+#[derive(Default)]
+struct PeerAddress {
+    transition_ages: TransitionAges,
+    current: Option<Peer>,
+    last_confirmed: Option<Peer>,
+    pending_retry_until_us: u64,
+}
+
+impl PeerAddress {
+    fn bind(&mut self, peer: Option<Peer>, ages: TransitionAges) {
+        // Repeated teardown keeps the original evidence until authentication
+        // starts another generation with no observations.
+        if peer.is_some() || self.current.is_some() {
+            self.transition_ages = ages;
+        }
+        self.current = peer;
+        if peer.is_some() {
+            self.last_confirmed = peer;
+        }
+    }
+
+    fn status(&self, remote_close: bool) -> (Option<SocketAddr>, bool, TransitionAges) {
+        // The close marker may be raised before the receive worker retires the peer.
+        (
+            self.current.map(|p| p.addr),
+            self.current.is_none() && remote_close,
+            self.transition_ages,
+        )
+    }
+}
+
+#[derive(Default)]
+struct CaptureWriteState {
+    overrun: Option<CaptureOverrun>,
+    end: Option<Arc<CaptureEnd>>,
+}
+
+struct CaptureOverrun {
+    first: Instant,
+    last: Instant,
+    samples: usize,
+}
+
+impl CaptureOverrun {
+    fn observe(state: &mut Option<Self>, now: Instant, rejected: usize) -> bool {
+        // Each callback can account for its own duration since the prior one.
+        // Allow scheduling jitter of one half LC3 frame.
+        let frames = (rejected / CHANNELS) as u64;
+        let callback_ms = frames.saturating_mul(1000) / u64::from(SAMPLE_RATE);
+        let continuity = Duration::from_millis(callback_ms + 5);
+        if state.as_ref().is_some_and(|previous| {
+            now.saturating_duration_since(previous.last) > continuity
+        }) {
+            *state = None;
+        }
+        let episode = state.get_or_insert(Self {
+            first: now,
+            last: now,
+            samples: 0,
+        });
+        episode.samples = episode.samples.saturating_add(rejected.min(CAPTURE_STALE_SAMPLES));
+        episode.last = now;
+        episode.samples >= CAPTURE_STALE_SAMPLES
+            && now.saturating_duration_since(episode.first) >= CAPTURE_STALE_TIME
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SentEncoding {
+    generation: u64,
+    source: u64,
+    codec: SendCodec,
+    bitrate: u32,
+}
+
 struct Shared {
     socket: UdpSocket,
     addr: SocketAddr,
     mode: Mode,
     wire: Wire,
     start: Instant,
+    #[cfg(feature = "audio-latency")]
+    timing_origin: u64,
+    #[cfg(feature = "audio-latency")]
+    timing_session: u64,
+    #[cfg(feature = "audio-latency")]
+    latency: latency::Measurement,
     stopped: AtomicBool,
     connected: AtomicBool,
-    peer: Mutex<Option<Peer>>,
+    bound_peer_present: AtomicBool,
+    remote_disconnected: AtomicBool,
+    same_socket_retry_until: AtomicU64,
+    peer: Mutex<PeerAddress>,
+    media: media::MediaState,
+    routes: routes::RouteState,
+    preferences: audio_preferences::PreferenceState,
+    send_codec: send_codec_preference::SendCodecState,
+    audio_feedback: AtomicU64,
+    local_quality_report: AtomicU64,
+    peer_quality_report: AtomicU64,
+    peer_opus_generation: AtomicU64,
+    sent_encoding: Mutex<Option<SentEncoding>>,
+    received_encoding: Mutex<Option<(ReceivedAudioEncoding, Instant)>>,
     tx_thread: OnceLock<thread::Thread>,
-    capture: SampleRing,
+    capture: capture_queue::CaptureQueue,
     playback: SampleRing,
+    playback_gain: playback_gain::PlaybackGain,
     playback_floor: AtomicUsize,
-    capture_writing: AtomicBool,
+    playback_publication: Mutex<()>,
+    capture_writing: Mutex<CaptureWriteState>,
+    capture_reader: Mutex<CaptureReader>,
+    capture_source: AtomicU64,
+    capture_expired: AtomicBool,
     playback_reading: AtomicBool,
-    playout_primed: AtomicBool,
-    jitter_packets: usize,
+    standby_delivery: standby_delivery::DeliveryState,
+    playout: playout::Playout,
     sent: AtomicU64,
     received: AtomicU64,
+    sent_signal: AtomicU64,
+    received_signal: AtomicU64,
     lost: AtomicU64,
     late: AtomicU64,
     underruns: AtomicU64,
+    audio_evidence: AudioEvidenceCounters,
+    #[cfg(feature = "receive-burst-diagnostics")]
+    receive_burst: receive_burst::Control,
+    #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+    output_shortfall_fence: OutputShortfallFence,
     dropped_capture: AtomicU64,
     dropped_playback: AtomicU64,
     rtt_micros: AtomicU64,
+    rtt_observed_ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct AudioEvidenceCounters {
+    primary_wire_bytes: AtomicU64,
+    history_payload_bytes: AtomicU64,
+    repeat_wire_bytes: AtomicU64,
+    repeat_packets: AtomicU64,
+    repeat_deadline_expired: AtomicU64,
+    original_frames: AtomicU64,
+    fec_frames: AtomicU64,
+    repeat_frames: AtomicU64,
+    history_frames: AtomicU64,
+    repair_after_deadline_frames: AtomicU64,
+    plc_frames: AtomicU64,
+    reorder_discarded_slots: AtomicU64,
+    direct_expiry_discarded_slots: AtomicU64,
+    retired_silent_frames: AtomicU64,
+    render_pcm_frames: AtomicU64,
+    render_starved_frames: AtomicU64,
+    render_priming_frames: AtomicU64,
+    receive_worker_stall_us: AtomicU64,
+    link_generation: AtomicU64,
+    transmit_generation: AtomicU64,
+    // Single transmit worker. Zero is unavailable, other values are session microseconds + 1.
+    last_audio_submit: AtomicU64,
+    tx_packet_ms: diagnostics::StageSample,
+    tx_encode_us: diagnostics::StageSample,
+    rx_decode: diagnostics::ReceiveStageSample,
+    rx_quality: diagnostics::StageSample,
+    #[cfg(feature = "audio-latency")]
+    tx_capture_to_encode: diagnostics::StageBounds,
+    capture_callback_conflict_frames: AtomicU64,
+    render_callback_conflict_frames: AtomicU64,
+    deadline_missing_slots: AtomicU64,
+    deadline_miss_runs: AtomicU64,
+    deadline_miss_multi_slot_runs: AtomicU64,
+    deadline_miss_run_max_slots: AtomicU64,
+}
+
+impl AudioEvidenceCounters {
+    /// Count successful audio handoffs, including fixed IP/UDP headers. A
+    /// primary carrier's history is a subset of its bytes, never added twice.
+    /// None identifies a standalone repeat; Some identifies a primary carrier.
+    fn record_audio_handoff(
+        &self,
+        sent: bool,
+        wire_bytes: usize,
+        history_bytes: Option<usize>,
+    ) -> bool {
+        if sent {
+            if let Some(history_bytes) = history_bytes {
+                self.primary_wire_bytes
+                    .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                if history_bytes != 0 {
+                    self.history_payload_bytes
+                        .fetch_add(history_bytes as u64, Ordering::Relaxed);
+                }
+            } else {
+                self.repeat_wire_bytes
+                    .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                self.repeat_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        sent
+    }
+
+    fn record_submit(&self, start: Instant, now: Instant) {
+        let elapsed = now.saturating_duration_since(start).as_micros() as u64;
+        self.last_audio_submit
+            .store(elapsed.saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn submit_age(&self, start: Instant, now: Instant, generation: u64) -> Option<u64> {
+        if self.transmit_generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        let submitted = self
+            .last_audio_submit
+            .load(Ordering::Relaxed)
+            .checked_sub(1)?;
+        let now_us = now.checked_duration_since(start)?.as_micros() as u64;
+        now_us.checked_sub(submitted).map(|us| us / 1000)
+    }
+
+    fn record_receive_interval(&self, previous_active: Option<Instant>, now: Instant) {
+        if let Some(elapsed) = previous_active
+            .map(|previous| now.saturating_duration_since(previous))
+            .filter(|elapsed| *elapsed >= RECEIVE_STALL_THRESHOLD)
+        {
+            self.receive_worker_stall_us
+                .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn record_encode(&self, start: Instant, observed: Instant, samples: usize) {
+        let now_ms = observed.saturating_duration_since(start).as_millis() as u64;
+        if let Ok(elapsed_us) = u32::try_from(observed.elapsed().as_micros()) {
+            self.tx_encode_us.record(now_ms, elapsed_us);
+            self.tx_packet_ms
+                .record(now_ms, (samples / codec::FRAME_SAMPLES * 10) as u32);
+        }
+    }
+
+    fn reset_transmit_stages(&self, generation: u64) {
+        self.last_audio_submit.store(0, Ordering::Relaxed);
+        self.tx_encode_us.clear();
+        self.tx_packet_ms.clear();
+        #[cfg(feature = "audio-latency")]
+        self.tx_capture_to_encode.clear();
+        self.transmit_generation
+            .store(generation, Ordering::Release);
+    }
+
+    fn reset_receive_stages(&self) {
+        self.rx_decode.clear();
+        self.rx_quality.clear();
+    }
+
+    fn record_decode(&self, start: Instant, evidence: codec::DecodeEvidence) {
+        if let Some(timing) = evidence.primary_timing {
+            self.rx_decode.record(start, timing);
+        }
+        for (counter, frames) in [
+            (&self.original_frames, evidence.original_frames),
+            (&self.retired_silent_frames, evidence.retired_silent_frames),
+            (&self.fec_frames, evidence.fec_frames),
+            (&self.repeat_frames, evidence.repeat_frames),
+            (&self.history_frames, evidence.history_frames),
+            (
+                &self.repair_after_deadline_frames,
+                evidence.repair_after_deadline_frames,
+            ),
+            (&self.plc_frames, evidence.plc_frames),
+            (
+                &self.reorder_discarded_slots,
+                evidence.reorder_discarded_slots,
+            ),
+            (
+                &self.direct_expiry_discarded_slots,
+                evidence.direct_expiry_discarded_slots,
+            ),
+            (&self.deadline_missing_slots, evidence.deadline_misses.slots),
+            (&self.deadline_miss_runs, evidence.deadline_misses.runs),
+            (
+                &self.deadline_miss_multi_slot_runs,
+                evidence.deadline_misses.multi_slot_runs,
+            ),
+        ] {
+            if frames != 0 {
+                counter.fetch_add(frames, Ordering::Relaxed);
+            }
+        }
+        if evidence.deadline_misses.longest_run_slots != 0 {
+            self.deadline_miss_run_max_slots.fetch_max(
+                evidence.deadline_misses.longest_run_slots,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn record_render(&self, requested_samples: usize, delivered: &playout::Rendered) {
+        let rendered = delivered.samples / CHANNELS;
+        if rendered != 0 {
+            self.render_pcm_frames
+                .fetch_add(rendered as u64, Ordering::Relaxed);
+        }
+        let missing = requested_samples / CHANNELS - rendered;
+        if missing != 0 {
+            let counter = if delivered.initial_prime {
+                &self.render_priming_frames
+            } else {
+                &self.render_starved_frames
+            };
+            counter.fetch_add(missing as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self, s: &Shared) -> AudioEvidence {
+        let now_ms = s.elapsed_micros() / 1000;
+        let tx_generation = self.transmit_generation.load(Ordering::Acquire);
+        let mut evidence = AudioEvidence {
+            primary_wire_bytes: self.primary_wire_bytes.load(Ordering::Relaxed),
+            history_payload_bytes: self.history_payload_bytes.load(Ordering::Relaxed),
+            repeat_wire_bytes: self.repeat_wire_bytes.load(Ordering::Relaxed),
+            repeat_packets: self.repeat_packets.load(Ordering::Relaxed),
+            repeat_deadline_expired: self.repeat_deadline_expired.load(Ordering::Relaxed),
+            original_frames: self.original_frames.load(Ordering::Relaxed),
+            fec_frames: self.fec_frames.load(Ordering::Relaxed),
+            repeat_frames: self.repeat_frames.load(Ordering::Relaxed),
+            history_frames: self.history_frames.load(Ordering::Relaxed),
+            repair_after_deadline_frames: self.repair_after_deadline_frames.load(Ordering::Relaxed),
+            plc_frames: self.plc_frames.load(Ordering::Relaxed),
+            reorder_discarded_slots: self.reorder_discarded_slots.load(Ordering::Relaxed),
+            direct_expiry_discarded_slots: self
+                .direct_expiry_discarded_slots
+                .load(Ordering::Relaxed),
+            retired_silent_frames: self.retired_silent_frames.load(Ordering::Relaxed),
+            render_pcm_frames: self.render_pcm_frames.load(Ordering::Relaxed),
+            render_starved_frames: self.render_starved_frames.load(Ordering::Relaxed),
+            render_priming_frames: self.render_priming_frames.load(Ordering::Relaxed),
+            receive_worker_stall_us: self.receive_worker_stall_us.load(Ordering::Relaxed),
+            capture_fifo_frames: s.capture.len() / CHANNELS,
+            playout_target_frames: s.playout_target_frames(),
+            tx_packet_ms: self.tx_packet_ms.latest(now_ms),
+            tx_encode_us: self.tx_encode_us.latest(now_ms),
+            rx_decode: self.rx_decode.latest(now_ms),
+            rx_quality: self
+                .rx_quality
+                .latest_with_age(now_ms)
+                .map(|(value, age)| (value as u16, age)),
+            #[cfg(feature = "audio-latency")]
+            tx_capture_to_encode_us: self.tx_capture_to_encode.latest(
+                s.timing_now(),
+                s.latency.capture_after.load(Ordering::Acquire),
+            ),
+            #[cfg(not(feature = "audio-latency"))]
+            tx_capture_to_encode_us: None,
+            capture_callback_conflict_frames: self
+                .capture_callback_conflict_frames
+                .load(Ordering::Relaxed),
+            render_callback_conflict_frames: self
+                .render_callback_conflict_frames
+                .load(Ordering::Relaxed),
+            deadline_misses: codec::DeadlineMissEvidence {
+                slots: self.deadline_missing_slots.load(Ordering::Relaxed),
+                runs: self.deadline_miss_runs.load(Ordering::Relaxed),
+                multi_slot_runs: self.deadline_miss_multi_slot_runs.load(Ordering::Relaxed),
+                longest_run_slots: self.deadline_miss_run_max_slots.load(Ordering::Relaxed),
+            },
+        };
+        if tx_generation != self.transmit_generation.load(Ordering::Acquire)
+            || tx_generation != self.link_generation.load(Ordering::Acquire)
+        {
+            evidence.tx_packet_ms = None;
+            evidence.tx_encode_us = None;
+            evidence.tx_capture_to_encode_us = None;
+        }
+        evidence
+    }
 }
 
 impl Session {
@@ -190,12 +725,6 @@ impl Session {
     }
 
     fn validate_config(config: &Config) -> io::Result<()> {
-        if !(1..=8).contains(&config.jitter_packets) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Playout target must be between 1 and 8 packets",
-            ));
-        }
         if let Mode::Join(peer) = config.mode {
             if peer.port() == 0
                 || peer.ip().is_unspecified()
@@ -212,8 +741,10 @@ impl Session {
     }
 
     fn start_bound(config: Config, socket: UdpSocket) -> io::Result<Self> {
+        let encoder = codec::PrimaryEncoder::new()?;
+        let decoder = codec::PrimaryDecoder::new()?;
         socket.set_nonblocking(false)?;
-        socket.set_read_timeout(Some(Duration::from_millis(40)))?;
+        socket.set_read_timeout(Some(IDLE_RECEIVE_WAIT))?;
         socket.set_write_timeout(Some(Duration::from_millis(2)))?;
         let fd = SockRef::from(&socket);
         let _ = fd.set_recv_buffer_size(64 * 1024);
@@ -227,42 +758,86 @@ impl Session {
 
         let addr = socket.local_addr()?;
         let wire = Wire::new(&config.key, matches!(config.mode, Mode::Host))?;
+        let start = Instant::now();
         let inner = Arc::new(Shared {
             socket,
             addr,
             mode: config.mode,
             wire,
-            start: Instant::now(),
+            start,
+            #[cfg(feature = "audio-latency")]
+            timing_origin: monotonic_ns(),
+            #[cfg(feature = "audio-latency")]
+            timing_session: latency::session_id(),
+            #[cfg(feature = "audio-latency")]
+            latency: latency::Measurement::default(),
             stopped: AtomicBool::new(false),
             connected: AtomicBool::new(false),
-            peer: Mutex::new(None),
+            bound_peer_present: AtomicBool::new(false),
+            remote_disconnected: AtomicBool::new(false),
+            same_socket_retry_until: AtomicU64::new(0),
+            peer: Mutex::new(PeerAddress::default()),
+            media: media::MediaState::default(),
+            routes: routes::RouteState::default(),
+            preferences: audio_preferences::PreferenceState::default(),
+            send_codec: send_codec_preference::SendCodecState::default(),
+            audio_feedback: AtomicU64::new(0),
+            local_quality_report: AtomicU64::new(0),
+            peer_quality_report: AtomicU64::new(0),
+            peer_opus_generation: AtomicU64::new(0),
+            sent_encoding: Mutex::new(None),
+            received_encoding: Mutex::new(None),
             tx_thread: OnceLock::new(),
-            capture: SampleRing::new(2048),
-            playback: SampleRing::new(4096),
+            capture: capture_queue::CaptureQueue::new(4096),
+            playback: SampleRing::playback(playout::BUFFER_SAMPLES),
+            playback_gain: playback_gain::PlaybackGain::new(),
             playback_floor: AtomicUsize::new(0),
-            capture_writing: AtomicBool::new(false),
+            playback_publication: Mutex::new(()),
+            capture_writing: Mutex::new(CaptureWriteState::default()),
+            capture_reader: Mutex::new(CaptureReader::default()),
+            capture_source: AtomicU64::new(0),
+            capture_expired: AtomicBool::new(false),
             playback_reading: AtomicBool::new(false),
-            playout_primed: AtomicBool::new(false),
-            jitter_packets: config.jitter_packets,
+            standby_delivery: standby_delivery::DeliveryState::default(),
+            playout: playout::Playout::new(),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
+            sent_signal: AtomicU64::new(0),
+            received_signal: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             late: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            audio_evidence: AudioEvidenceCounters::default(),
+            #[cfg(feature = "receive-burst-diagnostics")]
+            receive_burst: receive_burst::Control::new(start),
+            #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+            output_shortfall_fence: OutputShortfallFence::default(),
             dropped_capture: AtomicU64::new(0),
             dropped_playback: AtomicU64::new(0),
             rtt_micros: AtomicU64::new(0),
+            rtt_observed_ms: AtomicU64::new(0),
         });
         let tx_state = Arc::clone(&inner);
         let tx = thread::Builder::new()
             .name("airbridge-send".into())
-            .spawn(move || transmit(&tx_state))?;
+            .spawn(move || {
+                transmit(
+                    &tx_state,
+                    encoder,
+                    |addr, kind, payload, retry| {
+                        tx_state.send_with_retry(addr, kind, payload, retry, |packet| {
+                            tx_state.socket.send_to(packet, addr)
+                        })
+                    },
+                    |addr, kind, payload| tx_state.try_send_audio_repeat(addr, kind, payload),
+                )
+            })?;
         let _ = inner.tx_thread.set(tx.thread().clone());
 
         let rx_state = Arc::clone(&inner);
         let rx = match thread::Builder::new()
             .name("airbridge-receive".into())
-            .spawn(move || receive(&rx_state))
+            .spawn(move || receive(&rx_state, decoder))
         {
             Ok(worker) => worker,
             Err(error) => {
@@ -282,98 +857,875 @@ impl Session {
         self.inner.addr
     }
 
+    /// Cheap readiness hint. A retained socket still needs a current authenticated peer.
+    pub fn has_authenticated_peer(&self) -> bool {
+        self.inner.connected.load(Ordering::Acquire) && !self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Whether the last completed peer binding should keep local audio devices open.
+    /// Capture admission can pause while a binding is replaced.
+    pub fn has_bound_peer(&self) -> bool {
+        self.inner.bound_peer_present.load(Ordering::Acquire)
+            && !self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Whether an established transport is worth keeping after the app's soft timeout.
+    pub fn keep_socket_after_soft_timeout(&self) -> bool {
+        let s = &self.inner;
+        let peer = s.peer.lock().unwrap();
+        s.soft_timeout_state(&peer) == SoftTimeoutState::Keep
+    }
+
+    /// Read the current transport decision without waiting for a peer update.
+    pub fn try_soft_timeout_state(&self) -> Option<SoftTimeoutState> {
+        let s = &self.inner;
+        let peer = match s.peer.try_lock() {
+            Ok(peer) => peer,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(s.soft_timeout_state(&peer))
+    }
+
+    /// Discard audio queued for an old output route before starting a replacement device.
+    pub fn reset_playback(&self) {
+        self.inner.reset_playback();
+    }
+
+    /// Retire a stopped input before its replacement starts. Both platform
+    /// source owners have quiesced at this point. The short lock only covers
+    /// PCM consumption; capture callbacks never acquire it.
+    pub fn retire_capture_source(&self) {
+        let s = &self.inner;
+        {
+            let mut reader = s.capture_reader.lock().unwrap();
+            let mut writer = s.capture_writing.lock().unwrap();
+            *writer = CaptureWriteState::default();
+            reader.clear(&s.capture);
+            s.capture.discard(usize::MAX);
+            s.capture_expired.store(false, Ordering::Release);
+            #[cfg(feature = "audio-latency")]
+            self.reset_capture_timing();
+            s.capture_source.fetch_add(1, Ordering::Release);
+        }
+        s.wake_sender();
+    }
+
     /// Push whole stereo frames, returning the number of samples queued.
     /// Capture before authentication is discarded, with no pre-connection recording.
     pub fn push_capture(&self, samples: &[i16]) -> usize {
+        self.push_capture_with::<CHANNELS>(samples, Instant::now, |_, _| {})
+    }
+
+    /// A pull-based source can leave its next fragment with the provider while the
+    /// sender drains a burst. An oversized fragment must still make progress.
+    pub fn capture_fragment_needs_drain(&self, samples: usize) -> bool {
+        let queued = self.inner.capture.stored_len();
+        queued >= codec::MAX_SAMPLES
+            && samples != 0
+            && samples <= CAPTURE_BURST_SAMPLES
+            && queued > CAPTURE_BURST_SAMPLES - samples
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_timed(&self, samples: &[i16], timing: CaptureTiming) -> usize {
+        self.push_capture_marked::<CHANNELS>(samples, self.capture_origin(timing))
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn capture_origin(&self, timing: CaptureTiming) -> Option<latency::CaptureOrigin> {
+        timing.time_ns.checked_sub(self.inner.timing_origin)
+            .filter(|_| timing.uncertainty_ns <= latency::MAX_CAPTURE_UNCERTAINTY_NS)
+            .map(|time_ns| latency::CaptureOrigin::Timed(CaptureTiming { time_ns, ..timing }))
+    }
+
+    /// Admit stereo PCM and return a receipt for the exact prefix the FIFO accepted.
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_interval(
+        &self,
+        samples: &[i16],
+        timing: Option<CaptureTiming>,
+    ) -> (usize, Option<CaptureInterval>) {
+        self.admit_capture_interval(samples, timing, None)
+    }
+
+    /// Admit a selected program mix with its original positions on the sink
+    /// clock. The optional capture stamp independently describes timing error.
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_mix_interval(
+        &self,
+        samples: &[i16],
+        timing: Option<CaptureTiming>,
+        position: CaptureMixFrame,
+    ) -> (usize, Option<CaptureInterval>) {
+        self.admit_capture_interval(samples, timing, Some(position))
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn admit_capture_interval(
+        &self,
+        samples: &[i16],
+        timing: Option<CaptureTiming>,
+        position: Option<CaptureMixFrame>,
+    ) -> (usize, Option<CaptureInterval>) {
         let s = &self.inner;
+        let origin = timing.and_then(|timing| self.capture_origin(timing));
+        let mut receipt = None;
+        let accepted = self.push_capture_marked_with::<CHANNELS>(samples, origin, position, |_, written| {
+            if written != 0 {
+                receipt = Some(CaptureInterval {
+                    session: s.timing_session,
+                    source: s.capture_source.load(Ordering::Acquire),
+                    generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
+                    capture_generation: s.capture.idle_generation(),
+                    end: s.capture.write_position().wrapping_add(written as u64),
+                    mix_end: position.and_then(|start| {
+                        start.frame.checked_add((written / CHANNELS) as u64)
+                            .map(|frame| CaptureMixFrame { frame, ..start })
+                    }),
+                    latest_capture_end_ns: timing.filter(|_| origin.is_some()).and_then(|stamp| {
+                        let frames = (written / CHANNELS) as u128;
+                        let duration = u64::try_from(frames * 1_000_000_000 / u128::from(SAMPLE_RATE)).ok()?;
+                        stamp.time_ns.checked_add(stamp.uncertainty_ns)?.checked_add(duration)
+                    }),
+                });
+            }
+        });
+        (accepted, receipt)
+    }
+
+    /// Finish the last accepted interval after its source has confirmed end of input.
+    /// The sender drains the prefix in order, including a partial native codec unit.
+    #[cfg(feature = "audio-latency")]
+    pub fn finish_capture_interval(&self, interval: CaptureInterval) {
+        self.finish_capture_interval_at(interval, Instant::now());
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn finish_capture_interval_at(&self, interval: CaptureInterval, confirmed: Instant) {
+        let s = &self.inner;
+        let mut reader = s.capture_reader.lock().unwrap();
+        let mut writer = s.capture_writing.lock().unwrap();
+        if !s.stopped.load(Ordering::Acquire)
+            && s.connected.load(Ordering::Acquire)
+            && !s.capture_expired.load(Ordering::Acquire)
+            && s.timing_session == interval.session
+            && s.capture_source.load(Ordering::Acquire) == interval.source
+            && s.audio_evidence.link_generation.load(Ordering::Acquire) == interval.generation
+            && s.capture.idle_generation() == interval.capture_generation
+            && s.capture.write_position() == interval.end
+        {
+            let end = Arc::new(CaptureEnd::new(
+                interval.end, confirmed, interval.latest_capture_end_ns, interval.mix_end,
+            ));
+            reader.finish(&s.capture, Arc::clone(&end));
+            writer.end = Some(end);
+            // The next interval needs its own proof. This also consumes the
+            // receipt even if the sender has already removed its boundary.
+            s.capture.revoke_idle();
+            s.wake_sender();
+        }
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn set_native_capture_timing_route(&self, route: u64, retire: bool) {
+        let s = &self.inner;
+        if route == 0 {
+            return;
+        }
+        if retire {
+            if s.latency
+                .native_capture_route
+                .compare_exchange(route, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.reset_capture_timing();
+            }
+        } else {
+            self.reset_capture_timing();
+            s.latency
+                .native_capture_route
+                .store(route, Ordering::Release);
+        }
+    }
+
+    /// An earlier sender clock observation in the session's monotonic coordinate.
+    /// Keep it for the *next* callback. The current callback may already have started.
+    #[cfg(feature = "audio-latency")]
+    pub fn observe_native_capture_witness(&self, route: u64) -> u64 {
+        let s = &self.inner;
+        if route != 0
+            && s.latency.native_capture_route.load(Ordering::Acquire) == route
+            && s.latency.peer_support.load(Ordering::Acquire)
+        {
+            let tick = s.latency.native_sender_tick.load(Ordering::Acquire);
+            if tick >= s.latency.capture_after.load(Ordering::Acquire) {
+                return tick;
+            }
+        }
+        0
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_witnessed(&self, samples: &[i16], route: u64, before_ns: u64) -> usize {
+        self.push_capture_marked::<CHANNELS>(samples, self.capture_witness(route, before_ns))
+    }
+
+    /// Admit one native mono callback and return the number of frames queued.
+    /// Both output lanes are written together so the rejected tail is counted once.
+    #[cfg(feature = "audio-latency")]
+    pub fn push_mono_capture_witnessed(
+        &self,
+        samples: &[i16],
+        route: u64,
+        before_ns: u64,
+    ) -> usize {
+        self.push_capture_marked::<1>(samples, self.capture_witness(route, before_ns)) / CHANNELS
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn capture_witness(&self, route: u64, before_ns: u64) -> Option<latency::CaptureOrigin> {
+        let active_route = self
+            .inner
+            .latency
+            .native_capture_route
+            .load(Ordering::Acquire);
+        std::num::NonZeroU64::new(route)
+            .filter(|route| route.get() == active_route && before_ns != 0)
+            .map(|route| latency::CaptureOrigin::Since { before_ns, route })
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn push_capture_marked<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        origin: Option<latency::CaptureOrigin>,
+    ) -> usize {
+        self.push_capture_marked_with::<INPUT_CHANNELS>(samples, origin, None, |_, _| {})
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn push_capture_marked_with<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        origin: Option<latency::CaptureOrigin>,
+        position: Option<CaptureMixFrame>,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        let Some(origin) = origin else {
+            return self.push_capture_with_start::<INPUT_CHANNELS>(samples, None, position, Instant::now, publish);
+        };
+        let s = &self.inner;
+        let epoch = s.latency.epoch.load(Ordering::Acquire);
+        let earliest_ns = match origin {
+            latency::CaptureOrigin::Timed(stamp) => Some((s.timing_origin + stamp.time_ns).saturating_sub(stamp.uncertainty_ns)),
+            _ => None,
+        };
+        self.push_capture_with_start::<INPUT_CHANNELS>(samples, earliest_ns, position, Instant::now, |cursor, written| {
+            publish(cursor, written);
+            let cutoff = s.latency.capture_after.load(Ordering::Acquire);
+            let mark = latency::CaptureMark {
+                cursor,
+                origin,
+                epoch,
+            };
+            if written != 0
+                && origin.fits_capture_slot(cutoff)
+                && s.latency.peer_support.load(Ordering::Acquire)
+                && s.latency
+                    .capture
+                    .load()
+                    .is_none_or(|previous| mark.can_replace(previous, cutoff))
+            {
+                s.latency.capture.store(mark);
+            }
+        })
+    }
+
+    fn push_capture_with<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        now: impl FnOnce() -> Instant,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        self.push_capture_with_start::<INPUT_CHANNELS>(samples, None, None, now, publish)
+    }
+
+    fn push_capture_with_start<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        earliest_start_ns: Option<u64>,
+        position: Option<CaptureMixFrame>,
+        now: impl FnOnce() -> Instant,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        let s = &self.inner;
+        let source = s.capture_source.load(Ordering::Acquire);
         if !s.connected.load(Ordering::Acquire) {
             return 0;
         }
-        let Some(_guard) = CallbackGuard::acquire(&s.capture_writing) else {
+        let sample_count = samples.len() * (CHANNELS / INPUT_CHANNELS);
+        let Ok(mut writer) = s.capture_writing.try_lock() else {
+            s.audio_evidence
+                .capture_callback_conflict_frames
+                .fetch_add((sample_count / CHANNELS) as u64, Ordering::Relaxed);
             return 0;
         };
-        let accepted = s.capture.push(samples);
-        if s.capture.len() >= PACKET_SAMPLES {
-            s.wake_sender();
+        if source != s.capture_source.load(Ordering::Acquire) || !s.connected.load(Ordering::Acquire) {
+            s.dropped_capture.fetch_add((sample_count / CHANNELS) as u64, Ordering::Relaxed);
+            return 0;
         }
+        // Until the sender clears an expired queue, all of its published data
+        // is stale. Do not mix fresh input into that queue during the discard.
+        let mut resumed = false;
+        let accepted = if s.capture_expired.load(Ordering::Acquire) {
+            0
+        } else {
+            let accepted = s
+                .capture
+                .push_interleaved_with::<INPUT_CHANNELS>(samples, |cursor, written| {
+                    if written != 0 {
+                        if let Some(end) = writer.end.take() {
+                            end.resume(earliest_start_ns, position);
+                            resumed = true;
+                        }
+                    }
+                    publish(cursor, written);
+                });
+            let rejected = (sample_count - accepted) & !1;
+            if accepted != 0 {
+                writer.overrun = None;
+            }
+            if rejected != 0 {
+                // Inspect a bounded prefix of rejected whole frames. Only witnessed
+                // competing signal can invalidate already admitted program.
+                let start = accepted / CHANNELS * INPUT_CHANNELS;
+                let inspected = rejected.min(CAPTURE_STALE_SAMPLES);
+                let end = start + inspected / CHANNELS * INPUT_CHANNELS;
+                if samples[start..end].iter().any(|&v| v != 0) {
+                    if CaptureOverrun::observe(&mut writer.overrun, now(), rejected) {
+                        writer.overrun = None;
+                        s.capture_expired.store(true, Ordering::Release);
+                    }
+                } else {
+                    writer.overrun = None;
+                }
+            }
+            accepted
+        };
         s.dropped_capture.fetch_add(
-            ((samples.len() - accepted) / CHANNELS) as u64,
+            ((sample_count - accepted) / CHANNELS) as u64,
             Ordering::Relaxed,
         );
+        if resumed || s.capture.len() >= PACKET_SAMPLES || s.capture_expired.load(Ordering::Relaxed) {
+            s.wake_sender();
+        }
         accepted
     }
 
-    /// Read available PCM and fill the rest of the device buffer with silence.
+    /// Set local output gain for this audio session, clamped to 100–200 percent.
+    /// A session rebound to a different authenticated peer epoch must be replaced
+    /// before it can use a per-peer setting again.
+    pub fn set_playback_gain_percent(&self, percent: u32) {
+        self.inner.playback_gain.set_percent(percent);
+    }
+
+    /// Size the next adjustable speaker write so a pending short sound starts
+    /// as soon as its priming interval ends, even partway through a device window.
+    pub fn playback_write_frames(&self, limit: usize) -> usize {
+        self.inner.playout.write_frames(
+            &self.inner.playback,
+            limit,
+            self.inner.playout_target_frames(),
+        )
+    }
+
+    /// Fill the device buffer and return the number of source samples rendered.
+    /// On exhaustion the output can include a brief release into silence.
     pub fn pull_playback(&self, samples: &mut [i16]) -> usize {
+        self.consume_playback(samples, true).samples
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn pull_playback_timed(&self, samples: &mut [i16]) -> PlaybackTiming {
+        let entry = self.inner.playback.demand_callback_entry(samples.len() / CHANNELS);
+        let route_epoch = self.inner.playout.recovery_epoch();
+        self.consume_timed_playback(samples, route_epoch, entry).1
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn consume_timed_playback(
+        &self,
+        samples: &mut [i16],
+        route_epoch: u64,
+        entry: Option<ring::DemandCallbackEntry>,
+    ) -> (playout::Rendered, PlaybackTiming, bool) {
+        self.consume_playback_entered_with(samples, true, entry, |rendered, observed| {
+            let timing = self.playback_timing(&rendered, route_epoch);
+            (rendered, timing, observed)
+        })
+        .unwrap_or_else(|| {
+            (
+                playout::Rendered::default(),
+                PlaybackTiming {
+                    route_epoch,
+                    session: self.inner.timing_session,
+                    ..PlaybackTiming::default()
+                },
+                false,
+            )
+        })
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn playback_timing(&self, rendered: &playout::Rendered, route_epoch: u64) -> PlaybackTiming {
         let s = &self.inner;
+        let epoch = s.latency.epoch.load(Ordering::Acquire);
+        let marker = s
+            .latency
+            .playback
+            .latest_match(s.playback.read_cursor(), |mut tag| {
+                if tag.route_epoch != route_epoch || tag.epoch != epoch {
+                    return None;
+                }
+                let (frame, interpolation) = rendered.source?.output_for(tag.cursor)?;
+                tag.timing.uncertainty_ns = tag.timing.uncertainty_ns.checked_add(interpolation)?;
+                Some((frame, tag))
+            })
+            .into_iter()
+            .chain(s.standby_marker(rendered, route_epoch, epoch))
+            .max_by_key(|(output_frame, _)| *output_frame)
+            .filter(|(_, tag)| {
+                if route_epoch != s.playout.recovery_epoch()
+                    || epoch != s.latency.epoch.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                let key = tag.timing.time_ns.wrapping_add(1);
+                s.latency.last_rendered.swap(key, Ordering::Relaxed) != key
+            });
+        PlaybackTiming {
+            samples: rendered.samples,
+            marker,
+            route_epoch,
+            session: s.timing_session,
+        }
+    }
+
+    /// The ordinary playback operation with an optional private receive-burst observation.
+    #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+    pub fn pull_playback_timed_for_output(
+        &self,
+        samples: &mut [i16],
+        route: u64,
+    ) -> (PlaybackTiming, Option<OutputShortfall>) {
+        let shared = &self.inner;
+        let requested_frames = samples.len() / CHANNELS;
+        let entry = shared.playback.demand_callback_entry(requested_frames);
+        let control = &shared.receive_burst;
+        let open = control
+            .render
+            .begin(control.generation(), route, requested_frames as u64);
+        // Ring cursors are interleaved sample ordinals, always whole stereo frames.
+        let scalars = open.as_ref().map(|_| RenderScalars {
+            read_before: shared.playback.read_cursor() as u64,
+            write_before: shared.playback.write_cursor() as u64,
+            floor: shared.playback_floor.load(Ordering::Acquire) as u64,
+            recovery_frames: shared.playout.recovery_frames() as u64,
+            ..RenderScalars::default()
+        });
+        let revision = shared.output_shortfall_fence.current();
+        let epoch = shared.playout.recovery_epoch();
+        let (rendered, timing, observed) = self.consume_timed_playback(samples, epoch, entry);
+        let furnished_frames = timing.samples / CHANNELS;
+        if let (Some(open), Some(mut scalars)) = (open, scalars) {
+            scalars.read_after = shared.playback.read_cursor() as u64;
+            scalars.write_after = shared.playback.write_cursor() as u64;
+            scalars.delivered_frames = furnished_frames as u64;
+            scalars.trimmed_frames = rendered.dropped_frames as u64;
+            scalars.initial_prime = rendered.initial_prime;
+            if shared.playout.recovery_epoch() == epoch {
+                open.finish(control.generation(), route, scalars);
+            }
+        }
+        let shortfall =
+            if observed && !rendered.initial_prime && furnished_frames < requested_frames {
+                self.output_shortfall_scope()
+                    .filter(|scope| Some(scope.1) == revision)
+                    .zip(u32::try_from(requested_frames).ok())
+                    .map(|(scope, requested_frames)| OutputShortfall {
+                        scope,
+                        requested_frames,
+                        furnished_frames: furnished_frames as u32,
+                    })
+            } else {
+                None
+            };
+        (timing, shortfall)
+    }
+
+    #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+    pub fn output_shortfall_scope(&self) -> Option<(u64, u64)> {
+        let inner = &self.inner;
+        let revision = inner.output_shortfall_fence.current()?;
+        let link = inner.audio_evidence.link_generation.load(Ordering::Acquire);
+        (link != 0
+            && !inner.stopped.load(Ordering::Acquire)
+            && inner.connected.load(Ordering::Acquire)
+            && inner.output_shortfall_fence.current() == Some(revision))
+        .then_some((link, revision))
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn presentation_latency(
+        &self,
+        timing: PlaybackTiming,
+        mut device: DeviceFrameTime,
+    ) -> Option<LatencyBounds> {
+        let s = &self.inner;
+        let (offset, tag) = timing.marker?;
+        if offset != device.frame_offset
+            || timing.session != s.timing_session
+            || timing.route_epoch != s.playout.recovery_epoch()
+        {
+            return None;
+        }
+        device.time_ns = device.time_ns.checked_sub(s.timing_origin)?;
+        let result = s.latency.present(tag, device, s.timing_now());
+        if timing.route_epoch != s.playout.recovery_epoch() {
+            return None;
+        }
+        result
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn latest_presentation_latency(&self) -> Option<LatencyBounds> {
+        self.latest_presentation_snapshot()
+            .observation
+            .map(|observation| observation.reading.bounds)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn latest_presentation_snapshot(&self) -> LatencySnapshot {
+        let s = &self.inner;
+        s.latency.presentation_snapshot(
+            || s.playout.recovery_epoch(),
+            || s.timing_now(),
+            s.timing_session,
+            s.timing_origin,
+        )
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn latest_peer_presentation_latency(&self) -> Option<LatencyBounds> {
+        self.latest_peer_presentation_snapshot()
+            .observation
+            .map(|observation| observation.reading.bounds)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn latest_peer_presentation_snapshot(&self) -> LatencySnapshot {
+        let s = &self.inner;
+        s.latency
+            .peer_presentation_snapshot(|| s.timing_now(), s.timing_session, s.timing_origin)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn invalidate_presentation_latency(&self) {
+        self.inner.latency.invalidate_at(|| self.inner.timing_now());
+    }
+
+    /// The active output stream moved to another device without reopening.
+    #[cfg(feature = "audio-latency")]
+    pub fn output_presentation_moved(&self) {
+        self.inner
+            .latency
+            .output_moved_at(|| self.inner.timing_now());
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn reset_capture_timing(&self) {
+        let s = &self.inner;
+        s.latency
+            .capture_after
+            .fetch_max(s.timing_now(), Ordering::Release);
+        s.capture.revoke_idle();
+        s.latency.clear_peer_receipt();
+    }
+
+    pub fn queued_playback_frames(&self) -> usize {
+        self.inner.playback.len().min(playout::BUFFER_SAMPLES) / CHANNELS
+    }
+
+    /// Maintain the queue while playback is closed without counting it as rendering.
+    pub fn discard_inactive_playback(&self) {
+        self.consume_playback(&mut [0; PACKET_SAMPLES], false);
+    }
+
+    fn consume_playback(&self, samples: &mut [i16], rendering: bool) -> playout::Rendered {
+        self.consume_playback_with(samples, rendering, |rendered, _| {
+            #[cfg(feature = "audio-latency")]
+            self.inner
+                .latency
+                .playback
+                .discard_before(self.inner.playback.read_cursor());
+            rendered
+        })
+        .unwrap_or_default()
+    }
+
+    fn consume_playback_with<T>(
+        &self,
+        samples: &mut [i16],
+        rendering: bool,
+        finish: impl FnOnce(playout::Rendered, bool) -> T,
+    ) -> Option<T> {
+        let entry = if rendering {
+            self.inner.playback.demand_callback_entry(samples.len() / CHANNELS)
+        } else {
+            None
+        };
+        self.consume_playback_entered_with(samples, rendering, entry, finish)
+    }
+
+    fn consume_playback_entered_with<T>(
+        &self,
+        samples: &mut [i16],
+        rendering: bool,
+        entry: Option<ring::DemandCallbackEntry>,
+        finish: impl FnOnce(playout::Rendered, bool) -> T,
+    ) -> Option<T> {
+        // The entry ticket precedes diagnostics and DSP. A cue cannot backdate
+        // itself after the callback spends time rendering its ordinary prefix.
+        let s = &self.inner;
+        let device_generation = s.playout.device_generation();
         let Some(_guard) = CallbackGuard::acquire(&s.playback_reading) else {
+            if samples.len() >= CHANNELS {
+                s.invalidate_standby();
+                s.playout.interrupt_device_buffer();
+                s.playback.break_demand_continuity();
+            }
             samples.fill(0);
-            return 0;
+            if rendering && s.connected.load(Ordering::Acquire) {
+                s.audio_evidence
+                    .render_callback_conflict_frames
+                    .fetch_add((samples.len() / CHANNELS) as u64, Ordering::Relaxed);
+            }
+            return None;
         };
         if !s.connected.load(Ordering::Acquire) {
+            s.invalidate_standby();
+            s.playout.stop_device_buffer();
+            s.playback.break_demand_continuity();
             s.playback.discard(usize::MAX);
-            s.playout_primed.store(false, Ordering::Relaxed);
             samples.fill(0);
-            return 0;
+            let result = finish(playout::Rendered::default(), false);
+            s.finish_standby_read();
+            return Some(result);
         }
 
+        s.playout.apply_reset();
         s.playback
             .discard_before(s.playback_floor.load(Ordering::Acquire));
-        let target = s.jitter_packets * PACKET_SAMPLES;
-        let available = s.playback.len();
-        if !s.playout_primed.load(Ordering::Relaxed) {
-            if available < target.max(samples.len().min(PACKET_SAMPLES * 8)) {
-                samples.fill(0);
-                return 0;
-            }
-            s.playout_primed.store(true, Ordering::Relaxed);
+        s.playback.skip_cancelled_prefix();
+        let eligible = entry.as_ref()
+            .filter(|_| !s.stopped.load(Ordering::Acquire))
+            .and_then(|entry| s.playout.demand_route(entry.condition, device_generation));
+        s.playback.begin_demand_callback(eligible, device_generation, entry);
+        if eligible.is_some() && s.playout.device_generation() != device_generation {
+            s.playback.break_demand_continuity();
         }
-
-        // Independent device clocks can accumulate excess PCM. Drop whole old packets
-        // only once the excess is larger than the normal callback and playout target.
-        let high_watermark = samples.len().saturating_add(target + 2 * PACKET_SAMPLES);
-        if available > high_watermark {
-            let drop = ((available - high_watermark) / PACKET_SAMPLES + 1) * PACKET_SAMPLES;
-            s.playback.discard(drop);
+        // Read the committed per-peer preference on this callback. The speaker
+        // can follow a live change without resetting the audio route.
+        let delivered = s
+            .playout
+            .render(&s.playback, samples, s.playout_target_frames());
+        if rendering {
+            s.playback_gain.apply(&mut samples[..delivered.samples]);
+            s.audio_evidence.record_render(samples.len(), &delivered);
+        }
+        let rendered_short = rendering && delivered.samples / CHANNELS < samples.len() / CHANNELS;
+        if rendering && !s.stopped.load(Ordering::Acquire) {
+            s.playout
+                .finish_device_buffer(samples, &delivered, device_generation);
+        } else {
+            s.invalidate_standby();
+            s.playout.stop_device_buffer();
+        }
+        if delivered.dropped_frames != 0 {
             s.dropped_playback
-                .fetch_add((drop / CHANNELS) as u64, Ordering::Relaxed);
+                .fetch_add(delivered.dropped_frames as u64, Ordering::Relaxed);
         }
-
-        let delivered = s.playback.pop(samples);
-        samples[delivered..].fill(0);
-        if delivered < (samples.len() & !1) {
-            s.playout_primed.store(false, Ordering::Relaxed);
+        if delivered.underrun {
             s.underruns.fetch_add(1, Ordering::Relaxed);
         }
-        delivered
+        let result = finish(delivered, true);
+        if rendered_short {
+            s.invalidate_standby();
+        }
+        // An ordinary shortage ends this read. A delayed original can still
+        // be published at its deadline on the same physical output.
+        if !rendering || s.stopped.load(Ordering::Acquire) {
+            s.playback.break_demand_continuity();
+        } else {
+            s.playback.end_demand_callback();
+        }
+        s.finish_standby_read();
+        Some(result)
+    }
+
+    /// Numeric-only codec, receive scheduling and playout counters for this session.
+    #[cfg(feature = "receive-burst-diagnostics")]
+    pub fn set_burst_output_route(&self, route: u64, retire: bool) {
+        self.inner.receive_burst.route(route, retire);
+    }
+
+    #[cfg(feature = "receive-burst-diagnostics")]
+    pub fn receive_burst_scope(&self) -> Option<ReceiveBurstScope> {
+        let inner = &self.inner;
+        let peer = inner.peer.try_lock().ok()?;
+        if peer.current.is_none()
+            || inner.stopped.load(Ordering::Acquire)
+            || !inner.connected.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        inner
+            .receive_burst
+            .scope(inner.audio_evidence.link_generation.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "receive-burst-diagnostics")]
+    pub fn invalidate_receive_burst_scope(&self) {
+        self.inner.receive_burst.invalidate_scope();
+    }
+
+    #[cfg(feature = "receive-burst-diagnostics")]
+    pub fn take_receive_burst(
+        &self,
+        authorization: ReceiveBurstAuthorization,
+        until: Option<Instant>,
+    ) -> Option<ReceiveBurst> {
+        let control = &self.inner.receive_burst;
+        if until.is_none() {
+            control.arm(authorization, None);
+            return None;
+        }
+        if self.receive_burst_scope() != Some(authorization.scope)
+            || !control.arm(authorization, until)
+        {
+            return None;
+        }
+        control
+            .take()
+            .filter(|burst| burst.authorization == authorization)
+    }
+
+    #[cfg(feature = "receive-burst-diagnostics")]
+    pub fn is_receive_burst_current(&self, generation: u64) -> bool {
+        self.inner.connected.load(Ordering::Acquire)
+            && !self.inner.stopped.load(Ordering::Acquire)
+            && self.inner.receive_burst.current(generation)
+    }
+
+    pub fn audio_evidence(&self) -> AudioEvidence {
+        self.inner.audio_evidence.snapshot(&self.inner)
     }
 
     pub fn stats(&self) -> Stats {
         let s = &self.inner;
         let rtt = s.rtt_micros.load(Ordering::Relaxed);
+        let sent_packets = s.sent.load(Ordering::Relaxed);
+        let received_packets = s.received.load(Ordering::Relaxed);
+        let now_ms = s.elapsed_micros() / 1000;
+        let report =
+            |value: &AtomicU64| quality::read_report(now_ms, value.load(Ordering::Relaxed));
+        let peer_error_permille = report(&s.peer_quality_report);
+        let (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding) = {
+            let address = s.peer.lock().unwrap();
+            let (peer, remote_disconnected, transition_ages) =
+                address.status(s.remote_disconnected.load(Ordering::Acquire));
+            let tx_audio_encoding = s
+                .sent_encoding
+                .lock()
+                .unwrap()
+                .filter(|encoding| {
+                    peer.is_some()
+                        && !s.stopped.load(Ordering::Acquire)
+                        && encoding.generation
+                            == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                        && encoding.source == s.capture_source.load(Ordering::Acquire)
+                })
+                .map(|encoding| (encoding.codec, encoding.bitrate));
+            let rx_audio_encoding = s
+                .received_encoding
+                .lock()
+                .unwrap()
+                .filter(|(_, received)| {
+                    peer.is_some()
+                        && !s.stopped.load(Ordering::Acquire)
+                        && received.elapsed() < RX_ENCODING_MAX_AGE
+                })
+                .map(|(encoding, _)| encoding);
+            (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding)
+        };
         Stats {
-            peer: s.current_peer().map(|p| p.addr),
-            sent_packets: s.sent.load(Ordering::Relaxed),
-            received_packets: s.received.load(Ordering::Relaxed),
+            peer,
+            remote_disconnected,
+            transition_ages,
+            sent_packets,
+            received_packets,
+            sent_signal_packets: s.sent_signal.load(Ordering::Relaxed).min(sent_packets),
+            received_signal_packets: s
+                .received_signal
+                .load(Ordering::Relaxed)
+                .min(received_packets),
             lost_packets: s.lost.load(Ordering::Relaxed),
             late_packets: s.late.load(Ordering::Relaxed),
+            peer_error_permille,
+            audio_error_permille: report(&s.local_quality_report).max(peer_error_permille),
             playback_underruns: s.underruns.load(Ordering::Relaxed),
-            queued_frames: s.playback.len().min(4096) / CHANNELS,
+            queued_frames: self.queued_playback_frames(),
             rtt_ms: (rtt != 0).then(|| rtt.saturating_sub(1) as f32 / 1000.0),
             dropped_capture_frames: s.dropped_capture.load(Ordering::Relaxed),
             dropped_playback_frames: s.dropped_playback.load(Ordering::Relaxed),
+            playback_recovery_pending_frames: s.playout.recovery_frames(),
+            playback_recovery_spliced_frames: s.playout.recovery_spliced_frames(),
+            lc3_target_bps: tx_audio_encoding
+                .filter(|(codec, _)| *codec == SendCodec::Lc3)
+                .map(|(_, bitrate)| bitrate),
+            tx_audio_encoding,
+            rx_audio_encoding,
         }
     }
-    /// Stop transport and join its workers on the calling control thread.
+    /// Close an explicitly unwanted link and notify the authenticated peer.
+    pub fn disconnect(&self) {
+        self.stop(true);
+    }
+
+    /// Stop transport and join its workers, preserving the peer's reconnect intent.
     pub fn shutdown(&self) {
+        self.stop(false);
+    }
+
+    fn stop(&self, explicit: bool) {
         let mut workers = self.workers.lock().unwrap();
         let Some([tx, rx]) = workers.take() else {
             return;
         };
         self.inner.stopped.store(true, Ordering::Release);
+        self.close_media_event_observers();
         self.inner.wake_sender();
         let _ = tx.join();
+        if explicit && !self.inner.remote_disconnected.load(Ordering::Acquire) {
+            if let Some(peer) = self.inner.last_confirmed_peer() {
+                for _ in 0..3 {
+                    self.inner.send(peer.addr, Kind::Goodbye, &[]);
+                }
+            }
+        }
         let _ = rx.join();
+        self.inner.set_peer(None);
     }
 }
 
@@ -399,94 +1751,1081 @@ impl Drop for CallbackGuard<'_> {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum CapturePacket {
+    Ready,
+    // A splice maps genuine FIFO offsets past any inserted zero scalars.
+    Padded(PaddedCapture),
+    Waiting(Instant),
+    Pending,
+    Expired,
+}
+
 impl Shared {
+    // Only the sender advances the read cursor. A capture callback publishes
+    // the expiry after its final write, then leaves the ring untouched until
+    // this acknowledgement. `already_read` includes any PCM in sender scratch.
+    fn discard_stale_capture(&self, already_read: usize) -> bool {
+        if !self.capture_expired.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut reader = self.capture_reader.lock().unwrap();
+        self.discard_stale_capture_locked(already_read, &mut reader)
+    }
+
+    fn discard_stale_capture_locked(&self, already_read: usize, reader: &mut CaptureReader) -> bool {
+        if !self.capture_expired.load(Ordering::Acquire) {
+            return false;
+        }
+        let discarded = self.capture.len() + already_read;
+        reader.clear(&self.capture);
+        self.capture.discard(usize::MAX);
+        self.capture_expired.store(false, Ordering::Release);
+        self.dropped_capture
+            .fetch_add((discarded / CHANNELS) as u64, Ordering::Relaxed);
+        true
+    }
+
+    // Consume only whole, physically observed zero frames. Leave any tagged
+    // packet (and a boundary packet mixing silence with a new onset) to LC3.
+    fn take_quiet_slots(
+        &self,
+        idle_generation: u64,
+        #[cfg(feature = "audio-latency")] clock_epoch: u64,
+        #[cfg(feature = "audio-latency")] cutoff: u64,
+    ) -> usize {
+        let reader = self.capture_reader.lock().unwrap();
+        if self.capture_expired.load(Ordering::Acquire)
+            || self.capture.idle_generation() != idle_generation
+        {
+            return 0;
+        }
+        let prefix = self.capture.silent_prefix().min(reader.available(&self.capture));
+        #[cfg(feature = "audio-latency")]
+        let prefix = {
+            if self.latency.capture_after.load(Ordering::Acquire) != cutoff
+                || self.latency.epoch.load(Ordering::Acquire) != clock_epoch
+            {
+                return 0;
+            }
+            self.latency.capture.load().and_then(|mark| {
+                mark.packet_offset(self.capture.read_cursor(), prefix, clock_epoch, cutoff)
+            }).unwrap_or(prefix)
+        };
+        let slots = prefix / codec::FRAME_SAMPLES;
+        self.capture.discard(slots * codec::FRAME_SAMPLES);
+        slots
+    }
+
+    #[cfg(test)]
+    fn read_capture_packet(&self, packet: &mut [i16]) -> CapturePacket {
+        self.read_capture_source(
+            packet,
+            self.capture_source.load(Ordering::Acquire),
+            self.audio_evidence.link_generation.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg(test)]
+    fn read_capture_source(&self, packet: &mut [i16], source: u64, generation: u64) -> CapturePacket {
+        self.next_capture_unit(packet, source, generation, false)
+    }
+
+    #[cfg(test)]
+    fn next_capture_unit(
+        &self,
+        packet: &mut [i16],
+        source: u64,
+        generation: u64,
+        needs_overlap: bool,
+    ) -> CapturePacket {
+        self.next_capture_unit_after(packet, source, generation, needs_overlap, None, Instant::now)
+    }
+
+    fn next_capture_unit_after(
+        &self,
+        packet: &mut [i16],
+        source: u64,
+        generation: u64,
+        needs_overlap: bool,
+        last_primary: Option<Instant>,
+        now: impl FnOnce() -> Instant,
+    ) -> CapturePacket {
+        let mut reader = self.capture_reader.lock().unwrap();
+        if source != self.capture_source.load(Ordering::Relaxed)
+            || generation != self.audio_evidence.link_generation.load(Ordering::Relaxed)
+            || self.discard_stale_capture_locked(0, &mut reader)
+        {
+            return CapturePacket::Expired;
+        }
+        let unit = reader.read(&self.capture, packet, needs_overlap, last_primary, now);
+        let copied = match &unit {
+            CapturePacket::Ready => packet.len(),
+            CapturePacket::Padded(layout) => layout.captured,
+            _ => 0,
+        };
+        if self.discard_stale_capture_locked(copied, &mut reader) {
+            CapturePacket::Expired
+        } else {
+            unit
+        }
+    }
+
+    #[cfg(test)]
+    fn enqueue_playback(&self, pcm: &[i16]) -> usize {
+        self.enqueue_playback_with(self.playout.recovery_epoch(), pcm, 0, |_, _| {})
+    }
+
+    fn playout_target_frames(&self) -> usize {
+        playout::priority_target_frames(self.preferences.policy().protection.strength())
+    }
+
+    // The producer owns writes; the consumer can only make this snapshot more
+    // permissive. Route reset shares this lock and invalidates the returned token.
+    fn playback_capacity(&self) -> (u64, codec::OutputCapacity) {
+        let _publication = self.playback_publication.lock().unwrap();
+        let epoch = self.playout.recovery_epoch();
+        let floor = self.playback_floor.load(Ordering::Acquire);
+        let read = self.playback.read_cursor();
+        let mut capacity = output_capacity(&self.playback, floor);
+        capacity.staging_advance = self.playout.buffered_staging_advance(epoch);
+        let playing = self.playout.playing_route();
+        let stable_callback = self.playout.stable_callback();
+        // A read frees write capacity, but spends PCM that could pay for a repair wait.
+        if !self.playback_reading.load(Ordering::Acquire) && self.playback.read_cursor() == read {
+            capacity.playing_route = playing;
+            capacity.callback_frames = self.playout.device_callback_frames();
+            if playing == Some(epoch) {
+                capacity.stable_callback = stable_callback;
+            }
+        }
+        (epoch, capacity)
+    }
+
+    fn reuse_playback_reserve(&self, epoch: u64, frames: usize, step: usize) -> usize {
+        let _publication = self.playback_publication.lock().unwrap();
+        if epoch != self.playout.recovery_epoch() {
+            return 0;
+        }
+        let floor = self.playback_floor.load(Ordering::Acquire);
+        let capacity = output_capacity(&self.playback, floor);
+        self.playout.reuse_recovery_for_hold(
+            capacity.route_frames,
+            epoch,
+            frames,
+            step,
+            PLAYOUT_TARGET_FRAMES,
+        )
+    }
+
+    fn enqueue_decoded_playback(
+        &self,
+        epoch: u64,
+        pcm: &[i16],
+        recovery: usize,
+        state: codec::OutputState,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        self.enqueue_playback_with(epoch, pcm, recovery, |cursor, written| {
+            // The route publication lock covers this complete block and its mode.
+            if written == pcm.len() {
+                self.playout.set_buffered_source(epoch, state.buffered);
+                if state.interrupts_clean_playback {
+                    self.playout.interrupt_buffered_qualification();
+                }
+            }
+            publish(cursor, written);
+        })
+    }
+
+    fn enqueue_playback_with(
+        &self,
+        route_epoch: u64,
+        pcm: &[i16],
+        recovery: usize,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        // Only the receiver and route control take this lock. A reset either includes
+        // this write in its discard floor or makes the producer's epoch stale.
+        let _publication = self.playback_publication.lock().unwrap();
+        if route_epoch != self.playout.recovery_epoch() {
+            return 0;
+        }
+        let inserted = self.playback.push_with(pcm, publish);
+        self.dropped_playback.fetch_add(
+            ((pcm.len() - inserted) / CHANNELS) as u64,
+            Ordering::Relaxed,
+        );
+        if inserted == pcm.len() && recovery != 0 {
+            self.playout.add_recovery_frames_for(route_epoch, recovery);
+        }
+        inserted
+    }
+
     fn wake_sender(&self) {
         if let Some(thread) = self.tx_thread.get() {
             thread.unpark();
         }
     }
 
+    #[cfg(test)]
     fn current_peer(&self) -> Option<Peer> {
-        *self.peer.lock().unwrap()
+        self.peer.lock().unwrap().current
+    }
+
+    fn soft_timeout_state(&self, peer: &PeerAddress) -> SoftTimeoutState {
+        let retry_until_us = peer
+            .pending_retry_until_us
+            .max(self.same_socket_retry_until.load(Ordering::Acquire));
+        let keep = !self.stopped.load(Ordering::Acquire)
+            && (peer.current.is_some() || self.elapsed_micros() < retry_until_us);
+        if self.remote_disconnected.load(Ordering::Acquire) {
+            SoftTimeoutState::RemoteDisconnected
+        } else if keep {
+            SoftTimeoutState::Keep
+        } else {
+            SoftTimeoutState::Expired
+        }
+    }
+
+    fn last_confirmed_peer(&self) -> Option<Peer> {
+        self.peer.lock().unwrap().last_confirmed
     }
 
     fn set_peer(&self, peer: Option<Peer>) {
-        *self.peer.lock().unwrap() = peer;
+        self.set_peer_with_ages(peer, TransitionAges::default());
+    }
+
+    fn transition_at(&self, activity: &ReceiveActivity, now: Instant) -> TransitionAges {
+        let generation = self.audio_evidence.link_generation.load(Ordering::Acquire);
+        let mut ages = activity.snapshot(now);
+        ages.tx_audio_submit_age_ms = self.audio_evidence.submit_age(self.start, now, generation);
+        ages
+    }
+
+    fn set_peer_with_ages(&self, peer: Option<Peer>, ages: TransitionAges) {
+        self.publish_peer(peer, ages, || {});
+    }
+
+    fn publish_peer(&self, peer: Option<Peer>, ages: TransitionAges, announce: impl FnOnce()) {
+        #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+        let _shortfall_change = self.output_shortfall_fence.change();
+        let mut wake_routes = false;
+        {
+            let mut address = self.peer.lock().unwrap();
+            let mut reader = self.capture_reader.lock().unwrap();
+            reader.clear(&self.capture);
+            // Retire only the old binding's published input. The producer uses
+            // try_lock and retains uninterrupted admission on a same-peer rebind.
+            let different = address.current != peer;
+            let mut writer = different.then(|| self.capture_writing.lock().unwrap());
+            if let Some(state) = writer.as_mut() {
+                self.connected.store(false, Ordering::Release);
+                let retired = self.capture.len();
+                self.capture.discard(usize::MAX);
+                **state = CaptureWriteState::default();
+                self.capture_expired.store(false, Ordering::Release);
+                self.dropped_capture.fetch_add((retired / CHANNELS) as u64, Ordering::Relaxed);
+                self.capture_source.fetch_add(1, Ordering::Release);
+            }
+            // Discovered connections have an offer-scoped key and their own
+            // Session. Also isolate settings if a raw host key is reused.
+            if matches!((address.last_confirmed, peer), (Some(previous), Some(next)) if previous.epoch != next.epoch)
+            {
+                self.playback_gain.retire();
+            }
+            #[cfg(feature = "receive-burst-diagnostics")]
+            self.receive_burst.invalidate_scope();
+            self.audio_evidence
+                .link_generation
+                .fetch_add(1, Ordering::Release);
+            self.capture.revoke_idle();
+            self.same_socket_retry_until.store(0, Ordering::Release);
+            address.pending_retry_until_us = 0;
+            if different {
+                #[cfg(feature = "audio-latency")]
+                {
+                    self.latency
+                        .capture_after
+                        .fetch_max(self.timing_now(), Ordering::Release);
+                    self.latency.rebind();
+                }
+                self.media.bind_peer(peer.map(|peer| peer.epoch));
+                wake_routes = self.routes.bind_peer(peer.map(|peer| peer.epoch));
+                self.preferences.bind_peer(peer.map(|peer| peer.epoch));
+                self.audio_feedback.store(0, Ordering::Relaxed);
+            } else if peer.is_some() {
+                // A fresh Confirm from the same joiner follows its loss of
+                // the binding and of its remote snapshot and artwork cache.
+                self.media.refresh_after_peer_reauthentication();
+            }
+            *self.received_encoding.lock().unwrap() = None;
+            self.local_quality_report.store(0, Ordering::Relaxed);
+            self.peer_quality_report.store(0, Ordering::Relaxed);
+            address.bind(peer, ages);
+            drop(writer);
+            self.connected.store(peer.is_some(), Ordering::Release);
+            // New PCM can now be queued. Its generation cannot dequeue until
+            // the host's Established handoff, and stale readers cannot consume it.
+            announce();
+            self.bound_peer_present.store(peer.is_some(), Ordering::Release);
+        }
+        self.reset_playback();
+        self.rtt_observed_ms.store(0, Ordering::Release);
+        self.rtt_micros.store(0, Ordering::Relaxed);
+        self.wake_sender();
+        if wake_routes {
+            self.routes.wake_observer();
+        }
+    }
+
+    fn reset_playback(&self) {
+        #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
+        let _shortfall_change = self.output_shortfall_fence.change();
+        let _publication = self.playback_publication.lock().unwrap();
+        self.invalidate_standby();
         self.playback_floor
             .store(self.playback.write_cursor(), Ordering::Release);
-        self.connected.store(peer.is_some(), Ordering::Release);
-        self.rtt_micros.store(0, Ordering::Relaxed);
-        self.playout_primed.store(false, Ordering::Relaxed);
-        self.wake_sender();
+        self.playback.reset_demand();
+        self.playout.request_reset();
+        #[cfg(feature = "audio-latency")]
+        self.latency
+            .reset_playback_route(self.playout.recovery_epoch());
     }
 
     fn send(&self, to: SocketAddr, kind: Kind, payload: &[u8]) -> bool {
-        let mut packet = [0; MAX_FRAME];
+        self.send_with_retry(to, kind, payload, None, |packet| {
+            self.socket.send_to(packet, to)
+        })
+    }
+
+    fn send_with_retry(
+        &self,
+        to: SocketAddr,
+        kind: Kind,
+        payload: &[u8],
+        scope: Option<&dyn Fn(AudioAttempt) -> bool>,
+        first: impl FnOnce(&[u8]) -> io::Result<usize>,
+    ) -> bool {
+        let mut packet = [0; wire::MAX_WIRE_FRAME];
         let Some(data) = self.wire.seal(kind, payload, &mut packet) else {
             return false;
         };
-        self.socket
-            .send_to(data, to)
-            .is_ok_and(|size| size == data.len())
+        // Number the primary before its final binding check. An admitted old
+        // packet then necessarily precedes the next binding's announcement.
+        if scope.is_some_and(|live| !live(AudioAttempt::First)) {
+            return false;
+        }
+        complete_datagram(first(data), data.len(), || {
+            scope.is_some_and(|live| live(AudioAttempt::Retry)) && self.try_send_packet(to, data)
+        })
     }
 
     fn elapsed_micros(&self) -> u64 {
         self.start.elapsed().as_micros() as u64
     }
+
+    #[cfg(feature = "audio-latency")]
+    fn timing_now(&self) -> u64 {
+        monotonic_ns().saturating_sub(self.timing_origin)
+    }
+
+    fn peer_accepts_opus(&self, generation: u64) -> bool {
+        generation != 0
+            && self.peer_opus_generation.load(Ordering::Acquire) == generation
+            && self.audio_evidence.link_generation.load(Ordering::Acquire) == generation
+    }
+
+    fn send_heartbeat(
+        &self,
+        peer: SocketAddr,
+        checkpoint: Option<silence_run::SilenceSpan>,
+        same_source: impl Fn() -> bool,
+        mut send: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+    ) {
+        let mut ping = [0; silence_run::TIMED_PING_SPAN_BYTES];
+        ping[..8].copy_from_slice(&(self.elapsed_micros() | PING_OPUS_DECODER | PING_CODEC_PROFILES).to_le_bytes());
+        #[cfg(feature = "audio-latency")]
+        let epoch = self.latency.epoch.load(Ordering::Acquire);
+        if let Some(span) = checkpoint {
+            ping[8..silence_run::PING_SPAN_BYTES].copy_from_slice(&span.bytes());
+            #[cfg(feature = "audio-latency")]
+            {
+                let at = self.timing_now();
+                if self.latency.begin_quiet_exchange(epoch, at) && same_source() {
+                    ping[silence_run::PING_SPAN_BYTES..].copy_from_slice(&at.to_le_bytes());
+                    let sent = send(peer, Kind::Ping, &ping);
+                    self.record_silence_handoff(sent, peer, ping.len());
+                    if sent {
+                        return;
+                    }
+                }
+            }
+        }
+        // A failed socket write or a clock update can outlive this capture
+        // route. Keep the heartbeat but omit a certificate from the old route.
+        if checkpoint.is_some() && same_source() {
+            let packet = &ping[..silence_run::PING_SPAN_BYTES];
+            let sent = send(peer, Kind::Ping, packet);
+            self.record_silence_handoff(sent, peer, packet.len());
+        } else {
+            send(peer, Kind::Ping, &ping[..8]);
+        }
+        #[cfg(feature = "audio-latency")]
+        {
+            let at = self.timing_now();
+            if self.latency.begin_exchange(epoch, at) {
+                send(peer, Kind::ClockPing, &at.to_le_bytes());
+            }
+        }
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn clock_reply(&self, stamp: &[u8]) -> [u8; 24] {
+        let received = self.timing_now();
+        let mut reply = [0; 24];
+        reply[..8].copy_from_slice(stamp);
+        reply[8..16].copy_from_slice(&received.to_le_bytes());
+        reply[16..].copy_from_slice(&self.timing_now().to_le_bytes());
+        reply
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn record_clock_reply(&self, bytes: &[u8]) {
+        let received = self.timing_now();
+        let [sent, remote_in, remote_out] = bytes.as_chunks::<8>().0 else {
+            unreachable!()
+        };
+        self.latency.record_exchange([
+            u64::from_le_bytes(*sent),
+            u64::from_le_bytes(*remote_in),
+            u64::from_le_bytes(*remote_out),
+            received,
+        ]);
+    }
+
+    fn record_silence_handoff(&self, sent: bool, peer: SocketAddr, payload_bytes: usize) {
+        let ip_udp = if peer.is_ipv4() { 28 } else { 48 };
+        let wire_bytes = ip_udp + wire::OVERHEAD + payload_bytes;
+        if self.audio_evidence.record_audio_handoff(sent, wire_bytes, Some(0)) {
+            self.audio_evidence.record_submit(self.start, Instant::now());
+            self.sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn send_feedback(&self, to: SocketAddr, payload: [u8; 4]) {
+        #[cfg(feature = "audio-latency")]
+        if self.latency.peer_support.load(Ordering::Acquire) {
+            let route = self.playout.recovery_epoch();
+            if let Some(receipt) = self.latency.receipt(route, self.timing_now()) {
+                let mut timed = [0; 4 + latency::RECEIPT_BYTES];
+                timed[..4].copy_from_slice(&payload);
+                timed[4..].copy_from_slice(&receipt);
+                self.send(to, Kind::TimedFeedback, &timed);
+                return;
+            }
+        }
+        self.send(to, Kind::AudioFeedback, &payload);
+    }
 }
 
-fn transmit(s: &Shared) {
-    let mut heartbeat = Instant::now();
+// A transient local refusal did not submit the datagram. Retry only that case,
+// once, without waiting in the socket or replacing its original timing tag.
+fn complete_datagram(first: io::Result<usize>, len: usize, retry: impl FnOnce() -> bool) -> bool {
+    match first {
+        Ok(size) => size == len,
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) && retry(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AudioAttempt {
+    First,
+    Retry,
+}
+
+fn transmit(
+    s: &Shared,
+    encoder: codec::PrimaryEncoder,
+    send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
+    try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+) {
+    transmit_with_clock(s, encoder, send_datagram, try_repeat, Instant::now, thread::park_timeout);
+}
+
+fn transmit_with_clock(
+    s: &Shared,
+    mut encoder: codec::PrimaryEncoder,
+    mut send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
+    mut try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+    clock: impl Fn() -> Instant,
+    mut wait: impl FnMut(Duration),
+) {
+    // Shutdown can begin during encoding. Only an already admitted handoff may finish.
+    let mut send = |addr, kind, payload: &[u8], retry: Option<&dyn Fn(AudioAttempt) -> bool>| {
+        !s.stopped.load(Ordering::Acquire) && send_datagram(addr, kind, payload, retry)
+    };
+    let mut heartbeat = clock();
     let mut previous = None;
+    let mut measured_generation = 0;
+    let mut previous_source = s.capture_source.load(Ordering::Acquire);
+    // LC3 analysis carries the last signal into the next encoded unit, then
+    // synthesis can carry that unit into one further decoded output block.
+    let mut overlap_units = 0usize;
+    let mut last_primary = None;
     let mut sequence = 0u64;
-    let mut pcm = [0; PACKET_SAMPLES];
-    let mut body = [0; AUDIO_BYTES];
-    while !s.stopped.load(Ordering::Acquire) {
-        let peer = s.current_peer();
-        if previous != peer {
-            if previous.is_some() {
-                s.capture.discard(usize::MAX);
+    let mut pcm = [0; codec::FRAME_SAMPLES];
+    let mut control = codec::RateControl::default();
+    let mut active_codec = SendCodec::Lc3;
+    let mut last_encoding = None;
+    let mut repair = codec::repair::AudioRepair::default();
+    let mut last_feedback = 0;
+    let mut silence = silence_run::Sender::default();
+    #[cfg(feature = "audio-latency")]
+    let mut pending_tag: Option<latency::PendingTag> = None;
+    'session: while !s.stopped.load(Ordering::Acquire) {
+        // Sample the peer and diagnostic only generation under the same
+        // existing lock. Late work from an old link cannot become evidence
+        // for a later authentication on the same socket.
+        let idle_generation = s.capture.idle_generation();
+        #[cfg(feature = "audio-latency")]
+        let capture_epoch;
+        let (peer, generation) = {
+            let address = s.peer.lock().unwrap();
+            #[cfg(feature = "audio-latency")]
+            {
+                capture_epoch = s.latency.epoch.load(Ordering::Acquire);
             }
+            (
+                address.current,
+                s.audio_evidence.link_generation.load(Ordering::Relaxed),
+            )
+        };
+        if previous != peer || measured_generation != generation {
+            repair.reset();
+            last_primary = None;
+            overlap_units = 0;
+            silence = silence_run::Sender::default();
+        }
+        if measured_generation != generation {
+            s.audio_evidence.reset_transmit_stages(generation);
+            measured_generation = generation;
+        }
+        if previous != peer {
             sequence = 0;
             previous = peer;
-            heartbeat = Instant::now();
+            heartbeat = clock();
+            control = codec::RateControl::default();
+            last_feedback = 0;
+            encoder.reset();
+            encoder.release_opus();
+            #[cfg(feature = "audio-latency")]
+            {
+                pending_tag = None;
+            }
         }
 
+        let mut capture_deadline = None;
         if let Some(peer) = peer {
-            if heartbeat <= Instant::now() {
-                s.send(peer.addr, Kind::Ping, &s.elapsed_micros().to_le_bytes());
-                heartbeat = Instant::now() + HEARTBEAT;
+            let now = clock();
+            #[cfg(feature = "audio-latency")]
+            if s.latency.native_capture_route.load(Ordering::Acquire) != 0
+                && s.latency.peer_support.load(Ordering::Acquire)
+            {
+                // This sender is already awake. No audio callback or idle timer
+                // needs a clock query to supply lower bounds for future PCM.
+                s.latency
+                    .native_sender_tick
+                    .store(s.timing_now(), Ordering::Release);
             }
-            // Keep control messages and shutdown responsive while a large capture burst drains.
+            let feedback = s.audio_feedback.load(Ordering::Relaxed);
+            if feedback != last_feedback {
+                last_feedback = feedback;
+                let sampled = s.rtt_observed_ms.load(Ordering::Acquire).checked_sub(1);
+                let rtt = s.rtt_micros.load(Ordering::Relaxed).checked_sub(1);
+                let fresh = sampled.is_some_and(|at| {
+                    (s.elapsed_micros() / 1000).saturating_sub(at) <= codec::RTT_FRESHNESS_MS
+                });
+                let fresh_rtt = rtt.filter(|_| fresh);
+                repair.feedback(now, feedback as u16, fresh_rtt.map(Duration::from_micros));
+                control.observe(feedback as u16, sampled.zip(fresh_rtt));
+            }
+            let input_source = s.capture_source.load(Ordering::Acquire);
+            if input_source != previous_source {
+                last_primary = None;
+                overlap_units = 0;
+                encoder.reset();
+                silence.break_source();
+                repair.discard_source(clock());
+                #[cfg(feature = "audio-latency")]
+                {
+                    pending_tag = None;
+                }
+                previous_source = input_source;
+            }
+            // The ring bounds the backlog. Drain every accepted frame in order,
+            // then service control traffic before taking another capture batch.
+            let mut full_batch = true;
             for _ in 0..8 {
-                if s.capture.len() < PACKET_SAMPLES {
-                    break;
+                if s.stopped.load(Ordering::Acquire) {
+                    return;
                 }
-                if s.capture.pop(&mut pcm) != PACKET_SAMPLES {
-                    break;
+                // A reauthenticated link can keep queued capture. Resample its
+                // generation before taking another frame from the ring.
+                if generation != s.audio_evidence.link_generation.load(Ordering::Acquire) {
+                    continue 'session;
                 }
-                body[..8].copy_from_slice(&sequence.to_le_bytes());
-                for (sample, out) in pcm.iter().zip(body[8..].as_chunks_mut::<2>().0) {
-                    out.copy_from_slice(&sample.to_le_bytes());
+                let samples = &mut pcm[..];
+                #[cfg(feature = "audio-latency")]
+                let source = s.latency.capture_after.load(Ordering::Acquire);
+                #[cfg(not(feature = "audio-latency"))]
+                let source = 0;
+                let start = s.capture.read_cursor();
+                #[cfg(feature = "audio-latency")]
+                let needs_overlap = overlap_units != 0 || pending_tag.is_some();
+                #[cfg(not(feature = "audio-latency"))]
+                let needs_overlap = overlap_units != 0;
+                let preferences = s.send_codec_preference();
+                let requested_codec = if preferences.codec == SendCodec::Opus && s.peer_accepts_opus(generation) {
+                    SendCodec::Opus
+                } else {
+                    SendCodec::Lc3
+                };
+                // Finish the incumbent codec's delayed PCM before consuming a frame
+                // from the FIFO for the new codec. A flush carries no new capture mark.
+                let flushing = requested_codec != active_codec && needs_overlap
+                    && (active_codec != SendCodec::Opus || s.peer_accepts_opus(generation));
+                let codec = if flushing { active_codec } else { requested_codec };
+                let capture = if flushing {
+                    samples.fill(0);
+                    CapturePacket::Ready
+                } else {
+                    s.next_capture_unit_after(samples, input_source, generation, needs_overlap, last_primary, &clock)
+                };
+                let layout = match capture {
+                    CapturePacket::Ready => None,
+                    CapturePacket::Padded(layout) => Some(layout),
+                    CapturePacket::Waiting(deadline) => {
+                        capture_deadline = Some(deadline);
+                        full_batch = false;
+                        break;
+                    }
+                    CapturePacket::Pending => {
+                        full_batch = false;
+                        break;
+                    }
+                    CapturePacket::Expired => {
+                        overlap_units = 0;
+                        encoder.reset();
+                        silence.break_source();
+                        repair.discard_source(clock());
+                        #[cfg(feature = "audio-latency")]
+                        {
+                            pending_tag = None;
+                        }
+                        continue;
+                    }
+                };
+                let captured = if flushing { 0 } else { layout.as_ref().map_or(samples.len(), |layout| layout.captured) };
+                let policy = s.preferences.policy();
+                if codec != active_codec {
+                    encoder.reset();
+                    silence.break_source();
+                    repair.discard_source(clock());
+                    #[cfg(feature = "audio-latency")]
+                    { pending_tag = None; }
+                    active_codec = codec;
                 }
-                if s.send(peer.addr, Kind::Audio, &body) {
+                let (kbps, channels) = match codec {
+                    SendCodec::Lc3 => (preferences.lc3_bitrate_kbps, preferences.lc3_channels),
+                    SendCodec::Opus => (preferences.opus_bitrate_kbps, preferences.opus_channels),
+                };
+                control.select_bitrate(kbps);
+                let rate = control.rate;
+                let encoding = codec::PrimaryEncoding::selected(rate, policy.protection.strength(), codec, kbps, channels, preferences.opus_signal);
+                let ready = encoder.prepare(encoding);
+                #[cfg(feature = "audio-latency")]
+                let tag = ready.as_ref().ok().and_then(|()| {
+                    let epoch = capture_epoch;
+                    let first = sequence * (codec::FRAME_SAMPLES / CHANNELS) as u64;
+                    let frames = samples.len() / CHANNELS;
+                    // A mark carried by the codec overlap can be due now while
+                    // the next capture mark belongs to the following packet.
+                    let carried =
+                        latency::PendingTag::for_packet(&mut pending_tag, first, frames, epoch);
+                    if let Some(mark) = s.latency.capture.load() {
+                        let cutoff = s.latency.capture_after.load(Ordering::Acquire);
+                        if let Some(offset) =
+                            mark.packet_offset(start, captured, epoch, cutoff)
+                        {
+                            let offset = layout.as_ref().map_or(offset, |layout| layout.codec_offset(offset));
+                            let upper = s.timing_now();
+                            if let Some(timing) = mark.origin.resolve(
+                                s.latency.native_capture_route.load(Ordering::Acquire),
+                                upper,
+                            ) {
+                                if let Some(elapsed_ns) = upper.checked_sub(timing.time_ns) {
+                                    s.audio_evidence.tx_capture_to_encode.record(
+                                        timing.time_ns / 1_000_000,
+                                        elapsed_ns,
+                                        timing.uncertainty_ns,
+                                    );
+                                }
+                                pending_tag = Some(latency::PendingTag {
+                                    decoded_frame: first
+                                        + (offset / CHANNELS + encoder.delay_frames(encoding)) as u64,
+                                    timing,
+                                    epoch,
+                                    native_route: mark.origin.native_route(),
+                                });
+                            }
+                        }
+                    }
+                    latency::PendingTag::for_packet(&mut pending_tag, first, frames, epoch)
+                        .or(carried)
+                });
+                let mut encoded = [0; codec::MAX_PACKET];
+                let observed = codec::sample_stage(sequence).then(Instant::now);
+                let encoded_len = ready.and_then(|()| encoder.encode(samples, encoding, &mut encoded));
+                // The sender may have been descheduled after reading PCM.
+                // Check the overflow again before publishing that packet.
+                let source_replaced = input_source != s.capture_source.load(Ordering::Acquire);
+                if source_replaced {
+                    s.dropped_capture.fetch_add((captured / CHANNELS) as u64, Ordering::Relaxed);
+                }
+                if source_replaced || s.discard_stale_capture(captured) {
+                    overlap_units = 0;
+                    encoder.reset();
+                    silence.break_source();
+                    repair.discard_source(clock());
+                    #[cfg(feature = "audio-latency")]
+                    {
+                        pending_tag = None;
+                    }
+                    continue;
+                }
+                let id = codec::repair::FrameIdentity {
+                    sequence,
+                    slots: 1,
+                    format: encoding.format,
+                    source,
+                };
+                sequence += 1;
+                if let Some(observed) = observed.filter(|_| encoded_len.is_ok()) {
+                    s.audio_evidence
+                        .record_encode(s.start, observed, samples.len());
+                }
+                let Ok(len) = encoded_len else {
+                    overlap_units = 0;
+                    silence.break_source();
+                    repair.discard_source(clock());
+                    #[cfg(feature = "audio-latency")]
+                    {
+                        pending_tag = None;
+                    }
+                    continue;
+                };
+                let signal = samples.iter().any(|&sample| sample != 0);
+                overlap_units = if signal { encoder.drain_units(encoding) } else { overlap_units.saturating_sub(1) };
+                #[cfg(feature = "audio-latency")]
+                let stamp = tag
+                    .filter(|_| {
+                        capture_epoch == s.latency.epoch.load(Ordering::Acquire)
+                            && s.latency.peer_support.load(Ordering::Acquire)
+                    })
+                    .and_then(|tag| {
+                        tag.encode_current(
+                            s.latency.native_capture_route.load(Ordering::Acquire),
+                            s.latency.capture_after.load(Ordering::Acquire),
+                        )
+                    });
+                #[cfg(not(feature = "audio-latency"))]
+                let stamp: Option<[u8; 0]> = None;
+                let header = stamp.as_ref().map_or(0, |stamp| stamp.len());
+                let ip_udp = if peer.addr.is_ipv4() { 28 } else { 48 };
+                #[cfg(feature = "audio-latency")]
+                let continuous = source == s.latency.capture_after.load(Ordering::Acquire);
+                #[cfg(not(feature = "audio-latency"))]
+                let continuous = true;
+                // Classify after encoding: a zero capture can still carry the
+                // previous note in LC3's overlap. Never threshold either channel.
+                let encoded_quiet = if !signal && continuous {
+                    codec::canonical_unit(id.format, &encoded[..len])
+                        .map(|unit| (id.format, unit))
+                } else {
+                    None
+                };
+                // A fully encoded, subsequently measured gap can use the same
+                // canonical LC3 run on the wire. Only genuine capture can
+                // certify the FIFO's sparse input optimization.
+                let quiet_profile = encoded_quiet.filter(|_| !flushing && layout.as_ref()
+                    .is_none_or(|layout| layout.measured_silence));
+                let preceding = match silence.plan(
+                    id.sequence,
+                    id.source,
+                    quiet_profile,
+                    stamp.is_some(),
+                ) {
+                    silence_run::Transmission::Primary(span) => span,
+                    silence_run::Transmission::Silent(notice) => {
+                        if captured == samples.len()
+                            && input_source == s.capture_source.load(Ordering::Acquire)
+                            && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                        {
+                            s.capture.certify_idle(start.wrapping_add(samples.len()), idle_generation);
+                        }
+                        if let Some(entry) = notice {
+                            let mut body = [0; silence_run::DOUBLE_SPAN_BYTES];
+                            let body = entry.write(&mut body);
+                            let sent = input_source == s.capture_source.load(Ordering::Acquire)
+                                && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                                && send(peer.addr, Kind::SilenceSpan, body, None);
+                            s.record_silence_handoff(sent, peer.addr, body.len());
+                        }
+                        // A resumed source may be waiting behind these exact zeroes. Prove
+                        // the next identical step leaves all native state unchanged before
+                        // certifying any slots without invoking LC3.
+                        #[cfg(feature = "audio-latency")]
+                        let marker_pending = pending_tag.is_some();
+                        #[cfg(not(feature = "audio-latency"))]
+                        let marker_pending = false;
+                        if captured == samples.len() && !marker_pending && s.capture.silent_prefix() >= codec::FRAME_SAMPLES * 8
+                            && encoder.fixed_zero_unit(encoding).is_some_and(|unit| {
+                                Some((encoding.format, unit)) == quiet_profile
+                            })
+                        {
+                            let slots = s.take_quiet_slots(
+                                idle_generation,
+                                #[cfg(feature = "audio-latency")]
+                                capture_epoch,
+                                #[cfg(feature = "audio-latency")]
+                                source,
+                            );
+                            if slots != 0 {
+                                overlap_units = overlap_units.saturating_sub(slots);
+                                sequence += slots as u64;
+                                silence.extend_fixed(sequence);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let prefix = preceding.map_or(0, |_| silence_run::WRAP_BYTES);
+                let carrier = codec::repair::Carrier {
+                    id,
+                    now: clock(),
+                    signal,
+                    current_source: continuous,
+                    overhead: ip_udp + wire::OVERHEAD + codec::HEADER + header + prefix,
+                    nominal_codec_bytes: rate.bitrate as usize * usize::from(id.slots) / 800,
+                };
+                let wire_overhead = carrier.overhead;
+                let plain_wire = wire_overhead + len;
+                #[cfg(feature = "audio-latency")]
+                const PREFIX: usize = latency::TAG_BYTES;
+                #[cfg(not(feature = "audio-latency"))]
+                const PREFIX: usize = 0;
+                let mut body =
+                    [0; silence_run::WRAP_BYTES + PREFIX + codec::HEADER + codec::MAX_PACKET];
+                #[cfg(feature = "audio-latency")]
+                let kind = if let Some(stamp) = stamp {
+                    body[prefix..prefix + header].copy_from_slice(&stamp);
+                    Kind::TaggedLc3
+                } else {
+                    Kind::Lc3Audio
+                };
+                #[cfg(not(feature = "audio-latency"))]
+                let kind = Kind::Lc3Audio;
+                let kind = if let Some(span) = preceding {
+                    body[..silence_run::SPAN_BYTES].copy_from_slice(&span.bytes());
+                    body[silence_run::SPAN_BYTES] = kind as u8;
+                    Kind::AfterSilence
+                } else {
+                    kind
+                };
+                let header = prefix + header;
+                let offset = header + codec::HEADER;
+                let write_header = |body: &mut [u8], protected| {
+                    body[header..offset].copy_from_slice(&codec::typed_header(
+                        id.sequence,
+                        signal,
+                        id.slots,
+                        id.format,
+                        protected,
+                    ));
+                };
+                let mut carries_repair = false;
+                let sent = repair.send(carrier, &encoded[..len], |protected, payload| {
+                    carries_repair = protected;
+                    write_header(&mut body, protected);
+                    body[offset..offset + payload.len()].copy_from_slice(payload);
+                    let same_route = || {
+                        input_source == s.capture_source.load(Ordering::Acquire)
+                            && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    };
+                    let allowed = |attempt| {
+                        if !same_route() {
+                            return false;
+                        }
+                        if matches!(attempt, AudioAttempt::First) {
+                            return true;
+                        }
+                        #[cfg(feature = "audio-latency")]
+                        if source != s.latency.capture_after.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        !s.stopped.load(Ordering::Acquire)
+                            && !s.capture_expired.load(Ordering::Acquire)
+                            && s.connected.load(Ordering::Acquire)
+                    };
+                    let sent = same_route()
+                        && send(
+                            peer.addr,
+                            kind,
+                            &body[..offset + payload.len()],
+                            Some(&allowed),
+                        );
+                    if !sent && !same_route() {
+                        s.dropped_capture.fetch_add((captured / CHANNELS) as u64, Ordering::Relaxed);
+                    }
+                    s.audio_evidence.record_audio_handoff(
+                        sent,
+                        wire_overhead + payload.len(),
+                        Some(if protected { payload.len() - len } else { 0 }),
+                    )
+                });
+                if sent {
+                    let sent_at = clock();
+                    last_primary = Some(sent_at);
+                    let sent_encoding = Some(SentEncoding {
+                        generation,
+                        source: input_source,
+                        codec,
+                        bitrate: encoding.bitrate() as u32,
+                    });
+                    if last_encoding != sent_encoding {
+                        *s.sent_encoding.lock().unwrap() = sent_encoding;
+                        last_encoding = sent_encoding;
+                    }
+                    silence.submitted(id.sequence, encoded_quiet, carries_repair);
+                    if let Some((end, through)) = layout.as_ref().and_then(|layout| layout.terminal_padding) {
+                        s.capture_reader.lock().unwrap().submitted(end, through);
+                    }
+                    s.audio_evidence.record_submit(s.start, sent_at);
+                    if signal && continuous && repair.wants_repeat(sent_at, plain_wire) {
+                        write_header(&mut body, false);
+                        body[offset..offset + len].copy_from_slice(&encoded[..len]);
+                        repair.arm_repeat(
+                            codec::repair_repeat::Scope {
+                                peer,
+                                generation,
+                                source,
+                            },
+                            sent_at,
+                            kind,
+                            &body[..offset + len],
+                            plain_wire,
+                        );
+                    }
+                    if signal {
+                        s.sent_signal.fetch_add(1, Ordering::Relaxed);
+                    }
                     s.sent.fetch_add(1, Ordering::Relaxed);
                 }
-                sequence = sequence.wrapping_add(1);
             }
-            if s.capture.len() >= PACKET_SAMPLES {
+            // Each probe can spend a write timeout on a busy socket. Attempt
+            // ready audio first, then service probes even if more PCM is queued.
+            if heartbeat <= now {
+                let same_source = || {
+                    input_source == s.capture_source.load(Ordering::Acquire)
+                        && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                };
+                s.send_heartbeat(
+                    peer.addr,
+                    silence.take_checkpoint(),
+                    same_source,
+                    |addr, kind, payload| send(addr, kind, payload, None),
+                );
+                heartbeat = now + HEARTBEAT;
+            }
+            let now = clock();
+            s.routes.transmit(peer.epoch, now, |kind, payload| {
+                send(peer.addr, kind, payload, None)
+            });
+            s.media.transmit(peer.epoch, now, |kind, payload| {
+                send(peer.addr, kind, payload, None)
+            });
+            s.preferences.transmit(peer.epoch, now, |kind, payload| {
+                send(peer.addr, kind, payload, None)
+            });
+            // Yield to fresh audio before any optional repair. A late turn or
+            // a different link or capture route retires this pending frame.
+            let fresh = full_batch || s.capture.len() >= codec::FRAME_SAMPLES;
+            #[cfg(feature = "audio-latency")]
+            let source = s.latency.capture_after.load(Ordering::Acquire);
+            #[cfg(not(feature = "audio-latency"))]
+            let source = 0;
+            let live = codec::repair_repeat::Scope {
+                peer,
+                generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
+                source,
+            };
+            repair.repeat_due_with_clock(clock(), live, fresh, &clock, |kind, body| {
+                let sent = !s.stopped.load(Ordering::Acquire)
+                    && s.connected.load(Ordering::Acquire)
+                    && !s.capture_expired.load(Ordering::Acquire)
+                    && input_source == s.capture_source.load(Ordering::Acquire)
+                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && try_repeat(peer.addr, kind, body);
+                if sent {
+                    s.audio_evidence.record_submit(s.start, clock());
+                }
+                let ip_udp = if peer.addr.is_ipv4() { 28 } else { 48 };
+                s.audio_evidence.record_audio_handoff(
+                    sent,
+                    ip_udp + wire::OVERHEAD + body.len(),
+                    None,
+                )
+            });
+            let expired = repair.take_repeat_deadline_expired();
+            if expired != 0 {
+                s.audio_evidence
+                    .repeat_deadline_expired
+                    .fetch_add(expired, Ordering::Relaxed);
+            }
+            if fresh {
                 continue;
             }
+            // Artwork uses the nonblocking socket path after fresh and repair audio.
+            s.media.transmit_artwork(peer.epoch, clock(), |kind, body| {
+                s.capture.len() < codec::FRAME_SAMPLES && try_repeat(peer.addr, kind, body)
+            });
         } else {
-            s.capture.discard(usize::MAX);
-            if heartbeat <= Instant::now() {
-                if let Mode::Join(destination) = s.mode {
-                    s.send(destination, Kind::Hello, &[]);
-                }
-                heartbeat = Instant::now() + HEARTBEAT;
+            if heartbeat <= clock() {
+                let interval = if let Mode::Join(destination) = s.mode {
+                    send(destination, Kind::Hello, &[], None);
+                    HELLO_RETRY
+                } else {
+                    HEARTBEAT
+                };
+                heartbeat = clock() + interval;
             }
         }
-        thread::park_timeout(heartbeat.saturating_duration_since(Instant::now()));
+        let now = clock();
+        let delay = heartbeat.min(capture_deadline.unwrap_or(heartbeat)).saturating_duration_since(now);
+        wait(if peer.is_some() {
+            delay
+                .min(repair.repeat_wait(now))
+                .min(s.media.wait_time(now))
+                .min(s.media.artwork_wait_time(now))
+                .min(s.routes.wait_time(now))
+                .min(s.preferences.wait_time(now))
+        } else {
+            delay
+        });
     }
 }
 
@@ -496,35 +2835,469 @@ struct Pending {
     issued: Instant,
 }
 
+struct ExpiredPeer {
+    peer: Peer,
+    deadline_us: u64,
+    latest_counter: u64,
+    latest_pending_counter: u64,
+    first_ping_us: Option<u64>,
+}
+
+impl ExpiredPeer {
+    fn retry_deadline(&mut self, peer: Peer, counter: u64, now_us: u64) -> Option<u64> {
+        if self.peer != peer || now_us >= self.deadline_us || counter <= self.latest_counter {
+            return None;
+        }
+        self.latest_counter = counter;
+        let first_ping_us = *self.first_ping_us.get_or_insert(now_us);
+        // Separate fresh probes keep a burst of delayed packets from prolonging teardown.
+        (now_us - first_ping_us >= (HEARTBEAT / 2).as_micros() as u64).then_some(self.deadline_us)
+    }
+}
+
 struct Receiver {
+    activity: ReceiveActivity,
     peer: Option<Peer>,
     pending: Option<Pending>,
     last_seen: Instant,
     replay: ReplayWindow,
     first_counter: u64,
-    accepted_challenge: Option<[u8; 16]>,
-    audio: ReorderBuffer,
+    latest_bound_counter: u64,
+    expired_peer: Option<ExpiredPeer>,
+    feedback_counter: u64,
+    opus: codec::Playback,
+    quality: quality::QualitySample,
 }
 
 impl Receiver {
-    fn connect(&mut self, s: &Shared, peer: Peer, first_counter: u64, challenge: [u8; 16]) {
+    fn connect(&mut self, s: &Shared, peer: Peer, first_counter: u64, announce: impl FnOnce()) {
+        self.activity.reset();
         self.peer = Some(peer);
+        self.expired_peer = None;
         self.last_seen = Instant::now();
-        self.replay = ReplayWindow::default();
+        let previous_peer = s.last_confirmed_peer();
+        let same_epoch = previous_peer.is_some_and(|previous| previous.epoch == peer.epoch);
+        if previous_peer != Some(peer) {
+            self.replay = ReplayWindow::default();
+        }
         self.replay.accept(first_counter);
         self.first_counter = first_counter;
-        self.accepted_challenge = Some(challenge);
-        self.audio = ReorderBuffer::default();
-        s.set_peer(Some(peer));
+        self.latest_bound_counter = first_counter;
+        self.feedback_counter = if same_epoch {
+            self.feedback_counter.max(first_counter)
+        } else {
+            first_counter
+        };
+        self.opus.reset(Instant::now());
+        s.audio_evidence.reset_receive_stages();
+        self.quality.reset();
+        s.publish_peer(Some(peer), TransitionAges::default(), announce);
+    }
+
+    fn expiry_due(&self, now: Instant) -> bool {
+        self.peer.is_some() && now.saturating_duration_since(self.last_seen) >= LINK_TIMEOUT
     }
 
     fn expire(&mut self, s: &Shared) {
-        if self.peer.is_some() && self.last_seen.elapsed() >= LINK_TIMEOUT {
-            self.peer = None;
-            self.pending = None;
-            self.accepted_challenge = None;
-            self.audio = ReorderBuffer::default();
-            s.set_peer(None);
+        let now = Instant::now();
+        let Some(peer) = self
+            .peer
+            .filter(|_| now.saturating_duration_since(self.last_seen) >= LINK_TIMEOUT)
+        else {
+            return;
+        };
+        let ages = s.transition_at(&self.activity, now);
+        self.peer = None;
+        self.pending = None;
+        self.expired_peer = Some(ExpiredPeer {
+            peer,
+            // The other endpoint may retain the same socket for one liveness interval.
+            deadline_us: s
+                .elapsed_micros()
+                .saturating_add((LINK_TIMEOUT + 2 * HELLO_RETRY).as_micros() as u64),
+            latest_counter: self.latest_bound_counter,
+            latest_pending_counter: self.latest_bound_counter,
+            first_ping_us: None,
+        });
+        self.opus.reset(Instant::now());
+        s.audio_evidence.reset_receive_stages();
+        s.set_peer_with_ages(None, ages);
+    }
+
+    // True permits another bounded read past an ordinary duplicate on this
+    // exact link. Only normal handling can refresh last_seen.
+    fn handle_liveness_read(
+        &mut self,
+        s: &Shared,
+        message: Option<(SocketAddr, Frame<'_>)>,
+    ) -> bool {
+        if s.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let from_current_link = message.as_ref().is_some_and(|(addr, frame)| {
+            self.peer
+                .is_some_and(|peer| peer.addr == *addr && peer.epoch == frame.epoch)
+                && !matches!(
+                    frame.kind,
+                    Kind::Hello | Kind::Challenge | Kind::Confirm | Kind::Established
+                )
+        });
+        if !from_current_link {
+            self.expire(s);
+        }
+        if let Some((addr, frame)) = message {
+            self.handle(s, addr, frame);
+        }
+        // Preserve immediate expiry before handshake/other-link handling above.
+        // An accepted explicit close ends the worker without a recovery window.
+        from_current_link && !s.stopped.load(Ordering::Acquire) && self.expiry_due(Instant::now())
+    }
+
+    fn check_liveness(
+        &mut self,
+        s: &Shared,
+        started: Instant,
+        mut read: impl FnMut(&mut Self) -> bool,
+        now: impl FnMut() -> Instant,
+    ) {
+        liveness_queue::drain(started, || read(self), now);
+        // A rejected queue must not earn a fresh budget in the outer loop.
+        // Goodbye already closed the link and must not create an expired peer.
+        if !s.stopped.load(Ordering::Acquire) {
+            self.expire(s);
+        }
+    }
+
+    fn open_datagram<'a>(
+        &self,
+        s: &Shared,
+        addr: SocketAddr,
+        packet: &'a mut [u8],
+        check_liveness: bool,
+    ) -> Option<(SocketAddr, Frame<'a>)> {
+        if matches!(s.mode, Mode::Join(expected) if addr != expected)
+            || (!check_liveness && self.peer.is_some_and(|peer| peer.addr != addr))
+        {
+            return None;
+        }
+        s.wire.open(packet).map(|frame| (addr, frame))
+    }
+
+    #[cfg(unix)]
+    fn take_ready_datagram(&mut self, s: &Shared, packet: &mut [u8]) -> bool {
+        use rustix::net::{recvfrom, RecvFlags, SocketAddrAny};
+        if s.stopped.load(Ordering::Acquire) || self.expiry_due(Instant::now()) {
+            return false;
+        }
+        // Per-read flags leave the sender's socket and its blocking policy alone.
+        let Ok((len, source)) = recvfrom(&s.socket, packet, RecvFlags::DONTWAIT) else {
+            return false;
+        };
+        if s.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let addr = match source {
+            Some(SocketAddrAny::V4(addr)) => SocketAddr::V4(addr),
+            Some(SocketAddrAny::V6(addr)) => SocketAddr::V6(addr),
+            _ => return true,
+        };
+        if let Some((addr, frame)) = self.open_datagram(s, addr, &mut packet[..len], false) {
+            self.handle(s, addr, frame);
+        }
+        true
+    }
+
+    fn read_datagram(&mut self, s: &Shared, packet: &mut [u8], check_liveness: bool) -> bool {
+        if s.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let received = s.socket.recv_from(packet);
+        if s.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let (message, retry_delay) = match received {
+            Ok((len, addr)) => (
+                self.open_datagram(s, addr, &mut packet[..len], check_liveness),
+                false,
+            ),
+            Err(error) => (
+                None,
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ),
+            ),
+        };
+        let retry_liveness = if check_liveness {
+            self.handle_liveness_read(s, message)
+        } else {
+            if let Some((addr, frame)) = message {
+                self.handle(s, addr, frame);
+            }
+            false
+        };
+        if retry_delay {
+            thread::sleep(Duration::from_millis(5));
+        }
+        retry_liveness
+    }
+
+    fn observe_returning_pings(&mut self, s: &Shared, peer: Peer, counter: u64) {
+        if let Some(deadline) = self
+            .expired_peer
+            .as_mut()
+            .and_then(|expired| expired.retry_deadline(peer, counter, s.elapsed_micros()))
+        {
+            s.same_socket_retry_until.store(deadline, Ordering::Release);
+        }
+    }
+
+    fn observe_pending_recovery(&mut self, s: &Shared, peer: Peer, counter: u64) {
+        let Some(expired) = &mut self.expired_peer else {
+            return;
+        };
+        let deadline =
+            if let Some(pending) = self.pending.as_ref().filter(|p| p.peer == expired.peer) {
+                // Native recovery may reuse or replace Pending on delayed traffic. Its
+                // local issuance time alone does not justify retaining the old socket.
+                if peer != pending.peer || counter <= expired.latest_pending_counter {
+                    return;
+                }
+                expired.latest_pending_counter = counter;
+                let pending_until_us = (pending.issued + CHALLENGE_TIMEOUT)
+                    .saturating_duration_since(s.start)
+                    .as_micros() as u64;
+                expired.deadline_us.min(pending_until_us)
+            } else {
+                0
+            };
+        s.peer.lock().unwrap().pending_retry_until_us = deadline;
+    }
+
+    fn receive_lc3(
+        &mut self,
+        s: &Shared,
+        payload: &[u8],
+        tag: Option<codec::AudioTag>,
+        repeat: bool,
+    ) {
+        self.opus
+            .set_protection_preference(s.preferences.policy().protection.strength());
+        #[cfg(feature = "receive-burst-diagnostics")]
+        self.opus.before_burst_intake(&s.receive_burst);
+        let now = Instant::now();
+        let mut arrival =
+            self.opus
+                .ingest_record(payload, now, tag, repeat, Some(s.playback_capacity().1));
+        if arrival == codec::Arrival::SettleBeforeRestart {
+            // Retire the old, already-published interval before an intake can
+            // reset predictive state. Re-evaluate the same authenticated packet
+            // against the resulting source cursor.
+            self.schedule_opus_with_budget(s, now, 1);
+            arrival = self.opus.ingest_record(payload, now, tag, repeat, Some(s.playback_capacity().1));
+            debug_assert_ne!(arrival, codec::Arrival::SettleBeforeRestart);
+        }
+        match arrival {
+            codec::Arrival::Accepted { signal } => {
+                s.received.fetch_add(1, Ordering::Relaxed);
+                if signal {
+                    s.received_signal.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            codec::Arrival::Standby => {
+                // Settle only this source. A following datagram in the same
+                // ready intake batch still gets its own ordinary deadline.
+                self.schedule_opus_with_budget(s, now, 1);
+            }
+            codec::Arrival::Late => {
+                s.late.fetch_add(1, Ordering::Relaxed);
+            }
+            codec::Arrival::Ignored | codec::Arrival::Repeat | codec::Arrival::SettleBeforeRestart => {}
+        }
+    }
+
+    fn record_feedback(s: &Shared, bytes: &[u8]) {
+        let [loss, error] = bytes.as_chunks::<2>().0 else {
+            unreachable!()
+        };
+        let loss = u16::from_le_bytes(*loss);
+        let error = u16::from_le_bytes(*error);
+        if error != quality::UNCHANGED {
+            let report = quality::apply_report(s.elapsed_micros() / 1000, 0, error);
+            s.peer_quality_report.store(report, Ordering::Relaxed);
+        }
+        if loss <= 1000 {
+            let previous = s.audio_feedback.load(Ordering::Relaxed);
+            let next = (previous.wrapping_add(1 << 16) & !0xffff) | u64::from(loss);
+            s.audio_feedback.store(next, Ordering::Relaxed);
+            s.wake_sender();
+        }
+    }
+
+    fn schedule_opus(&mut self, s: &Shared, now: Instant) -> bool {
+        self.schedule_opus_with_budget(s, now, 4)
+    }
+
+    fn schedule_opus_with_budget(&mut self, s: &Shared, now: Instant, budget: usize) -> bool {
+        let Some(peer) = self.peer else {
+            return false;
+        };
+        let opus = &mut self.opus;
+        opus.set_protection_preference(s.preferences.policy().protection.strength());
+        #[cfg(feature = "receive-burst-diagnostics")]
+        let gap_before = opus.begin_burst_poll(&s.receive_burst, s.start, now, || {
+            let busy =
+                s.receive_burst.render.writing() || s.playback_reading.load(Ordering::Acquire);
+            let read_before = s.playback.read_cursor() as u64;
+            let write = s.playback.write_cursor() as u64;
+            let floor = s.playback_floor.load(Ordering::Acquire) as u64;
+            let recovery_frames = s.playout.recovery_frames() as u64;
+            let read_after = s.playback.read_cursor() as u64;
+            let consuming = busy
+                || read_before != read_after
+                || s.receive_burst.render.writing()
+                || s.playback_reading.load(Ordering::Acquire);
+            PollScalars {
+                observed_us: s.start.elapsed().as_micros() as u64,
+                read_before,
+                write,
+                read_after,
+                floor,
+                consuming,
+                recovery_frames,
+            }
+        });
+        #[cfg(not(feature = "audio-latency"))]
+        opus.drain_to_route_budget(
+            now,
+            Some(s),
+            budget,
+            || s.playback_capacity(),
+            |&epoch, frames, step| s.reuse_playback_reserve(epoch, frames, step),
+            |route_epoch, pcm, _, recovery, _, state| {
+                let written =
+                    s.enqueue_decoded_playback(route_epoch, pcm, recovery, state, |_, _| {});
+                (written == pcm.len()).then_some(route_epoch)
+            },
+        );
+        #[cfg(feature = "audio-latency")]
+        opus.drain_to_route_budget(
+            now,
+            Some(s),
+            budget,
+            || {
+                let (route_epoch, capacity) = s.playback_capacity();
+                (
+                    (route_epoch, s.latency.epoch.load(Ordering::Acquire)),
+                    capacity,
+                )
+            },
+            |&(epoch, _), frames, step| s.reuse_playback_reserve(epoch, frames, step),
+            |(route_epoch, epoch), pcm, _, recovery, tag, state| {
+                let written = s.enqueue_decoded_playback(
+                    route_epoch,
+                    pcm,
+                    recovery,
+                    state,
+                    |cursor, written| {
+                        if let Some(tag) = tag.filter(|tag| tag.frame * CHANNELS < written) {
+                            s.latency.playback.store(latency::LocatedTag {
+                                cursor: cursor.wrapping_add(tag.frame * CHANNELS),
+                                timing: tag.timing,
+                                epoch,
+                                route_epoch,
+                            });
+                        }
+                    },
+                );
+                (written == pcm.len()).then_some(route_epoch)
+            },
+        );
+        #[cfg(feature = "receive-burst-diagnostics")]
+        opus.finish_burst_poll(&s.receive_burst, now, gap_before);
+        let evidence = opus.take_decode_evidence();
+        match evidence.received_encoding {
+            codec::ReceivedEncodingUpdate::Unchanged => {}
+            codec::ReceivedEncodingUpdate::Reset => *s.received_encoding.lock().unwrap() = None,
+            codec::ReceivedEncodingUpdate::Decoded(encoding, received) => {
+                *s.received_encoding.lock().unwrap() = Some((encoding, received));
+            }
+        }
+        let received = evidence.upgraded_signal_packets + evidence.standby_received_packets;
+        if received != 0 {
+            s.received.fetch_add(received, Ordering::Relaxed);
+            s.received_signal
+                .fetch_add(evidence.upgraded_signal_packets + evidence.standby_received_signal_packets, Ordering::Relaxed);
+        }
+        if evidence.standby_late_packets != 0 {
+            s.late.fetch_add(evidence.standby_late_packets, Ordering::Relaxed);
+        }
+        s.audio_evidence.record_decode(s.start, evidence);
+        let lost = opus.take_lost_packets();
+        if lost != 0 {
+            s.lost.fetch_add(lost, Ordering::Relaxed);
+        }
+        if opus.feedback_due(now) {
+            let loss = {
+                // A route reset cannot invalidate the published repair between
+                // checking its epoch and granting the decoder margin.
+                let _publication = s.playback_publication.lock().unwrap();
+                opus.feedback_for_route(now, s.playout.recovery_epoch())
+            };
+            let sample = opus.quality_sample(now);
+            let report_quality = self.quality.sample(sample, opus.quality_pending());
+            if report_quality {
+                if let Some((rate, observed)) = self.quality.value.zip(opus.quality_observed_at()) {
+                    s.audio_evidence.rx_quality.record(
+                        observed.saturating_duration_since(s.start).as_millis() as u64,
+                        u32::from(rate),
+                    );
+                } else {
+                    s.audio_evidence.rx_quality.clear();
+                }
+                let report = quality::pack_report(s.elapsed_micros() / 1000, self.quality.value);
+                s.local_quality_report.store(report, Ordering::Relaxed);
+            }
+            if loss.is_some() || report_quality {
+                let loss = loss.unwrap_or(quality::UNAVAILABLE).to_le_bytes();
+                let error = self.quality.encoded(report_quality).to_le_bytes();
+                let payload = [loss[0], loss[1], error[0], error[1]];
+                s.send_feedback(peer.addr, payload);
+            }
+        }
+        opus.active()
+    }
+
+    fn challenge_joiner(&mut self, s: &Shared, peer: Peer) {
+        let pending_matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT);
+        if !pending_matches {
+            let Ok(challenge) = random_bytes() else {
+                return;
+            };
+            self.pending = Some(Pending {
+                peer,
+                challenge,
+                issued: Instant::now(),
+            });
+        }
+        let pending = self.pending.as_ref().unwrap();
+        let mut body = [0; 32];
+        body[..16].copy_from_slice(&peer.epoch);
+        body[16..].copy_from_slice(&pending.challenge);
+        s.send(peer.addr, Kind::Challenge, &body);
+    }
+
+    fn confirm_joiner(&mut self, s: &Shared, peer: Peer, frame: Frame<'_>) {
+        if self.pending.as_ref().is_some_and(|p| {
+            p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT && p.challenge == frame.payload
+        }) {
+            let challenge = self.pending.take().unwrap().challenge;
+            self.connect(s, peer, frame.nonce_sequence, || send_established(s, peer, challenge));
         }
     }
 
@@ -533,6 +3306,20 @@ impl Receiver {
             addr,
             epoch: frame.epoch,
         };
+
+        if frame.kind == Kind::Goodbye {
+            // An explicit close still counts after our liveness timer expires.
+            if s.last_confirmed_peer() == Some(peer)
+                && frame.nonce_sequence > self.first_counter
+                && self.replay.accept(frame.nonce_sequence)
+            {
+                let ages = s.transition_at(&self.activity, Instant::now());
+                s.remote_disconnected.store(true, Ordering::Release);
+                s.stopped.store(true, Ordering::Release);
+                s.set_peer_with_ages(None, ages);
+            }
+            return;
+        }
 
         if let Some(bound) = self.peer {
             if bound != peer {
@@ -543,26 +3330,167 @@ impl Receiver {
             {
                 return;
             }
-            self.last_seen = Instant::now();
+            self.latest_bound_counter = self.latest_bound_counter.max(frame.nonce_sequence);
+            // Renewed Hello and unverified Confirm traffic cannot extend an old link.
+            if !matches!(
+                frame.kind,
+                Kind::Hello | Kind::Challenge | Kind::Confirm | Kind::Established
+            ) {
+                self.last_seen = Instant::now();
+                self.activity.handled(frame.kind, self.last_seen);
+            }
             match frame.kind {
-                Kind::Audio => self.audio.ingest(s, frame.payload),
+                Kind::SilenceSpan => {
+                    for bytes in frame.payload.chunks_exact(silence_run::SPAN_BYTES) {
+                        if let Some(span) = silence_run::SilenceSpan::read(bytes) {
+                            self.opus.note_silence(span, Instant::now());
+                        }
+                    }
+                }
+                Kind::AfterSilence | Kind::AfterSilenceRepeat => {
+                    if let Some(next) = silence_run::FollowingAudio::read(frame.payload) {
+                        if let Some(span) = next.span {
+                            self.opus.note_silence(span, Instant::now());
+                        }
+                        self.receive_lc3(
+                            s,
+                            next.audio,
+                            next.tag,
+                            frame.kind == Kind::AfterSilenceRepeat,
+                        );
+                    }
+                }
+                Kind::Lc3Audio | Kind::Lc3Repeat => {
+                    self.receive_lc3(s, frame.payload, None, frame.kind == Kind::Lc3Repeat);
+                }
+                #[cfg(feature = "audio-latency")]
+                Kind::TaggedLc3 | Kind::TaggedLc3Repeat => {
+                    let (mark, audio) = frame.payload.split_at(latency::TAG_BYTES);
+                    self.receive_lc3(
+                        s,
+                        audio,
+                        latency::AudioTag::decode(mark),
+                        frame.kind == Kind::TaggedLc3Repeat,
+                    );
+                }
+                #[cfg(feature = "audio-latency")]
+                Kind::ClockPing => {
+                    s.send(addr, Kind::ClockPong, &s.clock_reply(frame.payload));
+                }
+                #[cfg(feature = "audio-latency")]
+                Kind::ClockPong => s.record_clock_reply(frame.payload),
+                // Audio datagrams can arrive out of order. Feedback describes the
+                // current link, so an older report must not outlive a newer one.
+                Kind::AudioFeedback if frame.nonce_sequence > self.feedback_counter => {
+                    self.feedback_counter = frame.nonce_sequence;
+                    Self::record_feedback(s, frame.payload);
+                    #[cfg(feature = "audio-latency")]
+                    s.latency.clear_peer_receipt();
+                }
+                #[cfg(feature = "audio-latency")]
+                Kind::TimedFeedback if frame.nonce_sequence > self.feedback_counter => {
+                    self.feedback_counter = frame.nonce_sequence;
+                    Self::record_feedback(s, &frame.payload[..4]);
+                    let _ = s
+                        .latency
+                        .record_receipt(&frame.payload[4..], s.timing_now());
+                }
                 Kind::Ping => {
-                    s.send(addr, Kind::Pong, frame.payload);
+                    let (stamp, suffix) = frame.payload.split_at(8);
+                    let capabilities = u64::from_le_bytes(stamp.try_into().unwrap());
+                    if capabilities & PING_CODEC_PROFILES != 0 && s.preferences.advertise_profiles(frame.epoch, Instant::now()) {
+                        s.wake_sender();
+                    }
+                    if capabilities & PING_OPUS_DECODER != 0 {
+                        let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+                        s.peer_opus_generation.store(generation, Ordering::Release);
+                    }
+                    #[cfg(feature = "audio-latency")]
+                    let mut timed_reply = [0; 32];
+                    #[cfg(feature = "audio-latency")]
+                    let stamp = if frame.payload.len() == silence_run::TIMED_PING_SPAN_BYTES {
+                        let clock = &suffix[silence_run::SPAN_BYTES..];
+                        timed_reply[..8].copy_from_slice(stamp);
+                        timed_reply[8..].copy_from_slice(&s.clock_reply(clock));
+                        &timed_reply
+                    } else {
+                        stamp
+                    };
+                    s.send(addr, Kind::Pong, stamp);
+                    if let Some(span) = suffix
+                        .get(..silence_run::SPAN_BYTES)
+                        .and_then(silence_run::SilenceSpan::read)
+                    {
+                        let now = Instant::now();
+                        self.activity.handled(Kind::SilenceSpan, now);
+                        self.opus.note_silence(span, now);
+                    }
                 }
                 Kind::Pong => {
-                    let sent_at = u64::from_le_bytes(frame.payload.try_into().unwrap());
-                    if let Some(rtt) = s
-                        .elapsed_micros()
+                    let received_us = s.elapsed_micros();
+                    #[cfg(feature = "audio-latency")]
+                    if frame.payload.len() == 32 {
+                        s.record_clock_reply(&frame.payload[8..]);
+                    }
+                    let sent_at = u64::from_le_bytes(frame.payload[..8].try_into().unwrap())
+                        & !(PING_OPUS_DECODER | PING_CODEC_PROFILES);
+                    if let Some(rtt) = received_us
                         .checked_sub(sent_at)
                         .filter(|t| *t < 3_000_000)
                     {
                         s.rtt_micros.store(rtt + 1, Ordering::Relaxed);
+                        s.rtt_observed_ms
+                            .store(1 + received_us / 1000, Ordering::Release);
+                        let sent = s.start + Duration::from_micros(sent_at);
+                        let observed = sent + Duration::from_micros(rtt);
+                        let peer_error = quality::read_report(
+                            (sent_at + rtt) / 1000,
+                            s.peer_quality_report.load(Ordering::Relaxed),
+                        );
+                        if s.media.observe_link(sent, observed, peer_error) {
+                            s.wake_sender();
+                        }
                     }
                 }
                 Kind::Hello if matches!(s.mode, Mode::Host) => {
-                    if let Some(challenge) = self.accepted_challenge {
-                        send_established(s, peer, challenge);
-                    }
+                    // A one-way outage can leave us bound while the joiner has expired its
+                    // binding. Its fresh Hello needs a new challenge, not an old confirmation.
+                    self.challenge_joiner(s, peer);
+                }
+                Kind::Confirm if matches!(s.mode, Mode::Host) => {
+                    self.confirm_joiner(s, peer, frame);
+                }
+                Kind::MediaSnapshot
+                | Kind::Artwork
+                | Kind::ArtworkReceipt
+                | Kind::ArtworkCapability
+                | Kind::MediaItemState
+                | Kind::MediaItemSnapshot
+                | Kind::MediaItemCapability
+                | Kind::MediaStateCapability
+                | Kind::MediaSnapshotState
+                | Kind::MediaSnapshotArtist
+                | Kind::MediaSnapshotReceipt
+                | Kind::MediaCommand
+                | Kind::MediaAck
+                    if s.media.receive(frame.kind, frame.payload) =>
+                {
+                    s.wake_sender()
+                }
+                Kind::AudioPreferences | Kind::AudioPreferencesAck
+                    if s.preferences.receive(
+                        frame.epoch,
+                        frame.kind,
+                        frame.payload,
+                        Instant::now(),
+                    ) =>
+                {
+                    s.wake_sender()
+                }
+                Kind::AudioRouteRequest | Kind::AudioRouteAck
+                    if s.routes.receive(frame.epoch, frame.kind, frame.payload, Instant::now()) =>
+                {
+                    s.wake_sender()
                 }
                 _ => {}
             }
@@ -572,37 +3500,11 @@ impl Receiver {
 
         match (s.mode, frame.kind) {
             (Mode::Host, Kind::Hello) => {
-                let pending_matches = self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT);
-                if !pending_matches {
-                    let Ok(challenge) = random_bytes() else {
-                        return;
-                    };
-                    self.pending = Some(Pending {
-                        peer,
-                        challenge,
-                        issued: Instant::now(),
-                    });
-                }
-                let pending = self.pending.as_ref().unwrap();
-                let mut body = [0; 32];
-                body[..16].copy_from_slice(&peer.epoch);
-                body[16..].copy_from_slice(&pending.challenge);
-                s.send(addr, Kind::Challenge, &body);
+                self.challenge_joiner(s, peer);
+                self.observe_pending_recovery(s, peer, frame.nonce_sequence);
             }
-            (Mode::Host, Kind::Confirm)
-                if self.pending.as_ref().is_some_and(|p| {
-                    p.peer == peer
-                        && p.issued.elapsed() < CHALLENGE_TIMEOUT
-                        && p.challenge == frame.payload
-                }) =>
-            {
-                let challenge = self.pending.take().unwrap().challenge;
-                send_established(s, peer, challenge);
-                self.connect(s, peer, frame.nonce_sequence, challenge);
-            }
+            (Mode::Host, Kind::Confirm) => self.confirm_joiner(s, peer, frame),
+            (Mode::Host, Kind::Ping) => self.observe_returning_pings(s, peer, frame.nonce_sequence),
             (Mode::Join(expected), Kind::Challenge)
                 if addr == expected && frame.payload[..16] == s.wire.epoch =>
             {
@@ -613,6 +3515,7 @@ impl Receiver {
                     issued: Instant::now(),
                 });
                 s.send(addr, Kind::Confirm, &challenge);
+                self.observe_pending_recovery(s, peer, frame.nonce_sequence);
             }
             (Mode::Join(expected), Kind::Established)
                 if addr == expected
@@ -623,8 +3526,8 @@ impl Receiver {
                             && p.challenge == frame.payload[16..]
                     }) =>
             {
-                let challenge = self.pending.take().unwrap().challenge;
-                self.connect(s, peer, frame.nonce_sequence, challenge);
+                self.pending = None;
+                self.connect(s, peer, frame.nonce_sequence, || {});
             }
             _ => {}
         }
@@ -638,146 +3541,164 @@ fn send_established(s: &Shared, peer: Peer, challenge: [u8; 16]) {
     s.send(peer.addr, Kind::Established, &body);
 }
 
-fn receive(s: &Shared) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveWait {
+    Repoll,
+    Read(Duration),
+    Until(Instant),
+}
+
+fn decode_read_wait(wake: Option<Instant>, scheduled: Instant, now: Instant) -> ReceiveWait {
+    let Some(cutoff) = wake else {
+        return ReceiveWait::Read(IDLE_RECEIVE_WAIT);
+    };
+    // An already-due action had its turn. Read once before another bounded
+    // decode pass; a stale wake must not cause an immediate polling loop.
+    if cutoff <= scheduled {
+        return ReceiveWait::Read(ACTIVE_RECEIVE_WAIT);
+    }
+    if cutoff <= now {
+        return ReceiveWait::Repoll;
+    }
+    ReceiveWait::Until(cutoff.min(now + ACTIVE_RECEIVE_WAIT))
+}
+
+#[test]
+fn protection_read_wait_ends_at_the_original_cutoff() {
+    let start = Instant::now();
+    let cutoff = start + ACTIVE_RECEIVE_WAIT;
+    let last_tick = Duration::from_micros(250);
+    assert_eq!(
+        decode_read_wait(Some(cutoff), start, start),
+        ReceiveWait::Until(cutoff)
+    );
+    assert_eq!(
+        decode_read_wait(Some(cutoff), start, cutoff - last_tick),
+        ReceiveWait::Until(cutoff)
+    );
+    assert_eq!(
+        decode_read_wait(Some(cutoff), start, cutoff),
+        ReceiveWait::Repoll
+    );
+    assert_eq!(
+        decode_read_wait(Some(cutoff), start, cutoff + last_tick),
+        ReceiveWait::Repoll
+    );
+}
+
+fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
     let mut receiver = Receiver {
+        activity: ReceiveActivity::default(),
         peer: None,
         pending: None,
         last_seen: Instant::now(),
         replay: ReplayWindow::default(),
         first_counter: 0,
-        accepted_challenge: None,
-        audio: ReorderBuffer::default(),
+        latest_bound_counter: 0,
+        expired_peer: None,
+        feedback_counter: 0,
+        opus: codec::Playback::new(decoder, Instant::now()),
+        quality: quality::QualitySample::default(),
     };
     // Leave headroom so a truncated oversized datagram is never accepted as a valid frame.
-    let mut packet = [0; MAX_FRAME + 1];
+    let mut packet = [0; wire::MAX_WIRE_FRAME + 1];
+    let mut read_timeout = IDLE_RECEIVE_WAIT;
+    let mut previous_active = None;
     while !s.stopped.load(Ordering::Acquire) {
-        receiver.expire(s);
-        match s.socket.recv_from(&mut packet) {
-            Ok((len, addr)) => {
-                if receiver.peer.is_some_and(|p| p.addr != addr)
-                    || matches!(s.mode, Mode::Join(expected) if addr != expected)
-                {
-                    continue;
-                }
-                if let Some(frame) = s.wire.open(&mut packet[..len]) {
-                    receiver.handle(s, addr, frame);
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+        let started = Instant::now();
+        receiver.activity.step(started);
+        s.audio_evidence
+            .record_receive_interval(previous_active.take(), started);
+        if receiver.expiry_due(started) {
+            // A delayed local worker can resume with valid traffic already queued.
+            // Look past a bounded prefix of ordinary duplicates before resetting it.
+            receiver.check_liveness(
+                s,
+                started,
+                |receiver| receiver.read_datagram(s, &mut packet, true),
+                Instant::now,
+            );
+            continue;
         }
-    }
-}
-
-struct Block {
-    sequence: u64,
-    samples: [i16; PACKET_SAMPLES],
-}
-
-struct ReorderBuffer {
-    slots: [Option<Block>; REORDER_SLOTS],
-    next: Option<u64>,
-    latest: u64,
-    last_frame: [i16; CHANNELS],
-}
-
-impl Default for ReorderBuffer {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| None),
-            next: None,
-            latest: 0,
-            last_frame: [0; CHANNELS],
-        }
-    }
-}
-
-impl ReorderBuffer {
-    fn ingest(&mut self, shared: &Shared, body: &[u8]) {
-        let sequence = u64::from_le_bytes(body[..8].try_into().unwrap());
-        let next = *self.next.get_or_insert(sequence);
-        if sequence < next {
-            shared.late.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if sequence - next >= REORDER_SLOTS as u64 {
-            shared.lost.fetch_add(sequence - next, Ordering::Relaxed);
-            *self = Self::default();
-            self.next = Some(sequence);
-        }
-
-        let slot = &mut self.slots[sequence as usize % REORDER_SLOTS];
-        if slot
-            .as_ref()
-            .is_some_and(|block| block.sequence == sequence)
-        {
-            return;
-        }
-        let mut samples = [0; PACKET_SAMPLES];
-        for (out, bytes) in samples.iter_mut().zip(body[8..].as_chunks::<2>().0) {
-            *out = i16::from_le_bytes(*bytes);
-        }
-        *slot = Some(Block { sequence, samples });
-        self.latest = self.latest.max(sequence);
-        shared.received.fetch_add(1, Ordering::Relaxed);
-        self.drain(shared);
-    }
-
-    fn drain(&mut self, shared: &Shared) {
-        let mut sequence = self.next.unwrap();
-        loop {
-            let slot = &mut self.slots[sequence as usize % REORDER_SLOTS];
-            if slot
-                .as_ref()
-                .is_some_and(|block| block.sequence == sequence)
-            {
-                let block = slot.take().unwrap();
-                self.last_frame
-                    .copy_from_slice(&block.samples[PACKET_SAMPLES - CHANNELS..]);
-                self.enqueue(shared, &block.samples);
-            } else if self.latest.saturating_sub(sequence) >= shared.jitter_packets as u64 {
-                shared.lost.fetch_add(1, Ordering::Relaxed);
-                // A short ramp to silence avoids a discontinuity at a lost packet boundary.
-                let mut concealment = [0; PACKET_SAMPLES];
-                for (frame, frame_samples) in concealment
-                    .as_chunks_mut::<CHANNELS>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let gain = (PACKET_FRAMES - 1 - frame) as i32;
-                    for (out, previous) in frame_samples.iter_mut().zip(self.last_frame) {
-                        *out = (i32::from(previous) * gain / PACKET_FRAMES as i32) as i16;
+        #[cfg(unix)]
+        let (active, scheduled_at) = {
+            let wake = receiver.opus.ready_intake_at();
+            let scheduled = ready_audio::schedule(
+                &mut receiver,
+                wake,
+                started,
+                |receiver| receiver.take_ready_datagram(s, &mut packet),
+                Instant::now,
+                |receiver, at| {
+                    if s.stopped.load(Ordering::Acquire) || receiver.expiry_due(at) {
+                        return None;
+                    }
+                    Some((receiver.schedule_opus(s, at), at))
+                },
+            );
+            let Some(scheduled) = scheduled else { continue };
+            scheduled
+        };
+        #[cfg(not(unix))]
+        let (active, scheduled_at) = (receiver.schedule_opus(s, started), started);
+        let wake = receiver.opus.next_wake().filter(|_| active);
+        previous_active = active.then_some(started);
+        let timeout = match decode_read_wait(wake, scheduled_at, Instant::now()) {
+            ReceiveWait::Repoll => continue,
+            ReceiveWait::Read(timeout) => timeout,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ReceiveWait::Until(cutoff) => {
+                // SO_RCVTIMEO can round up to a kernel clock tick. Wait for the
+                // absolute audio cutoff or a packet, then read without waiting.
+                match decode_wake::wait_readable(&s.socket, cutoff) {
+                    Ok(true) => {
+                        receiver.take_ready_datagram(s, &mut packet);
+                    }
+                    Ok(false) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        // Clear a pending error and back off up to this cutoff.
+                        let _ = s.socket.take_error();
+                        thread::sleep(cutoff.saturating_duration_since(Instant::now()));
                     }
                 }
-                self.enqueue(shared, &concealment);
-                self.last_frame = [0; CHANNELS];
-            } else {
-                break;
+                continue;
             }
-            let Some(next) = sequence.checked_add(1) else {
-                self.next = Some(sequence);
-                return;
-            };
-            sequence = next;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            ReceiveWait::Until(cutoff) => {
+                let remaining = cutoff.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    continue;
+                }
+                remaining
+            }
+        };
+        if read_timeout != timeout && s.socket.set_read_timeout(Some(timeout)).is_ok() {
+            read_timeout = timeout;
         }
-        self.next = Some(sequence);
-    }
-
-    fn enqueue(&self, shared: &Shared, pcm: &[i16]) {
-        let inserted = shared.playback.push(pcm);
-        shared.dropped_playback.fetch_add(
-            ((pcm.len() - inserted) / CHANNELS) as u64,
-            Ordering::Relaxed,
-        );
+        if read_timeout > ACTIVE_RECEIVE_WAIT {
+            previous_active = None;
+        }
+        receiver.read_datagram(s, &mut packet, false);
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+// Read the consumer cursor first: a concurrent read then only increases free
+// space. The producer write cursor and reset floor are stable under publication.
+fn output_capacity(playback: &SampleRing, floor: usize) -> codec::OutputCapacity {
+    let (physical, route) = playback.output_depths(floor);
+    codec::OutputCapacity {
+        staging_advance: 0,
+        writable_frames: playout::BUFFER_SAMPLES.saturating_sub(physical) / CHANNELS,
+        route_frames: route.min(playout::BUFFER_SAMPLES) / CHANNELS,
+        playing_route: None,
+        callback_frames: 0,
+        stable_callback: None,
+    }
+}
+
+#[cfg(test)]
+mod output_capacity_tests;

@@ -1,0 +1,9 @@
+# Rust exports the JNI entry points by JVM class and method name.
+-keepclasseswithmembernames,includedescriptorclasses class app.smallthings.airbridge.** {
+    native <methods>;
+}
+
+# NativeBridge.stats constructs this type directly by class name and signature.
+-keep class app.smallthings.airbridge.NativeStats {
+    <init>(java.lang.String,long,long,long,long,long,long,long,long,long,float,int,boolean,boolean,boolean,java.lang.String,long[],long[],int,int,int,int,int,boolean);
+}
