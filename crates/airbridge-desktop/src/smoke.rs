@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airbridge_core::{Config, Mode, PairingKey, Session, CHANNELS, PACKET_FRAMES};
+use airbridge_core::{Config, Mode, PairingKey, Session, CHANNELS, SAMPLE_RATE};
 use zeroize::Zeroizing;
 
 pub fn run() -> io::Result<()> {
@@ -22,7 +22,6 @@ pub fn run() -> io::Result<()> {
                 bind: socket.local_addr()?,
                 mode,
                 key,
-                jitter_packets: 1,
             },
             socket,
         )
@@ -44,42 +43,59 @@ pub fn run() -> io::Result<()> {
         },
     )?;
     for (sender, receiver) in [(&host, &join), (&join, &host)] {
-        for packet in 1..=8 {
-            let pcm: [i16; PACKET_FRAMES * CHANNELS] = std::array::from_fn(|index| {
-                let frame = index as i16 / CHANNELS as i16;
-                if index % CHANNELS == 0 {
-                    1_000 * packet + frame
-                } else {
-                    -600 * packet - frame
-                }
-            });
+        let frames = SAMPLE_RATE as usize / 100;
+        let tone = |index: usize, hz: f64| {
+            std::f64::consts::TAU * hz * index as f64 / f64::from(SAMPLE_RATE)
+        };
+        let frequencies = [600.0, 1200.0];
+        let pcm: Vec<_> = (0..frames)
+            .flat_map(|i| frequencies.map(|hz| (tone(i, hz).sin() * 12000.0) as i16))
+            .collect();
+        for count in 1..=2 {
             if sender.push_capture(&pcm) != pcm.len() {
-                return Err(io::Error::other(
-                    "The loopback sender did not accept the entire PCM packet.",
-                ));
+                return Err(io::Error::other("Loopback capture queue was full."));
             }
             wait_for(
-                Duration::from_millis(500),
-                "Receiving a loopback PCM packet timed out.",
-                || receiver.stats().queued_frames >= PACKET_FRAMES,
+                Duration::from_secs(1),
+                "Receiving loopback LC3 timed out.",
+                || receiver.stats().received_packets >= count,
             )?;
-            let mut received = [0; PACKET_FRAMES * CHANNELS];
-            if receiver.pull_playback(&mut received) != pcm.len() || received != pcm {
+        }
+        wait_for(
+            Duration::from_secs(1),
+            "Decoding loopback LC3 timed out.",
+            || receiver.stats().queued_frames >= 2 * frames,
+        )?;
+        let mut received = vec![0; pcm.len() * 2];
+        if receiver.pull_playback(&mut received) != received.len() {
+            return Err(io::Error::other("Decoded loopback audio was incomplete."));
+        }
+        for channel in 0..CHANNELS {
+            let power = |hz| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, frame) in received[pcm.len()..]
+                    .as_chunks::<CHANNELS>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let phase = tone(i, hz);
+                    re += f64::from(frame[channel]) * phase.cos();
+                    im += f64::from(frame[channel]) * phase.sin();
+                }
+                re * re + im * im
+            };
+            let expected = power(frequencies[channel]);
+            if expected < 1e9 || expected < 4.0 * power(frequencies[1 - channel]) {
                 return Err(io::Error::other(
-                    "Loopback PCM differed from the sent samples.",
+                    "Decoded stereo channel lost its test tone.",
                 ));
             }
-        }
-        let stats = receiver.stats();
-        if stats.received_packets != 8 || stats.lost_packets != 0 || stats.late_packets != 0 {
-            return Err(io::Error::other(
-                "Loopback packet counters did not match the transfer.",
-            ));
         }
     }
     drop(join);
     drop(host);
-    println!("VOW smoke passed. Paired over loopback and verified 16 stereo PCM packets across both directions.");
+    println!("VOW smoke passed. Paired over loopback and verified stereo LC3 audio across both directions.");
     Ok(())
 }
 

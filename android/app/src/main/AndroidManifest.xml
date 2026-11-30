@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -14,6 +15,7 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
+        android:name=".VowApplication"
         android:allowAudioPlaybackCapture="false"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -29,6 +31,20 @@
         <service
             android:name=".BridgeService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice|mediaPlayback|mediaProjection|microphone" />
+        <service
+            android:name=".MediaAccessListener"
+            android:exported="false"
+            android:label="@string/media_access_service"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+            <!-- VOW uses the media access grant without consuming notification callbacks. -->
+            <meta-data android:name="android.service.notification.default_autobind_listenerservice" android:value="false" />
+            <meta-data android:name="android.service.notification.default_filter_types" android:value="" />
+            <meta-data android:name="android.service.notification.disabled_filter_types" android:value="ongoing|conversations|alerting|silent" />
+        </service>
     </application>
 </manifest>

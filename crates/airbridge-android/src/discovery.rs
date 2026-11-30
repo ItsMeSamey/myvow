@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::UdpSocket;
+use std::path::Path;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use airbridge_core::discovery::{Device, Discovery, DiscoveryConfig, Event, Offer};
+use airbridge_core::discovery::{Device, DeviceKind, Discovery, DiscoveryConfig, Event, Offer};
 use airbridge_core::Config;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring, JNI_FALSE};
@@ -73,6 +74,14 @@ fn string_array(env: &mut JNIEnv<'_>, fields: &[String]) -> Result<jobjectArray,
     Ok(array.into_raw())
 }
 
+fn device_array(env: &mut JNIEnv<'_>, devices: Vec<Device>) -> Result<jobjectArray, BridgeError> {
+    let fields: Vec<_> = devices
+        .into_iter()
+        .flat_map(|Device { id, name, kind }| [id, name, kind.as_str().into()])
+        .collect();
+    string_array(env, &fields)
+}
+
 pub(super) fn take_reservation(token: &str) -> Option<(Config, UdpSocket)> {
     registry()
         .reservations
@@ -103,6 +112,7 @@ fn event_fields(
     kind: &str,
     id: String,
     device: Device,
+    flags: String,
     token: String,
     detail: String,
 ) -> [String; 8] {
@@ -111,8 +121,8 @@ fn event_fields(
         id,
         device.id,
         device.name,
-        String::new(),
-        String::new(),
+        device.kind.as_str().into(),
+        flags,
         token,
         detail,
     ]
@@ -125,14 +135,21 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_start(
     name: JString<'_>,
     port: jint,
     prefer_host: jboolean,
+    pairing_directory: JString<'_>,
 ) -> jlong {
     jni_call(env, 0, |env| {
         let name = String::from(env.get_string(&name)?);
-        let discovery = Discovery::start(DiscoveryConfig {
-            name,
-            audio_port: audio_port(port)?,
-            prefer_host: prefer_host != JNI_FALSE,
-        })
+        let pairing_directory = String::from(env.get_string(&pairing_directory)?);
+        let discovery = Discovery::start_remembering(
+            DiscoveryConfig {
+                name,
+                audio_port: audio_port(port)?,
+                prefer_host: prefer_host != JNI_FALSE,
+            },
+            DeviceKind::Android,
+            0,
+            Path::new(&pairing_directory),
+        )
         .map_err(discovery_error)?;
         let mut registry = registry();
         let handle = registry
@@ -142,6 +159,43 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_start(
         registry.last_handle = handle;
         registry.active.insert(handle, discovery);
         Ok(handle)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_localId(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    jni_call(env, ptr::null_mut(), |env| {
+        let id = with_discovery(handle, |discovery| Ok(discovery.local_id().to_owned()))?;
+        Ok(env.new_string(id)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_setChangeListener(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    listener: JObject<'_>,
+) {
+    jni_call(env, (), |env| {
+        let vm = env.get_java_vm()?;
+        let listener = env.new_global_ref(listener)?;
+        with_discovery(handle, |discovery| {
+            discovery
+                .set_change_listener(move || {
+                    if let Ok(mut env) = vm.attach_current_thread_as_daemon() {
+                        if env.call_method(&listener, "run", "()V", &[]).is_err() {
+                            // The periodic poll still drains queued work after a failed wakeup.
+                            let _ = env.exception_clear();
+                        }
+                    }
+                })
+                .map_err(discovery_error)
+        })
     })
 }
 
@@ -161,6 +215,19 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_setPort(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_refresh(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    jni_call(env, (), |_| {
+        with_discovery(handle, |discovery| {
+            discovery.refresh().map_err(discovery_error)
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_devices(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -168,11 +235,19 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_devices(
 ) -> jobjectArray {
     jni_call(env, ptr::null_mut(), |env| {
         let devices = with_discovery(handle, |discovery| Ok(discovery.devices()))?;
-        let fields: Vec<_> = devices
-            .into_iter()
-            .flat_map(|Device { id, name }| [id, name])
-            .collect();
-        string_array(env, &fields)
+        device_array(env, devices)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_knownDevices(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jobjectArray {
+    jni_call(env, ptr::null_mut(), |env| {
+        let devices = with_discovery(handle, |discovery| Ok(discovery.known_devices()))?;
+        device_array(env, devices)
     })
 }
 
@@ -189,6 +264,52 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_offer(
             discovery.offer(&device_id).map_err(discovery_error)
         })?;
         Ok(env.new_string(offer_id)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_reconnect(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    device_id: JString<'_>,
+) -> jstring {
+    jni_call(env, ptr::null_mut(), |env| {
+        let device_id = String::from(env.get_string(&device_id)?);
+        let offer_id = with_discovery(handle, |discovery| {
+            discovery.reconnect(&device_id).map_err(discovery_error)
+        })?;
+        Ok(env.new_string(offer_id)?.into_raw())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_isRemembered(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    device_id: JString<'_>,
+) -> jboolean {
+    jni_call(env, JNI_FALSE, |env| {
+        let device_id = String::from(env.get_string(&device_id)?);
+        with_discovery(handle, |discovery| {
+            Ok(u8::from(discovery.is_remembered(&device_id)))
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_forgetDevice(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    device_id: JString<'_>,
+) {
+    jni_call(env, (), |env| {
+        let device_id = String::from(env.get_string(&device_id)?);
+        with_discovery(handle, |discovery| {
+            discovery.forget(&device_id).map_err(discovery_error)
+        })
     })
 }
 
@@ -227,6 +348,16 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_decline(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_busy(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    offer_id: JString<'_>,
+) {
+    respond(env, handle, offer_id, Discovery::busy)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_cancel(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -258,8 +389,21 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_poll(
             .into_iter()
             .flat_map(|event| {
                 let (kind, id, device, token, detail) = match event {
-                    Event::Incoming(Offer { id, device }) => {
-                        ("incoming", id, device, String::new(), String::new())
+                    Event::Incoming(Offer {
+                        id,
+                        device,
+                        remembered,
+                        recovering,
+                    }) => {
+                        let flags = u8::from(remembered) | (u8::from(recovering) << 1);
+                        return event_fields(
+                            "incoming",
+                            id,
+                            device,
+                            flags.to_string(),
+                            String::new(),
+                            String::new(),
+                        );
                     }
                     Event::Connected {
                         id,
@@ -304,7 +448,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_poll(
                         message,
                     } => ("failed", id, device, String::new(), message),
                 };
-                event_fields(kind, id, device, token, detail)
+                event_fields(kind, id, device, String::new(), token, detail)
             })
             .collect();
         let array = string_array(env, &fields)?;
