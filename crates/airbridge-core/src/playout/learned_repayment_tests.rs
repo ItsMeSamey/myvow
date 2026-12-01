@@ -281,3 +281,23 @@ fn progressive_partial_exhaustion_retires_old_timeline_before_immediate_refill()
     assert_eq!(playout.learned_repayment_research_state(), (0, 0, 0));
     assert_eq!(playout.learned_repayment_exhaustion_state(), (0, DEBT));
 }
+
+#[test]
+fn settled_progressive_episode_does_not_change_a_later_trim_receipt() {
+    let playout = Playout::new();
+    let route = playout.recovery_epoch();
+    let lane = &playout.learned_repayment;
+    assert!(playout.add_split_recovery_frames_for(route, 2, 2));
+    lane.route.store(route, Ordering::Relaxed);
+    lane.authorized.store(true, Ordering::Relaxed);
+    lane.book(2 * RESAMPLE_UNIT);
+    playout.settle_learned_repayment(playout.recovery.load(Ordering::Acquire));
+    assert_eq!(playout.learned_repayment_research_state(), (0, 0, 2));
+    assert!(!lane.authorized.load(Ordering::Relaxed));
+
+    assert!(playout.add_split_recovery_frames_for(route, 4, 4));
+    let receipt = playout.recovery.load(Ordering::Acquire);
+    assert!(playout.add_split_recovery_frames_for(route, 3, 0));
+    playout.retire_playout_timeline(receipt, 20);
+    assert_eq!(playout.recovery_frames(), 7);
+}

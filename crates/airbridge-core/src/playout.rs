@@ -721,7 +721,11 @@ impl Playout {
     fn retire_playout_timeline(&self, receipt: u64, removed: usize) {
         let lane = &self.learned_repayment;
         let route = receipt & !ROUTE_STATE_MASK;
-        if !lane.enabled() || lane.route.load(Ordering::Relaxed) != route {
+        let owns_timeline = lane.route.load(Ordering::Relaxed) == route
+            && (lane.authorized.load(Ordering::Relaxed)
+                || lane.fraction.load(Ordering::Relaxed) != 0
+                || lane.unpaid() != 0);
+        if !lane.enabled() || !owns_timeline {
             self.spend_recovery(receipt, removed.min(RecoveryDebt::unpack(receipt).total()));
             return;
         }
