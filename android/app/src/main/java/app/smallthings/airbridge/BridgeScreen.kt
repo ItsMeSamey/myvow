@@ -21,7 +21,6 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -466,9 +465,7 @@ internal class BridgeScreen(
         addRow(playbackBoostRow, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
         addRow(playbackPriority.row, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
     }
-    private val timingStatus = TextView(activity).apply {
-        setTextColor(colors.muted)
-        textSize = 16f
+    private val timingStatus = widgets.text(secondary = true, role = TextRole.BODY_MEDIUM).apply {
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
     private var presentedTiming: ReceiveTimingPresentation? = null
@@ -538,11 +535,8 @@ internal class BridgeScreen(
         val label = activity.getString(
             if (timing.canStop) R.string.receive_timing_stop else R.string.receive_timing_collect
         )
-        if (startTiming.text.toString() != label) startTiming.text = label
-        startTiming.isEnabled = status == ReceiveDiagnosticStatus.AVAILABLE || timing.canStop
-        saveTiming.isEnabled = timing.canSave
-        startTiming.alpha = if (startTiming.isEnabled) 1f else 0.5f
-        saveTiming.alpha = if (saveTiming.isEnabled) 1f else 0.5f
+        widgets.bindButton(startTiming, status == ReceiveDiagnosticStatus.AVAILABLE || timing.canStop, label = label)
+        widgets.bindButton(saveTiming, timing.canSave)
     }
 
     private var mediaPermissionDialog: VowPermissionReview? = null
@@ -575,7 +569,7 @@ internal class BridgeScreen(
     private val toolbar = VowTopBar(
         activity, environment.theme, root, identity, activity.getString(R.string.about_title, appName),
         activity.getString(R.string.permissions_title), activity.getString(R.string.connections_title),
-        activity.getColor(R.color.permission_attention), ::openAbout, ::openPermissions, ::openConnections,
+        ::openAbout, ::openPermissions, ::openConnections,
     )
     private val connectionsToolbar = ReverbTopBar(activity, environment.theme, root)
     private val backAction = ReverbTopBarActionContent(ReverbIcon.Back, "Back", { closePage() })
@@ -692,9 +686,7 @@ internal class BridgeScreen(
             statusBarProtection = ReverbDesign.statusBarProtection(activity, environment.theme),
             entryEdge = NativeDialogEdge.TOP,
         )
-        val status = TextView(activity).apply {
-            setTextColor(colors.ink)
-            textSize = 16f
+        val status = widgets.text().apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         fun refreshArtworkStatus() {
@@ -754,13 +746,8 @@ internal class BridgeScreen(
         }
     }
 
-    private fun sheetButton(label: Int, action: () -> Unit) = Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
-        text = activity.getString(label)
-        setAllCaps(false)
-        setTextColor(colors.ink)
-        minHeight = dp(48)
+    private fun sheetButton(label: Int, action: () -> Unit) = widgets.button(activity.getString(label), action = action).apply {
         filterTouchesWhenObscured = true
-        setOnClickListener { action() }
     }
 
     private fun closeAbout() {
@@ -2241,6 +2228,8 @@ internal class BridgeScreen(
         receiveToggle.close()
         permissionNotice.close()
         toolbar.cancelInput()
+        startTiming.close()
+        saveTiming.close()
         homeCancelRequest.close()
         accept.close()
         decline.close()
