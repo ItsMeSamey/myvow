@@ -228,6 +228,7 @@ struct RegisteredPlayer {
     position_observed_at: Instant,
     state: MediaPlayer,
     track: Option<String>,
+    item: Option<PublishedItem>,
     seekable_track: Option<SeekableTrack>,
     source_artwork: Option<Arc<ArtworkTrack>>,
     has_track_list: bool,
@@ -284,10 +285,31 @@ struct Players {
     artwork_diagnostics: Acquisition,
     last_id: u32,
     last_seek_token: u32,
+    last_item_serial: u64,
     resume_at: usize,
     list_retry: QueryRetry,
     owner_retries: HashMap<String, QueryRetry>,
     active: Vec<RegisteredPlayer>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ItemIdentity {
+    path: Option<String>,
+    title: Option<String>,
+    artists: Value,
+    url: Option<String>,
+}
+
+#[derive(Clone)]
+struct PublishedItem {
+    identity: ItemIdentity,
+    serial: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtworkItem {
+    Identified(u64),
+    Unknown(Option<u32>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -301,7 +323,7 @@ struct ArtworkTrack {
 
 struct ArtworkPublication {
     track: Arc<ArtworkTrack>,
-    seek_token: Option<u32>,
+    item: ArtworkItem,
     source: LocalArtworkKey,
     retry_after: Option<Instant>,
     decode: Decode,
@@ -320,10 +342,10 @@ impl Players {
             let id = player.state.id;
             let track = player.source_artwork.as_ref();
             let source = acquisition.source(track.map(|track| track.uri.as_str()));
-            let seek_token = player.state.seek_token;
+            let item = player.artwork_item();
             if let Some(previous) = self.artwork.get(&id) {
                 let unchanged = track == Some(&previous.track)
-                    && seek_token == previous.seek_token
+                    && item == previous.item
                     && source.as_ref().map(LocalArtwork::key) == Some(&previous.source);
                 if unchanged {
                     if previous
@@ -341,16 +363,29 @@ impl Players {
                 }
             }
             if let (Some(track), Some(source)) = (track, source) {
-                pending.push((player, Arc::clone(track), seek_token, source));
+                pending.push((player, Arc::clone(track), item, source));
             }
         }
 
-        if link.publish_media(self.snapshot()).is_err() {
+        let items: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|player| {
+                player
+                    .item
+                    .as_ref()
+                    .map(|item| (player.state.id, item.serial))
+            })
+            .collect();
+        if link
+            .publish_media_with_items(self.snapshot(), &items)
+            .is_err()
+        {
             self.artwork_diagnostics.record(acquisition);
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(400);
-        for (player, track, seek_token, source) in pending {
+        for (player, track, item, source) in pending {
             if stopped.load(Ordering::Acquire) || link.stats().peer.is_none() {
                 break;
             }
@@ -405,7 +440,7 @@ impl Players {
                 player.state.id,
                 ArtworkPublication {
                     track,
-                    seek_token,
+                    item,
                     source,
                     retry_after,
                     decode,
@@ -577,6 +612,11 @@ impl Players {
                 }
             }
             let track = track_id(&properties);
+            let item = publish_item(
+                &mut self.last_item_serial,
+                previous.filter(|old| old.service == entry.name),
+                item_identity(&properties),
+            )?;
             let metadata = seek_track_metadata(&properties, track.as_deref());
             let mut position_observed_at = started;
             let seekable_track = if let Some(position) = position_us(&properties) {
@@ -600,7 +640,7 @@ impl Players {
             let mut track_list_checked_at = previous.and_then(|p| p.track_list_checked_at);
             let cached_fallback = || {
                 previous
-                    .filter(|old| old.track_list_checked_at.is_some())
+                    .filter(|old| old.service == entry.name && old.track_list_checked_at.is_some())
                     .and_then(|old| old.source_artwork.as_ref())
                     .filter(|art| art.as_ref() == &artwork_with_uri(&properties, &art.uri))
                     .cloned()
@@ -626,6 +666,7 @@ impl Players {
                 position_observed_at,
                 state,
                 track,
+                item,
                 seekable_track,
                 source_artwork,
                 has_track_list,
@@ -672,6 +713,14 @@ impl Players {
 }
 
 impl RegisteredPlayer {
+    fn artwork_item(&self) -> ArtworkItem {
+        self.item
+            .as_ref()
+            .map_or(ArtworkItem::Unknown(self.state.seek_token), |item| {
+                ArtworkItem::Identified(item.serial)
+            })
+    }
+
     fn withdraw_disabled(&mut self, reply: &Value) {
         let properties = &reply["data"][0];
         let disabled = |name| {
@@ -1094,12 +1143,63 @@ fn artwork_with_uri(reply: &Value, uri: &str) -> ArtworkTrack {
     let properties = &reply["data"][0];
     let metadata = &properties["Metadata"]["data"];
     ArtworkTrack {
+        // Compare observed addresses even when an invalid variant means they
+        // cannot establish continuity on the wire.
         path: track_id(reply),
         title: track_title(properties),
         artists: metadata["xesam:artist"].clone(),
         url: metadata["xesam:url"]["data"].as_str().map(str::to_owned),
         uri: uri.to_owned(),
     }
+}
+
+fn item_identity(reply: &Value) -> ItemIdentity {
+    let properties = &reply["data"][0];
+    let metadata = &properties["Metadata"]["data"];
+    let id = &metadata["mpris:trackid"];
+    let url = &metadata["xesam:url"];
+    ItemIdentity {
+        path: if id["type"] == "o" {
+            track_id(reply)
+        } else {
+            None
+        },
+        title: track_title(properties),
+        artists: metadata["xesam:artist"].clone(),
+        url: if url["type"] == "s" {
+            url["data"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        },
+    }
+}
+
+fn publish_item(
+    last: &mut u64,
+    previous: Option<&RegisteredPlayer>,
+    identity: ItemIdentity,
+) -> io::Result<Option<PublishedItem>> {
+    // A media URL can be shared by several items in a stream. Only the
+    // player's current track object can establish item continuity.
+    if identity.path.is_none() {
+        return Ok(None);
+    }
+    if let Some(item) = previous
+        .and_then(|player| player.item.as_ref())
+        .filter(|item| item.identity == identity)
+    {
+        return Ok(Some(item.clone()));
+    }
+    *last = last
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("VOW exhausted media item identifiers for this link"))?;
+    Ok(Some(PublishedItem {
+        identity,
+        serial: *last,
+    }))
 }
 
 fn player_state(reply: &Value, service: &str) -> Option<MediaPlayer> {
@@ -1339,6 +1439,7 @@ mod tests {
             state,
             seekable_track: seekable_track(reply, track.as_deref()),
             source_artwork: None,
+            item: None,
             has_track_list: false,
             root_checked_at: observed_at,
             track_list_checked_at: None,
@@ -1991,6 +2092,117 @@ mod tests {
         assert_eq!(
             seek_token(&mut token, Some(&cached), timeline.as_ref()),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn identified_artwork_survives_seek_flaps_but_rotates_for_a_different_path() {
+        let mut reply = seekable_reply();
+        reply["data"][0]["Metadata"]["data"]["mpris:artUrl"] =
+            json!({"type": "s", "data": "file:///tmp/generated-cover.png"});
+        let old = registration(&reply, 7);
+        let mut players = Players {
+            active: vec![old.clone()],
+            last_seek_token: 7,
+            ..Players::default()
+        };
+        let cache = Mutex::new(players.active.clone());
+        let stopped = AtomicBool::new(false);
+        let scan = |players: &mut Players, reply: &Value| {
+            players
+                .discover(
+                    &stopped,
+                    &cache,
+                    |_| {
+                        Ok(vec![BusEntry {
+                            name: old.service.clone(),
+                            connection: Some(old.owner.clone()),
+                        }])
+                    },
+                    |_, _| Ok(reply.clone()),
+                )
+                .unwrap();
+        };
+        scan(&mut players, &reply);
+        let first = players.active[0].clone();
+        assert!(first.artwork_item() == ArtworkItem::Identified(1));
+        reply["data"][0]["CanSeek"]["data"] = json!(false);
+        scan(&mut players, &reply);
+        assert_eq!(players.active[0].state.seek_token, None);
+        assert!(players.active[0].artwork_item() == first.artwork_item());
+        reply["data"][0]["CanSeek"]["data"] = json!(true);
+        reply["data"][0]["Position"]["data"] = json!(22_000_000);
+        scan(&mut players, &reply);
+        assert_eq!(players.active[0].state.seek_token, Some(8));
+        assert!(players.active[0].artwork_item() == first.artwork_item());
+        assert!(players.active[0].source_artwork == first.source_artwork);
+
+        // GetAll still identifies the track but stops providing Position.
+        // Let the actual observation grace expire without waiting on wall time.
+        reply["data"][0].as_object_mut().unwrap().remove("Position");
+        players.active[0].position_observed_at = Instant::now() - OBSERVATION_GRACE;
+        scan(&mut players, &reply);
+        assert!(players.active[0].state.position_ms.is_none());
+        assert!(players.active[0].state.seek_token.is_none());
+        assert!(players.active[0].artwork_item() == first.artwork_item());
+        reply["data"][0]["Position"] = json!({"type":"x", "data":23_000_000});
+        scan(&mut players, &reply);
+        assert_eq!(players.active[0].state.seek_token, Some(9));
+        assert!(players.active[0].artwork_item() == first.artwork_item());
+        assert!(players.active[0].source_artwork == first.source_artwork);
+
+        // Matching display labels and even the same artwork URL do not
+        // identify the next item when its MPRIS track object changed.
+        reply["data"][0]["Metadata"]["data"]["mpris:trackid"]["data"] = json!("/example/track/2");
+        scan(&mut players, &reply);
+        assert_eq!(players.active[0].state.id, first.state.id);
+        assert_eq!(players.active[0].state.title, first.state.title);
+        assert!(players.active[0].artwork_item() == ArtworkItem::Identified(2));
+        assert!(players.active[0].source_artwork != first.source_artwork);
+    }
+
+    #[test]
+    fn item_identity_requires_a_real_typed_track_path() {
+        let mut reply = seekable_reply();
+        let mut previous = registration(&reply, 7);
+        assert!(previous.artwork_item() == ArtworkItem::Unknown(Some(7)));
+        let mut last = 0;
+        let metadata = &mut reply["data"][0]["Metadata"]["data"];
+        metadata["mpris:trackid"]["type"] = json!("s");
+        metadata["xesam:url"] = json!({"type": "s", "data": "file:///tmp/generated-stream"});
+        assert!(
+            publish_item(&mut last, Some(&previous), item_identity(&reply))
+                .unwrap()
+                .is_none()
+        );
+        let untyped = artwork_with_uri(&reply, "file:///tmp/generated-cover.png");
+        reply["data"][0]["Metadata"]["data"]["mpris:trackid"]["data"] = json!("/example/track/2");
+        assert!(artwork_with_uri(&reply, &untyped.uri) != untyped);
+        assert!(
+            publish_item(&mut last, Some(&previous), item_identity(&reply))
+                .unwrap()
+                .is_none()
+        );
+
+        reply["data"][0]["Metadata"]["data"]["mpris:trackid"] =
+            json!({"type": "o", "data": NO_TRACK});
+        assert!(
+            publish_item(&mut last, Some(&previous), item_identity(&reply))
+                .unwrap()
+                .is_none()
+        );
+
+        reply["data"][0]["Metadata"]["data"]["mpris:trackid"] =
+            json!({"type": "o", "data": "/example/track/1"});
+        previous.item = publish_item(&mut last, Some(&previous), item_identity(&reply)).unwrap();
+        assert!(previous.artwork_item() == ArtworkItem::Identified(1));
+        reply["data"][0]["Metadata"]["data"]["mpris:trackid"]["data"] = json!("/example/track/2");
+        assert_eq!(
+            publish_item(&mut last, Some(&previous), item_identity(&reply))
+                .unwrap()
+                .unwrap()
+                .serial,
+            2
         );
     }
 
