@@ -291,15 +291,23 @@ fn settled_progressive_episode_does_not_change_a_later_trim_receipt() {
     lane.route.store(route, Ordering::Relaxed);
     lane.authorized.store(true, Ordering::Relaxed);
     lane.book(2 * RESAMPLE_UNIT);
+    assert!(lane.owns_timeline(route));
     playout.settle_learned_repayment(playout.recovery.load(Ordering::Acquire));
     assert_eq!(playout.learned_repayment_research_state(), (0, 0, 2));
-    assert!(!lane.authorized.load(Ordering::Relaxed));
+    assert!(!lane.owns_timeline(route));
 
-    assert!(playout.add_split_recovery_frames_for(route, 4, 4));
-    let receipt = playout.recovery.load(Ordering::Acquire);
-    assert!(playout.add_split_recovery_frames_for(route, 3, 0));
-    playout.retire_playout_timeline(receipt, 20);
-    assert_eq!(playout.recovery_frames(), 7);
+    let legacy = Playout::new();
+    legacy.disable_learned_repayment_for_test();
+    for candidate in [&playout, &legacy] {
+        assert!(candidate.add_split_recovery_frames_for(route, 4, 4));
+        let receipt = candidate.recovery.load(Ordering::Acquire);
+        // The physical trim precedes a producer deposit of ordinary debt.
+        // It can spend the old learned allowance, leaving the new debt.
+        assert!(candidate.add_split_recovery_frames_for(route, 3, 0));
+        candidate.retire_playout_timeline(receipt, 20);
+        let debt = RecoveryDebt::unpack(candidate.recovery.load(Ordering::Acquire));
+        assert_eq!((debt.ordinary, debt.learned), (3, 0));
+    }
 }
 
 #[cfg(feature = "audio-latency")]

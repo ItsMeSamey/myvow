@@ -79,6 +79,13 @@ impl LearnedRepayment {
         { true }
     }
 
+    fn owns_timeline(&self, route: u64) -> bool {
+        self.route.load(Ordering::Relaxed) == route
+            && (self.authorized.load(Ordering::Relaxed)
+                || self.fraction.load(Ordering::Relaxed) != 0
+                || self.unpaid() != 0)
+    }
+
     fn clear(&self) {
         self.route.store(NO_LEARNED_ROUTE, Ordering::Relaxed);
         self.fraction.store(0, Ordering::Relaxed);
@@ -721,11 +728,7 @@ impl Playout {
     fn retire_playout_timeline(&self, receipt: u64, removed: usize) {
         let lane = &self.learned_repayment;
         let route = receipt & !ROUTE_STATE_MASK;
-        let owns_timeline = lane.route.load(Ordering::Relaxed) == route
-            && (lane.authorized.load(Ordering::Relaxed)
-                || lane.fraction.load(Ordering::Relaxed) != 0
-                || lane.unpaid() != 0);
-        if !lane.enabled() || !owns_timeline {
+        if !lane.enabled() || !lane.owns_timeline(route) {
             self.spend_recovery(receipt, removed.min(RecoveryDebt::unpack(receipt).total()));
             return;
         }
