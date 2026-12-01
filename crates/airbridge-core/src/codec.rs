@@ -697,6 +697,8 @@ pub(crate) enum ReceivedEncodingUpdate {
 
 #[derive(Default)]
 pub(crate) struct DecodeEvidence {
+    #[cfg(test)]
+    pub(crate) native_commits: Vec<(u64, Instant, Instant, Instant, u64, Option<usize>)>,
     pub(crate) received_encoding: ReceivedEncodingUpdate,
     pub(crate) upgraded_signal_packets: u64,
     pub(crate) standby_received_packets: u64,
@@ -1032,6 +1034,21 @@ impl Playback {
     pub(crate) fn take_lost_packets(&mut self) -> u64 {
         std::mem::take(&mut self.finalized_packets)
     }
+
+    #[cfg(test)]
+    pub(crate) fn source_deadline_for_test(&self) -> Option<(u64, Instant)> {
+        self.next.zip(self.deadline)
+    }
+    #[cfg(test)]
+    pub(crate) fn recovery_margin_for_test(&self) -> (usize, usize, usize) {
+        (self.target_extra, self.effective_target_extra(), self.applied_extra)
+    }
+    #[cfg(test)]
+    pub(crate) fn stream_hold_snapshot_for_test(&self) -> (usize, usize) {
+        (self.measured_hold.target, self.receipt_hold_frames())
+    }
+    #[cfg(test)]
+    pub(crate) fn feedback_at_for_test(&self) -> Instant { self.feedback_at }
 
     pub(crate) fn take_decode_evidence(&mut self) -> DecodeEvidence {
         self.decode_evidence.deadline_misses = std::mem::take(&mut self.deadline_misses.evidence);
@@ -2934,6 +2951,12 @@ impl Playback {
                     self.floor_participated = false;
                 }
                 if let Some(received) = native_receipt.filter(|_| timely_original) {
+                    #[cfg(test)]
+                    if slots == 1 && !concealed {
+                        let reserved_fifo_start = cue.map(|cue| cue.start)
+                            .or_else(|| staged.map(|(_, slot)| slot.cursor));
+                        self.decode_evidence.native_commits.push((sequence, received, deadline, now, route, reserved_fifo_start));
+                    }
                     self.measured_hold.timely(sequence, received);
                 }
             }

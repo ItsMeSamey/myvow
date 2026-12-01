@@ -1,6 +1,9 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+#[cfg(feature = "audio-latency")]
+mod progressive_stream;
+
 const SOURCE_FRAMES: usize = 42;
 const SOURCE_INTERVAL: Duration = Duration::from_millis(10);
 const SPIKE_SLOT: usize = 6;
@@ -39,6 +42,7 @@ impl Reports {
     }
 }
 
+#[derive(Clone)]
 struct Packet {
     kind: Kind,
     body: Vec<u8>,
