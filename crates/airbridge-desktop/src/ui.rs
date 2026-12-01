@@ -632,20 +632,29 @@ impl View {
             ("Tab Move", None),
             ("F1 Help", Some(Hit::Help)),
         ];
+        let show_indicator = !indicator.is_empty() && area.width >= 12;
+        let available = area.width - if show_indicator { 2 } else { 0 };
+        let separator = "  ·  ";
+        let picker_back = ("Esc Back", Some(Hit::Close));
+        let picker_apply = ("Enter Apply", None);
+        let picker_move = if app.page == Page::Settings {
+            "←/→/↑/↓ Move"
+        } else {
+            "↑/↓ Move"
+        };
+        let full_picker = [picker_back, (picker_move, None), picker_apply];
+        let compact_picker = [picker_apply, picker_back];
         let segments: &[(&str, Option<Hit>)] = match &app.overlay {
             Some(Overlay::Help) => &[("Esc Back", Some(Hit::Close))],
-            Some(Overlay::Picker(_)) => &[
-                ("Esc Back", Some(Hit::Close)),
-                (
-                    if app.page == Page::Settings {
-                        "←/→/↑/↓ Move"
-                    } else {
-                        "↑/↓ Move"
-                    },
-                    None,
-                ),
-                ("Enter Apply", None),
-            ],
+            Some(Overlay::Picker(_)) => {
+                let full_width = full_picker.iter().map(|(label, _)| label.width()).sum::<usize>()
+                    + 2 * separator.width();
+                if full_width <= usize::from(available) {
+                    &full_picker
+                } else {
+                    &compact_picker
+                }
+            }
             None if app.focus == Field::PlaybackPriority => &[
                 ("←/→ Adjust", None),
                 ("PgUp/PgDn ±10", None),
@@ -691,9 +700,6 @@ impl View {
             ],
         };
         let mut line = Line::default();
-        let show_indicator = !indicator.is_empty() && area.width >= 12;
-        let available = area.width - if show_indicator { 2 } else { 0 };
-        let separator = "  ·  ";
         let mut used = 0;
         for (label, hit) in segments {
             let gap = if used == 0 {
