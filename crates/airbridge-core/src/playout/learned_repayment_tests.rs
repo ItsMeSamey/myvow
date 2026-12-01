@@ -404,20 +404,41 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
             let added = mark.timing.uncertainty_ns.checked_sub(STAMP_UNCERTAINTY_NS).unwrap();
             assert!([0, ns_for_frames(1), ns_for_frames(crate::ring::BUFFERED_SUPPORT_FRAMES as u64)]
                 .contains(&added), "unexpected mapping error bound {added} ns");
-            // At an edge, the mapper may use the nearest supplied output even
-            // if its center is almost a source frame away. An FIR phase-table
-            // or scalar interpolation can round a tiny tap down to zero.
-            // Within the callback, the nearest center must show the impulse
-            // above the two-sample rounding tolerance.
             let interior = output > 0 && output + 1 < FRAMES;
-            let witnessed = delta.abs() > 2;
+            let witnessed_at_center = delta.abs() > 2;
             let publication_tick = ((mark.timing.time_ns - 100_000_000) / 4_000_000) as usize;
             let expected_cursor = prefix.len() + (publication_tick * FRAMES + MARK) * CHANNELS;
             assert_eq!(mark.cursor, expected_cursor, "published marker changed source coordinate");
-            if interior && !witnessed {
-                let span = crate::ring::BUFFERED_SUPPORT_FRAMES;
-                let output_start = output.saturating_sub(span);
-                let output_end = (output + span + 1).min(FRAMES);
+            let (phase_after, fitted_rate) = t.playout.playback_clock_for_test();
+            let nominal = i64::from(fitted_rate);
+            let consumed = (t.playback.read_cursor() - read_before) / CHANNELS;
+            let extra = consumed as i64 * i64::from(RESAMPLE_UNIT)
+                + i64::from(phase_after) - i64::from(clock_before.0) - FRAMES as i64 * nominal;
+            assert!((0..=FRAMES as i64 * i64::from(LEARNED_REPAYMENT_STEP)).contains(&extra));
+            let source = ((mark.cursor - read_before) / CHANNELS) as i64 * i64::from(RESAMPLE_UNIT);
+            let distance = |frame: usize| {
+                let advance = (frame as i64 * i64::from(LEARNED_REPAYMENT_STEP)).min(extra);
+                source.abs_diff(i64::from(clock_before.0) + frame as i64 * nominal + advance)
+            };
+            assert_eq!(
+                distance(output),
+                (0..FRAMES).map(distance).min().unwrap(),
+                "marker is not at the closest supplied source coordinate (tick {tick})",
+            );
+
+            // Both FIR outputs may be limited to the same neighboring
+            // extremum. In that case the marked input still changes samples
+            // within its support, although its mapped center is unchanged.
+            let span = crate::ring::BUFFERED_SUPPORT_FRAMES;
+            let output_start = output.saturating_sub(span);
+            let output_end = (output + span + 1).min(FRAMES);
+            let supported = (output_start..output_end).any(|frame| {
+                let i = frame * CHANNELS;
+                let left = i32::from(a[i]) - i32::from(b[i]);
+                let right = i32::from(a[i + 1]) - i32::from(b[i + 1]);
+                left.abs() > 2 && (left + right).abs() <= 4
+            });
+            if interior && !supported {
                 let output_window: Vec<_> = (output_start..output_end).map(|frame| {
                     let i = frame * CHANNELS;
                     (frame, [a[i], a[i + 1]], [b[i], b[i + 1]],
@@ -443,9 +464,9 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
                 eprintln!("output frame/timed/plain/delta={output_window:?}");
                 eprintln!("source frame/plain/timed={source_window:?}");
             }
-            assert!(!interior || witnessed, "mapped interior impulse absent at {output}: {delta}");
-            heard_during_advance |= advancing && interior && witnessed;
-            heard_after_handoff |= pending == 0 && observed_advance && interior && witnessed;
+            assert!(!interior || supported, "mapped interior support lacks an impulse at {output}: {delta}");
+            heard_during_advance |= advancing && interior && witnessed_at_center;
+            heard_after_handoff |= pending == 0 && observed_advance && interior && witnessed_at_center;
         }
         if pending == 0 && observed_advance {
             handoff_callbacks += 1;
