@@ -552,6 +552,7 @@ impl Playback {
                 buffered: false,
                 interrupts_clean_playback: padding,
                 measured_recovery: None,
+                timing_recovery: 0,
             },
         );
         self.schedule.protection = None;

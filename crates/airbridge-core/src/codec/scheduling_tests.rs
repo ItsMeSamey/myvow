@@ -648,3 +648,36 @@ fn learned_release_requires_same_route_complete_publication() {
         assert_eq!(rx.measured_pcm.release(SLEW_FRAMES).measured(), expected);
     }
 }
+
+#[test]
+fn combined_floor_keeps_earned_receipt_lifetime_when_holds_cross() {
+    let start = Instant::now();
+    let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start).with_protection_floor(0);
+    receive(&mut rx, 0, start, false);
+    rx.measured_hold.target = 30 * FRAMES_PER_MS;
+    rx.set_protection_preference(100);
+    assert_eq!(rx.effective_target_extra(), 30 * FRAMES_PER_MS);
+    rx.applied_extra = 28 * FRAMES_PER_MS;
+    rx.measured_hold.target = 27 * FRAMES_PER_MS;
+    assert_eq!(rx.effective_target_extra(), 28 * FRAMES_PER_MS);
+    assert_eq!(rx.receipt_hold_frames(), 27 * FRAMES_PER_MS);
+}
+
+#[test]
+fn combined_floor_dates_repayment_to_actual_cadence_publication_route() {
+    let mut pcm = MeasuredPcm::default();
+    pcm.set_route(7);
+    pcm.grow(2);
+    pcm.seed_timing(4);
+    let release = pcm.release(SLEW_FRAMES);
+    let state = OutputState {
+        buffered: false,
+        interrupts_clean_playback: false,
+        measured_recovery: release.tagged,
+        timing_recovery: release.timing,
+    };
+    assert_eq!(state.recovery_for_route(7, release.physical(SLEW_FRAMES)), (6, 6));
+    assert_eq!(state.recovery_for_route(8, release.physical(SLEW_FRAMES)), (4, 4));
+    pcm.settle(release);
+    assert_eq!(pcm.release(SLEW_FRAMES).measured(), 0);
+}

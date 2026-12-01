@@ -3232,6 +3232,16 @@ impl Receiver {
         s.peer.lock().unwrap().pending_retry_until_us = deadline;
     }
 
+    fn sync_playback_policy(&mut self, s: &Shared) {
+        self.opus.set_protection_preference(s.preferences.policy().protection.strength());
+        self.opus.set_measured_hold_route(s.playout.recovery_epoch());
+    }
+
+    fn receive_silence(&mut self, s: &Shared, span: silence_run::SilenceSpan, now: Instant) {
+        self.sync_playback_policy(s);
+        self.opus.note_silence(span, now);
+    }
+
     fn receive_lc3(
         &mut self,
         s: &Shared,
@@ -3239,9 +3249,7 @@ impl Receiver {
         tag: Option<codec::AudioTag>,
         repeat: bool,
     ) {
-        self.opus
-            .set_protection_preference(s.preferences.policy().protection.strength());
-        self.opus.set_measured_hold_route(s.playout.recovery_epoch());
+        self.sync_playback_policy(s);
         #[cfg(feature = "receive-burst-diagnostics")]
         self.opus.before_burst_intake(&s.receive_burst);
         let now = Instant::now();
@@ -3301,9 +3309,8 @@ impl Receiver {
         let Some(peer) = self.peer else {
             return false;
         };
+        self.sync_playback_policy(s);
         let opus = &mut self.opus;
-        opus.set_protection_preference(s.preferences.policy().protection.strength());
-        opus.set_measured_hold_route(s.playout.recovery_epoch());
         #[cfg(feature = "receive-burst-diagnostics")]
         let gap_before = opus.begin_burst_poll(&s.receive_burst, s.start, now, || {
             let busy =
@@ -3553,14 +3560,14 @@ impl Receiver {
                 Kind::SilenceSpan => {
                     for bytes in frame.payload.chunks_exact(silence_run::SPAN_BYTES) {
                         if let Some(span) = silence_run::SilenceSpan::read(bytes) {
-                            self.opus.note_silence(span, Instant::now());
+                            self.receive_silence(s, span, Instant::now());
                         }
                     }
                 }
                 Kind::AfterSilence | Kind::AfterSilenceRepeat => {
                     if let Some(next) = silence_run::FollowingAudio::read(frame.payload) {
                         if let Some(span) = next.span {
-                            self.opus.note_silence(span, Instant::now());
+                            self.receive_silence(s, span, Instant::now());
                         }
                         self.receive_lc3(
                             s,
@@ -3633,7 +3640,7 @@ impl Receiver {
                     {
                         let now = Instant::now();
                         self.activity.handled(Kind::SilenceSpan, now);
-                        self.opus.note_silence(span, now);
+                        self.receive_silence(s, span, now);
                     }
                 }
                 Kind::Pong => {
@@ -3807,7 +3814,8 @@ fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
         latest_bound_counter: 0,
         expired_peer: None,
         feedback_counter: 0,
-        opus: codec::Playback::new(decoder, Instant::now()),
+        opus: codec::Playback::new(decoder, Instant::now())
+            .with_protection_floor(s.preferences.policy().protection.strength()),
         quality: quality::QualitySample::default(),
     };
     // Leave headroom so a truncated oversized datagram is never accepted as a valid frame.

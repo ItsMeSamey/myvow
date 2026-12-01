@@ -2717,3 +2717,43 @@ fn decode_deadline_wait_observes_local_datagrams_without_consuming_them() {
         ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn combined_floor_first_authenticated_silence_uses_latest_committed_preference() {
+    let session = Session::start(Config {
+        bind: bind(), mode: Mode::Host, key: PairingKey::generate().unwrap(),
+    }).unwrap();
+    session.shutdown();
+    let shared = &session.inner;
+    let now = Instant::now();
+    let mut receiver = Receiver {
+        activity: ReceiveActivity::default(),
+        peer: None,
+        pending: None,
+        last_seen: now,
+        replay: ReplayWindow::default(),
+        first_counter: 0,
+        latest_bound_counter: 0,
+        expired_peer: None,
+        feedback_counter: 0,
+        opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now)
+            .with_protection_floor(shared.preferences.policy().protection.strength()),
+        quality: quality::QualitySample::default(),
+    };
+    let peer = Peer { addr: bind(), epoch: [1; 16] };
+    receiver.connect(shared, peer, 10, || {});
+    let local = "00".repeat(32);
+    let remote = "11".repeat(32);
+    let preference = AudioPreferences::default()
+        .edited(AudioPreferenceField::Protection, 0, 0).unwrap();
+    session.configure_audio_preferences(&local, &remote, preference, true).unwrap();
+    let span = silence_run::SilenceSpan { first: 0, end: 3, format: codec::PrimaryFormat::Lc3Stereo10, unit_bytes: 40 };
+    let before = Instant::now();
+    receiver.handle(shared, peer.addr, Frame {
+        epoch: peer.epoch, nonce_sequence: 11, kind: Kind::SilenceSpan, payload: &span.bytes(),
+    });
+    let after = Instant::now();
+    let due = receiver.opus.next_wake().unwrap();
+    let ordinary = Duration::from_millis(8);
+    assert!((before + ordinary..=after + ordinary).contains(&due));
+}

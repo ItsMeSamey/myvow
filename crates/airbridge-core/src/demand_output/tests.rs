@@ -43,6 +43,7 @@ fn regular_source() -> OutputState {
         buffered: false,
         interrupts_clean_playback: false,
         measured_recovery: None,
+        timing_recovery: 0,
     }
 }
 

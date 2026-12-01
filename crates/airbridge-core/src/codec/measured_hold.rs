@@ -109,12 +109,14 @@ pub(super) struct MeasuredPcm {
     route: Option<u64>,
     active: usize,
     retired: usize,
+    timing: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct MeasuredRelease {
     retired: usize,
     active: usize,
+    pub(super) timing: usize,
     pub(super) tagged: Option<(u64, usize)>,
 }
 
@@ -126,6 +128,12 @@ impl MeasuredPcm {
         }
     }
 
+    // A fresh clock can start later without inserting PCM. Its later release
+    // becomes physical debt only when a source commits the faster cadence.
+    pub(super) fn seed_timing(&mut self, frames: usize) {
+        self.timing = frames;
+    }
+
     pub(super) fn grow(&mut self, frames: usize) {
         self.active += frames;
     }
@@ -133,9 +141,11 @@ impl MeasuredPcm {
     pub(super) fn release(&self, frames: usize) -> MeasuredRelease {
         let retired = self.retired.min(frames);
         let active = self.active.min(frames - retired);
+        let timing = self.timing.min(frames - retired - active);
         MeasuredRelease {
             retired,
             active,
+            timing,
             tagged: self.route.filter(|_| active != 0).map(|route| (route, active)),
         }
     }
@@ -143,6 +153,7 @@ impl MeasuredPcm {
     pub(super) fn settle(&mut self, release: MeasuredRelease) {
         self.retired -= release.retired;
         self.active -= release.active;
+        self.timing -= release.timing;
     }
 }
 
@@ -152,7 +163,7 @@ impl MeasuredRelease {
     }
 
     pub(super) fn measured(self) -> usize {
-        self.retired + self.active
+        self.retired + self.active + self.timing
     }
 }
 

@@ -676,6 +676,8 @@ pub(crate) struct Playback {
     measured_hold: MeasuredHold,
     measured_pcm: MeasuredPcm,
     protection_preference: u8,
+    floor_enabled: bool,
+    floor_participated: bool,
     applied_extra: usize,
     schedule: OutputSchedule,
     decay_at: Instant,
@@ -735,14 +737,15 @@ pub(crate) struct OutputState {
     pub(crate) buffered: bool,
     pub(crate) interrupts_clean_playback: bool,
     pub(crate) measured_recovery: Option<(u64, usize)>,
+    pub(crate) timing_recovery: usize,
 }
 
 impl OutputState {
     pub(crate) fn recovery_for_route(self, route: u64, frames: usize) -> (usize, usize) {
         match self.measured_recovery {
-            Some((owner, measured)) if route == owner => (frames, measured),
-            Some((_, measured)) => (frames - measured, 0),
-            None => (frames, 0),
+            Some((owner, measured)) if route == owner => (frames, measured + self.timing_recovery),
+            Some((_, measured)) => (frames - measured, self.timing_recovery),
+            None => (frames, self.timing_recovery),
         }
     }
 }
@@ -782,6 +785,8 @@ impl Playback {
             measured_hold: MeasuredHold::default(),
             measured_pcm: MeasuredPcm::default(),
             protection_preference: 100,
+            floor_enabled: false,
+            floor_participated: false,
             applied_extra: 0,
             schedule: OutputSchedule::default(),
             decay_at: now + HOLD_DECAY,
@@ -824,17 +829,52 @@ impl Playback {
         self.late_hold_until = None;
         self.decay_at = now + HOLD_DECAY;
         self.hold_recovery.clear();
+        self.floor_participated = false;
+        self.seed_protection_floor();
     }
 
-    /// Retain a requested share of reserve earned by observed adversity.
-    /// Strongest preserves existing adaptation; clean sources add no delay.
-    /// Changes use the existing source-preserving committed slew.
+    pub(crate) fn with_protection_floor(mut self, protection: u8) -> Self {
+        self.floor_enabled = true;
+        self.set_protection_preference(protection);
+        self
+    }
+
+    /// Apply the selected source reserve using the existing committed slew.
     pub(crate) fn set_protection_preference(&mut self, protection: u8) {
         let protection = protection.min(100);
         if self.protection_preference != protection {
             self.schedule.paid_pressure = None;
         }
         self.protection_preference = protection;
+        self.seed_protection_floor();
+    }
+
+    fn seed_protection_floor(&mut self) {
+        if self.floor_enabled && self.next.is_none() && self.deadline.is_none()
+            && self.highest_received.is_none()
+        {
+            let ordinary = self.protected_targets(self.target_extra, self.measured_hold.target);
+            let extra = self.floor_frames().saturating_sub(ordinary);
+            self.applied_extra = ordinary + extra;
+            self.measured_pcm.seed_timing(extra);
+            self.floor_participated = extra != 0;
+        }
+    }
+
+    fn floor_frames(&self) -> usize {
+        if self.floor_enabled {
+            (28 * FRAMES_PER_MS * usize::from(self.protection_preference)).div_ceil(100)
+        } else {
+            0
+        }
+    }
+
+    fn receipt_hold_frames(&self) -> usize {
+        if self.floor_frames() != 0 || self.floor_participated {
+            self.applied_extra.min(self.protected_targets(self.target_extra, self.measured_hold.target))
+        } else {
+            self.applied_extra
+        }
     }
 
     fn effective_target_extra(&self) -> usize {
@@ -842,7 +882,7 @@ impl Playback {
     }
 
     fn protected_target(&self, extra: usize) -> usize {
-        self.protected_targets(extra, self.measured_hold.target)
+        self.protected_targets(extra, self.measured_hold.target).max(self.floor_frames())
     }
 
     fn protected_targets(&self, extra: usize, measured: usize) -> usize {
@@ -1272,7 +1312,7 @@ impl Playback {
         if sequence < next && !repeat && format.is_lc3()
             && self.admit_startup_original(sequence, slots, next_slots, now, capacity)
         {
-            self.queue_startup_original(make_block(FRAME_TIME * MAX_REORDER as u32, self.applied_extra));
+            self.queue_startup_original(make_block(FRAME_TIME * MAX_REORDER as u32, self.receipt_hold_frames()));
             #[cfg(feature = "receive-burst-diagnostics")]
             burst_arrival!(BurstKind::Accept);
             return Arrival::Accepted { signal };
@@ -1499,7 +1539,7 @@ impl Playback {
         if !repeat && !contested {
             self.observe_tail(sequence + u64::from(slots), slots, now);
         }
-        let incoming = make_block(age, self.applied_extra);
+        let incoming = make_block(age, self.receipt_hold_frames());
         if restart_at < sequence {
             self.schedule.restart_history = Some(RestartHistory {
                 primary: sequence,
@@ -2667,7 +2707,8 @@ impl Playback {
             let step = if staged.is_some() || cue.is_some() { 0 } else { target_extra.abs_diff(self.applied_extra).min(SLEW_FRAMES) };
             let input_frames = pcm.len() / CHANNELS;
             let baseline = self.protected_targets(self.target_extra, 0);
-            let learned_growth = ordinary_target > baseline && target_extra > self.applied_extra;
+            let explicit_growth = ordinary_target > baseline && target_extra > self.applied_extra;
+            let earned_target = self.protected_targets(self.target_extra, self.measured_hold.target);
             let (expansion, release) = if target_extra > self.applied_extra {
                 // Retiming the decoder consumes the reserve over the longer
                 // interval. When an earlier release is still buffered, leave
@@ -2681,7 +2722,7 @@ impl Playback {
                 } else {
                     step
                 };
-                let reusable = if learned_growth {
+                let reusable = if explicit_growth {
                     reusable.min(baseline.saturating_sub(prior_applied))
                 } else {
                     reusable
@@ -2716,6 +2757,7 @@ impl Playback {
                 buffered: self.schedule.buffered_source,
                 interrupts_clean_playback: !timely_original,
                 measured_recovery: measured_release.tagged,
+                timing_recovery: measured_release.timing,
             };
             let paired_slot = if pair_checkpoint && pure_plc && expansion == 0 && release == 0 {
                 standby.zip(capacity.and_then(|c| c.playing_route))
@@ -2732,7 +2774,9 @@ impl Playback {
             } else if let (Some(sink), Some(cue)) = (demand, cue) {
                 let release = self.applied_extra.saturating_sub(ordinary_target).min(SLEW_FRAMES);
                 let measured = self.measured_pcm.release(release);
-                let state = OutputState { measured_recovery: measured.tagged, ..state };
+                let state = OutputState {
+                    measured_recovery: measured.tagged, timing_recovery: measured.timing, ..state
+                };
                 if sink.promote(cue.route, cue.start, state, measured.physical(release)) {
                     self.measured_pcm.settle(measured);
                     self.applied_extra -= release;
@@ -2763,7 +2807,7 @@ impl Playback {
                 let tag = None;
                 output(owner, adjusted, concealed, 0, tag, state, None)
             };
-            if learned_growth && pressure.is_none() && published_route.is_none() && expansion != 0 {
+            if explicit_growth && pressure.is_none() && published_route.is_none() && expansion != 0 {
                 let unfunded = step.saturating_sub(baseline.saturating_sub(prior_applied));
                 self.applied_extra -= unfunded;
                 base -= frame_duration(unfunded);
@@ -2842,9 +2886,17 @@ impl Playback {
             }
             if let Some(route) = published_route {
                 self.set_measured_hold_route(route);
-                if learned_growth {
+                if explicit_growth {
                     let learned = self.applied_extra.saturating_sub(prior_applied.max(baseline));
                     self.measured_pcm.grow(expansion.min(learned));
+                    if expansion != 0 && self.floor_frames() > earned_target
+                        && self.applied_extra > earned_target
+                    {
+                        self.floor_participated = true;
+                    }
+                }
+                if self.floor_frames() == 0 && self.applied_extra <= earned_target {
+                    self.floor_participated = false;
                 }
                 if let Some(received) = native_receipt.filter(|_| timely_original) {
                     self.measured_hold.timely(sequence, received);
