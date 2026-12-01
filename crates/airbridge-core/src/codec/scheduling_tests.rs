@@ -536,3 +536,115 @@ fn an_earned_adaptive_hold_preserves_a_sparse_original_on_idle_resume() {
     assert_eq!(rx.deadline, Some(restart + Duration::from_millis(141)));
     assert_eq!(rx.take_decode_evidence().original_frames, FRAMES as u64);
 }
+
+// Appended to codec/scheduling_tests.rs for the measured-hold experiment.
+#[test]
+fn measured_miss_keeps_nominal_due_across_capacity_retry() {
+    let start = Instant::now();
+    let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start);
+    let route = 7;
+    let room = |writable_frames| OutputCapacity {
+        playing_route: Some(route),
+        ..capacity(writable_frames)
+    };
+    rx.ingest_record(&record(0), start, None, false, Some(room(FRAMES)));
+    rx.drain_to_route_budget(start + JITTER_HOLD, None, 1, || (route, room(FRAMES)),
+        |_, _, _| 0, |epoch, _, _, _, _, _| Some(epoch));
+    let due = rx.deadline.unwrap();
+    let applied = rx.applied_extra;
+    rx.drain_to_route_budget(due, None, 1, || (route, room(FRAMES - 1)), |_, _, _| 0,
+        |_, _, _, _, _, _| unreachable!());
+    assert_eq!(rx.deadline, Some(due));
+    let retry = due + Duration::from_millis(4);
+    rx.drain_to_route_budget(retry, None, 1, || (route, room(FRAMES)), |_, _, _| 0,
+        |epoch, _, concealed, _, _, _| {
+            assert!(concealed);
+            Some(epoch)
+        });
+    let miss = rx.provisional.iter().find(|slot| slot.packet == 1).unwrap().missed_original.unwrap();
+    assert_eq!((miss.route, miss.deadline, miss.applied), (route, due, applied));
+}
+
+#[test]
+fn measured_preference_blend_preserves_zero_and_full_strength() {
+    let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), Instant::now());
+    rx.measured_hold.target = 27 * FRAMES_PER_MS;
+    for ordinary in [0, LATE_HOLD_STEP, LATE_HOLD_STEP + 1, MAX_EXTRA_FRAMES] {
+        rx.target_extra = ordinary;
+        let mut previous = 0;
+        for preference in 0..=100 {
+            rx.set_protection_preference(preference);
+            let target = rx.effective_target_extra();
+            assert!(target >= previous);
+            if preference == 0 {
+                assert_eq!(target, ordinary.div_ceil(2).max(ordinary.min(LATE_HOLD_STEP)));
+            }
+            if preference == 100 {
+                assert_eq!(target, rx.measured_hold.target);
+            }
+            previous = target;
+        }
+    }
+}
+
+#[test]
+fn measured_growth_requires_a_complete_publication() {
+    let route = 7;
+    let room = OutputCapacity {
+        playing_route: Some(route),
+        ..capacity(FRAMES + SLEW_FRAMES)
+    };
+    for committed in [false, true] {
+        let start = Instant::now();
+        let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        rx.ingest_record(&record(0), start, None, false, Some(room));
+        rx.set_measured_hold_route(route);
+        rx.measured_hold.target = 27 * FRAMES_PER_MS;
+        let due = rx.deadline.unwrap();
+        let mut writes = 0;
+        rx.drain_to_route_budget(due, None, 1, || (route, room), |_, _, frames| {
+            assert_eq!(frames, 0, "learned expansion must write its own added time");
+            0
+        }, |epoch, pcm, concealed, recovery, _, _| {
+            writes += 1;
+            assert_eq!(pcm.len() / CHANNELS, FRAMES + SLEW_FRAMES);
+            assert!(!concealed);
+            assert_eq!(recovery, 0);
+            committed.then_some(epoch)
+        });
+        assert_eq!(writes, 1);
+        let applied = usize::from(committed) * SLEW_FRAMES;
+        assert_eq!(rx.applied_extra, applied);
+        assert_eq!(rx.deadline, Some(due + FRAME_TIME + frame_duration(applied)));
+    }
+}
+
+#[test]
+fn learned_release_requires_same_route_complete_publication() {
+    let route = 7;
+    let room = OutputCapacity {
+        playing_route: Some(route),
+        ..capacity(FRAMES + SLEW_FRAMES)
+    };
+    for committed in [false, true] {
+        let start = Instant::now();
+        let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        rx.ingest_record(&record(0), start, None, false, Some(room));
+        rx.set_measured_hold_route(route);
+        rx.measured_pcm.grow(SLEW_FRAMES);
+        rx.applied_extra = SLEW_FRAMES;
+        let due = rx.deadline.unwrap();
+        rx.drain_to_route_budget(
+            due, None, 1, || (route, room), |_, _, _| 0,
+            |epoch, _, concealed, recovery, _, state| {
+                assert!(!concealed);
+                assert_eq!(state.recovery_for_route(epoch, recovery), (SLEW_FRAMES, SLEW_FRAMES));
+                assert_eq!(state.recovery_for_route(epoch + 1, recovery), (0, 0));
+                committed.then_some(epoch)
+            },
+        );
+        let expected = if committed { 0 } else { SLEW_FRAMES };
+        assert_eq!(rx.applied_extra, expected);
+        assert_eq!(rx.measured_pcm.release(SLEW_FRAMES).measured(), expected);
+    }
+}

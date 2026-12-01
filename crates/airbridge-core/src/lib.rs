@@ -2070,7 +2070,8 @@ impl Shared {
         state: codec::OutputState,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
-        self.enqueue_playback_with(epoch, pcm, recovery, |cursor, written| {
+        let recovery = state.recovery_for_route(epoch, recovery);
+        self.enqueue_playback_accounted(epoch, pcm, recovery, |cursor, written| {
             // The route publication lock covers this complete block and its mode.
             if written == pcm.len() {
                 self.playout.set_buffered_source(epoch, state.buffered);
@@ -2082,11 +2083,22 @@ impl Shared {
         })
     }
 
+    #[cfg(test)]
     fn enqueue_playback_with(
         &self,
         route_epoch: u64,
         pcm: &[i16],
         recovery: usize,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        self.enqueue_playback_accounted(route_epoch, pcm, (recovery, 0), publish)
+    }
+
+    fn enqueue_playback_accounted(
+        &self,
+        route_epoch: u64,
+        pcm: &[i16],
+        (recovery, measured): (usize, usize),
         publish: impl FnOnce(usize, usize),
     ) -> usize {
         // Only the receiver and route control take this lock. A reset either includes
@@ -2101,7 +2113,7 @@ impl Shared {
             Ordering::Relaxed,
         );
         if inserted == pcm.len() && recovery != 0 {
-            self.playout.add_recovery_frames_for(route_epoch, recovery);
+            self.playout.add_split_recovery_frames_for(route_epoch, recovery, measured);
         }
         inserted
     }
@@ -3229,6 +3241,7 @@ impl Receiver {
     ) {
         self.opus
             .set_protection_preference(s.preferences.policy().protection.strength());
+        self.opus.set_measured_hold_route(s.playout.recovery_epoch());
         #[cfg(feature = "receive-burst-diagnostics")]
         self.opus.before_burst_intake(&s.receive_burst);
         let now = Instant::now();
@@ -3290,6 +3303,7 @@ impl Receiver {
         };
         let opus = &mut self.opus;
         opus.set_protection_preference(s.preferences.policy().protection.strength());
+        opus.set_measured_hold_route(s.playout.recovery_epoch());
         #[cfg(feature = "receive-burst-diagnostics")]
         let gap_before = opus.begin_burst_poll(&s.receive_burst, s.start, now, || {
             let busy =

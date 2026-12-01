@@ -551,6 +551,7 @@ impl Playback {
             OutputState {
                 buffered: false,
                 interrupts_clean_playback: padding,
+                measured_recovery: None,
             },
         );
         self.schedule.protection = None;

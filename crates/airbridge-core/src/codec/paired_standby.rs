@@ -164,6 +164,12 @@ impl Playback {
             for (offset, original) in pair.originals.into_iter().enumerate() {
                 if let Some(original) = original {
                     let sequence = pair.first + offset as u64;
+                    if sink.standby_route_current(pair.slot) {
+                        self.observe_missed_original(
+                            sequence, 1, original.format, &original.payload[..original.len],
+                            original.received, pair.slot.route,
+                        );
+                    }
                     let before = self.provisional.len();
                     self.provisional.retain(|slot| slot.sequence != sequence);
                     if before != self.provisional.len() {

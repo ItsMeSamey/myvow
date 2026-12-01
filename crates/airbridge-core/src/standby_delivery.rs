@@ -361,6 +361,7 @@ mod tests {
         OutputState {
             buffered: false,
             interrupts_clean_playback: false,
+            measured_recovery: None,
         }
     }
 

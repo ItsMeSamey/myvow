@@ -28,9 +28,40 @@ const EMERGENCY_MARGIN: usize = 5 * FRAMES_PER_MS;
 const RECOVERY_PROBE_INTERVAL: usize = 12 * FRAMES_PER_MS;
 // The route epoch, retained-source flag and PCM allowance share a receipt:
 // a stale decoder cannot set a mode or spend frames on a replacement route.
-const ROUTE_STATE_MASK: u64 = u16::MAX as u64;
-const BUFFERED_SOURCE: u64 = 1 << 15;
+const DEBT_BITS: u32 = 13;
+const ORDINARY_DEBT_MASK: u64 = (1 << DEBT_BITS) - 1;
+const BUFFERED_SOURCE: u64 = 1 << (2 * DEBT_BITS);
 const RECOVERY_MASK: u64 = BUFFERED_SOURCE - 1;
+const ROUTE_STATE_MASK: u64 = (BUFFERED_SOURCE << 1) - 1;
+
+#[derive(Clone, Copy)]
+struct RecoveryDebt {
+    ordinary: usize,
+    learned: usize,
+}
+
+impl RecoveryDebt {
+    fn unpack(receipt: u64) -> Self {
+        Self {
+            ordinary: (receipt & ORDINARY_DEBT_MASK) as usize,
+            learned: ((receipt & RECOVERY_MASK) >> DEBT_BITS) as usize,
+        }
+    }
+
+    fn pack(self, receipt: u64) -> u64 {
+        (receipt & !RECOVERY_MASK) | ((self.learned as u64) << DEBT_BITS) | self.ordinary as u64
+    }
+
+    fn total(self) -> usize {
+        self.ordinary + self.learned
+    }
+
+    fn active(self) -> bool {
+        // A sub-splice learned remainder cannot schedule a retirement on its
+        // own. Keep its accounting live without blocking native repair.
+        self.ordinary != 0 || self.learned >= RECOVERY_MIN_SKIP
+    }
+}
 // Device buffer generations are even. The low bit records a full physical callback.
 const DEVICE_PLAYING: u64 = 1;
 const MAX_RECOVERY_DEBT: usize = BUFFER_SAMPLES / CHANNELS;
@@ -467,7 +498,12 @@ impl Playout {
 
     // Read the epoch before queuing full-sized PCM. A reset between the
     // decoded write and this update must discard the old route's budget.
+    #[cfg(test)]
     pub(crate) fn add_recovery_frames_for(&self, epoch: u64, frames: usize) -> bool {
+        self.add_split_recovery_frames_for(epoch, frames, 0)
+    }
+
+    pub(crate) fn add_split_recovery_frames_for(&self, epoch: u64, frames: usize, learned: usize) -> bool {
         let added = frames != 0
             && self
                 .recovery
@@ -475,9 +511,13 @@ impl Playout {
                     if state & !ROUTE_STATE_MASK != epoch {
                         return None;
                     }
-                    let pending = (state & RECOVERY_MASK) as usize;
-                    let next = pending.saturating_add(frames).min(MAX_RECOVERY_DEBT);
-                    Some((state & !RECOVERY_MASK) | next as u64)
+                    let mut pending = RecoveryDebt::unpack(state);
+                    let room = MAX_RECOVERY_DEBT - pending.total();
+                    let added = frames.min(room);
+                    let measured = learned.min(added);
+                    pending.learned += measured;
+                    pending.ordinary += added - measured;
+                    Some(pending.pack(state))
                 })
                 .is_ok();
         if added {
@@ -496,7 +536,7 @@ impl Playout {
     }
 
     pub(crate) fn recovery_frames(&self) -> usize {
-        (self.recovery.load(Ordering::Acquire) & RECOVERY_MASK) as usize
+        RecoveryDebt::unpack(self.recovery.load(Ordering::Acquire)).total()
     }
 
     /// A growing decoder hold needs PCM during its delayed next write. Reuse
@@ -511,7 +551,7 @@ impl Playout {
         target: usize,
     ) -> usize {
         let receipt = self.recovery.load(Ordering::Acquire);
-        let pending = (receipt & RECOVERY_MASK) as usize;
+        let pending = RecoveryDebt::unpack(receipt).ordinary;
         if pending == 0 || epoch != (receipt & !ROUTE_STATE_MASK) {
             return 0;
         }
@@ -520,7 +560,7 @@ impl Playout {
             .min(BUFFER_SAMPLES / CHANNELS);
         let backed = projected.saturating_sub(target).min(depth);
         let reuse = step.min(pending).min(backed);
-        if self.spend_recovery(receipt, reuse) {
+        if self.spend_recovery_parts(receipt, reuse, 0) {
             if pending - reuse < RECOVERY_MIN_SKIP {
                 // The decoder is actively using this small remainder. Let the
                 // existing residue wait begin after its final transfer.
@@ -537,20 +577,28 @@ impl Playout {
     }
 
     fn spend_recovery(&self, receipt: u64, frames: usize) -> bool {
-        if frames == 0 {
+        let learned = RecoveryDebt::unpack(receipt).learned.min(frames);
+        self.spend_recovery_parts(receipt, frames - learned, learned)
+    }
+
+    fn spend_recovery_parts(&self, receipt: u64, ordinary: usize, learned: usize) -> bool {
+        if ordinary == 0 && learned == 0 {
             return false;
         }
         let state = self.recovery.load(Ordering::Acquire);
         let same_route = (state ^ receipt) & !ROUTE_STATE_MASK == 0;
-        if !same_route || state & RECOVERY_MASK < frames as u64 {
+        let mut pending = RecoveryDebt::unpack(state);
+        if !same_route || pending.ordinary < ordinary || pending.learned < learned {
             return false;
         }
+        pending.ordinary -= ordinary;
+        pending.learned -= learned;
         // Both paths retry on a later block or callback if the budget
         // changes. The audio thread never spins on a contested allowance.
         self.recovery
             .compare_exchange(
                 state,
-                state - frames as u64,
+                pending.pack(state),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -663,8 +711,7 @@ impl Playout {
             self.phase.store(0, Ordering::Relaxed);
             self.reset_buffered_advances();
             self.spend_recovery(
-                initial_receipt,
-                dropped.min((initial_receipt & RECOVERY_MASK) as usize),
+                initial_receipt, dropped.min(RecoveryDebt::unpack(initial_receipt).total()),
             );
             self.reset_recovery_pacing();
             dropped
@@ -674,11 +721,16 @@ impl Playout {
 
         let mut phase = self.phase.load(Ordering::Relaxed);
         let receipt = self.recovery.load(Ordering::Acquire);
-        let debt = (receipt & RECOVERY_MASK) as usize;
-        let recovering = debt != 0;
+        let pending = RecoveryDebt::unpack(receipt);
+        let debt = pending.total();
+        let recovering = pending.active();
         // Discount only the reserve explicitly owed to spike recovery. Extra
         // backlog beyond that amount can still drive ordinary clock correction.
-        let drift_queue = available - debt.min(available.saturating_sub(target));
+        let drift_queue = if recovering {
+            available - debt.min(available.saturating_sub(target))
+        } else {
+            available
+        };
         let recovery_changed =
             self.active_recovery.swap(recovering, Ordering::Relaxed) != recovering;
         let buffered = receipt & BUFFERED_SOURCE != 0;
@@ -701,7 +753,7 @@ impl Playout {
             if recovery_changed {
                 self.rate.store(RESAMPLE_UNIT, Ordering::Relaxed);
             }
-            if debt == 0 && dropped == 0 {
+            if !recovering && dropped == 0 {
                 // Start a fresh interval once the batch uncertainty is smaller
                 // than the fixed-point rate's least significant unit.
                 let precision =
@@ -827,7 +879,14 @@ impl Playout {
                 }
                 read
             } else {
-                queue.pop_resampled_with_support::<TRACE>(output, &mut phase, rate, support)
+                let before = queue.read_cursor();
+                let read = queue.pop_resampled_with_support::<TRACE>(output, &mut phase, rate, support);
+                if pending.learned != 0 && read.samples == requested * CHANNELS {
+                    let advanced = queue.read_cursor().wrapping_sub(before) / CHANNELS;
+                    let paid = advanced.saturating_sub(requested).min(pending.learned);
+                    self.spend_recovery_parts(receipt, 0, paid);
+                }
+                read
             }
         };
         let delivered = read.samples;
@@ -880,7 +939,8 @@ impl Playout {
         requested: usize,
         phase: u32,
     ) -> Option<usize> {
-        let debt = (receipt & RECOVERY_MASK) as usize;
+        let pending = RecoveryDebt::unpack(receipt);
+        let debt = pending.total();
         if debt == 0 {
             self.reset_recovery_pacing();
             return None;
@@ -896,7 +956,7 @@ impl Playout {
             && available <= target + DEADBAND
             && credit >= 4 * RECOVERY_MIN_SKIP * unit
         {
-            self.spend_recovery(receipt, debt);
+            self.spend_recovery_parts(receipt, pending.ordinary, 0);
             return None;
         }
         let wait = self
@@ -1162,7 +1222,7 @@ impl Playout {
 
     pub(crate) fn playing_route(&self) -> Option<u64> {
         let recovery = self.recovery.load(Ordering::Acquire);
-        (recovery & RECOVERY_MASK == 0
+        (!RecoveryDebt::unpack(recovery).active()
             && !self.reset_pending.load(Ordering::Acquire)
             && self.device_state.load(Ordering::Acquire) & DEVICE_PLAYING != 0)
             .then_some(recovery & !ROUTE_STATE_MASK)
@@ -1179,7 +1239,7 @@ impl Playout {
             .then_some(DemandOutputReceipt {
                 route: recovery & !ROUTE_STATE_MASK,
                 device: device & !DEVICE_PLAYING,
-                playing_with_debt: device & DEVICE_PLAYING != 0 && recovery & RECOVERY_MASK != 0,
+                playing_with_debt: device & DEVICE_PLAYING != 0 && RecoveryDebt::unpack(recovery).active(),
             })
     }
 
@@ -1489,6 +1549,47 @@ fn fit_rate(preferred: u32, phase: u32, available: usize, requested: usize) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learned_debt_survives_small_forgiveness_and_route_generation() {
+        let queue = SampleRing::playback(BUFFER_SAMPLES);
+        let playout = Playout::new();
+        let route = playout.recovery_epoch();
+        assert!(playout.add_split_recovery_frames_for(route, 72, 48));
+        let receipt = playout.recovery.load(Ordering::Acquire);
+        playout.recovery_credit.store(4 * RECOVERY_MIN_SKIP * RESAMPLE_UNIT as usize, Ordering::Relaxed);
+        assert_eq!(playout.recovery_skip(&queue, receipt, TARGET, TARGET, 192, 0), None);
+        let pending = RecoveryDebt::unpack(playout.recovery.load(Ordering::Acquire));
+        assert_eq!((pending.ordinary, pending.learned), (0, 48));
+        assert!(!pending.active());
+        assert_eq!(playout.reuse_recovery_for_hold(TARGET + 128, route, 480, 6, TARGET), 0);
+        playout.request_reset();
+        assert_eq!(playout.recovery_frames(), 0);
+        assert_ne!(playout.recovery_epoch(), route);
+        assert!(!playout.add_split_recovery_frames_for(route, 6, 6));
+        assert!(!playout.spend_recovery_parts(receipt, 0, 6));
+    }
+
+    #[test]
+    fn learned_debt_credits_actual_regular_resampling_advance_once() {
+        let queue = SampleRing::playback(BUFFER_SAMPLES);
+        let playout = Playout::new();
+        let mut output = [0; 192 * CHANNELS];
+        feed(&queue, TARGET + 480, 0);
+        let _ = playout.render(&queue, &mut output, TARGET);
+        feed(&queue, 480, TARGET + 480);
+        let route = playout.recovery_epoch();
+        assert!(playout.add_split_recovery_frames_for(route, 48, 48));
+        playout.average_queue.store(TARGET + 480, Ordering::Relaxed);
+        playout.rate.store(RESAMPLE_UNIT + MAX_CORRECTION / 2, Ordering::Relaxed);
+        let before = queue.read_cursor();
+        let rendered = playout.render(&queue, &mut output, TARGET);
+        assert_eq!(rendered.samples, output.len());
+        let physical_growth = (queue.read_cursor() - before) / CHANNELS - output.len() / CHANNELS;
+        assert!(physical_growth > 0);
+        assert_eq!(playout.recovery_frames(), 48 - physical_growth);
+        assert_eq!(playout.recovery_spliced_frames(), 0);
+    }
 
     const TARGET: usize = 20 * FRAMES_PER_MS;
     const CALLBACK: usize = 120;

@@ -478,3 +478,47 @@ fn paid_pressure_frames_counts_only_physical_growth_and_survives_bank_reclamatio
         assert_eq!(rx.paid_pressure_frames(Some(&speaker), room(), next), 0);
     }
 }
+
+#[test]
+fn learned_measurement_at_zero_preference_leaves_ordinary_pressure_receipts() {
+    let start = Instant::now();
+    let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start);
+    rx.set_protection_preference(0);
+    rx.set_measured_hold_route(ROUTE);
+    let speaker = PaidSpeaker {
+        queue: crate::ring::SampleRing::playback((8 * FRAME_SAMPLES).next_power_of_two()),
+        ticket: Cell::new(None),
+    };
+    let held = DeferredPressure {
+        sequence: 1,
+        received: start,
+        slot: speaker.standby_arm(ROUTE, &[0; FRAME_SAMPLES]).unwrap(),
+    };
+    rx.schedule.deferred_pressure = Some(held);
+    rx.schedule.paid_pressure = Some(PaidPressure {
+        origin: held, prior_target: 0, raw_target: 0, frames: 3,
+    });
+    let second = start + FEEDBACK_INTERVAL;
+    let expiry = second + LATE_GRACE;
+    rx.highest_received = Some(4);
+    for (sequence, received) in [(1, start), (3, second)] {
+        rx.provisional.push_back(MissingSlot {
+            sequence, packet: sequence, expires: expiry,
+            confirmed_by_repeat: false, near_deadline_repair: None,
+            missed_original: Some(MissedOriginal {
+                route: ROUTE, deadline: received - Duration::from_millis(27), applied: 0,
+            }),
+        });
+        let packet = record(sequence);
+        let format = PrimaryFormat::from_header(u32::from_le_bytes(packet[..HEADER].try_into().unwrap())).unwrap();
+        rx.observe_missed_original(sequence, 1, format, &packet[HEADER..], received, ROUTE);
+        rx.measured_hold.timely(2, start + Duration::from_millis(10));
+    }
+    assert_eq!(rx.measured_hold.target, 27 * FRAMES_PER_MS);
+    assert_eq!(rx.effective_target_extra(), 0);
+    assert_eq!(rx.schedule.paid_pressure.unwrap().frames, 3);
+    let learned = rx.payable_pressure(Some(&speaker), Some(room()), 4, second, FRAMES).unwrap().1;
+    rx.measured_hold.target = 0;
+    let ordinary = rx.payable_pressure(Some(&speaker), Some(room()), 4, second, FRAMES).unwrap().1;
+    assert_eq!(learned, ordinary);
+}

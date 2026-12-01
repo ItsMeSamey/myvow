@@ -69,8 +69,9 @@ impl codec::DemandOutput for Shared {
             if state.interrupts_clean_playback {
                 self.playout.interrupt_buffered_qualification();
             }
+            let (recovery, measured) = state.recovery_for_route(route, recovery);
             if recovery != 0 {
-                self.playout.add_recovery_frames_for(route, recovery);
+                self.playout.add_split_recovery_frames_for(route, recovery, measured);
             }
         })
     }

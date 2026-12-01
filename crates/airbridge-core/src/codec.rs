@@ -11,6 +11,10 @@ pub(crate) use demand_source::{DemandCondition, DemandOutput};
 mod cue_source_tests;
 mod provisional_playout;
 mod paired_standby;
+mod measured_hold;
+#[cfg(test)]
+mod measured_transition_tests;
+use measured_hold::{MeasuredHold, MeasuredPcm, MissedOriginal};
 #[cfg(test)]
 mod standby_accounting_tests;
 pub(crate) use provisional_playout::{StagedSlot, StandbyOutput};
@@ -400,6 +404,7 @@ struct MissingSlot {
     sequence: u64,
     packet: u64,
     expires: Instant,
+    missed_original: Option<MissedOriginal>,
 }
 
 const MAX_TAIL_HOLD_US: i64 = 24_000;
@@ -668,6 +673,8 @@ pub(crate) struct Playback {
     stalled_after: Option<IdleBoundary>,
     arrivals: ArrivalTail,
     target_extra: usize,
+    measured_hold: MeasuredHold,
+    measured_pcm: MeasuredPcm,
     protection_preference: u8,
     applied_extra: usize,
     schedule: OutputSchedule,
@@ -727,6 +734,17 @@ pub(crate) struct DecodedSource {
 pub(crate) struct OutputState {
     pub(crate) buffered: bool,
     pub(crate) interrupts_clean_playback: bool,
+    pub(crate) measured_recovery: Option<(u64, usize)>,
+}
+
+impl OutputState {
+    pub(crate) fn recovery_for_route(self, route: u64, frames: usize) -> (usize, usize) {
+        match self.measured_recovery {
+            Some((owner, measured)) if route == owner => (frames, measured),
+            Some((_, measured)) => (frames - measured, 0),
+            None => (frames, 0),
+        }
+    }
 }
 
 impl Playback {
@@ -761,6 +779,8 @@ impl Playback {
             unconfirmed_tail: VecDeque::with_capacity(usize::from(MAX_CONCEAL)),
             arrivals: ArrivalTail::default(),
             target_extra: 0,
+            measured_hold: MeasuredHold::default(),
+            measured_pcm: MeasuredPcm::default(),
             protection_preference: 100,
             applied_extra: 0,
             schedule: OutputSchedule::default(),
@@ -798,6 +818,8 @@ impl Playback {
         self.unconfirmed_tail.clear();
         self.arrivals = ArrivalTail::default();
         self.target_extra = 0;
+        self.measured_hold = MeasuredHold::default();
+        self.measured_pcm = MeasuredPcm::default();
         self.applied_extra = 0;
         self.late_hold_until = None;
         self.decay_at = now + HOLD_DECAY;
@@ -820,8 +842,54 @@ impl Playback {
     }
 
     fn protected_target(&self, extra: usize) -> usize {
-        let retained = (extra * (100 + usize::from(self.protection_preference))).div_ceil(200);
-        retained.max(extra.min(LATE_HOLD_STEP))
+        self.protected_targets(extra, self.measured_hold.target)
+    }
+
+    fn protected_targets(&self, extra: usize, measured: usize) -> usize {
+        let protection = usize::from(self.protection_preference);
+        let ordinary = extra * (100 + protection);
+        let learned = measured.saturating_sub(extra);
+        (ordinary + 2 * protection * learned).div_ceil(200).max(extra.min(LATE_HOLD_STEP))
+    }
+
+    pub(crate) fn set_measured_hold_route(&mut self, route: u64) {
+        self.measured_pcm.set_route(route);
+        if self.measured_hold.route != Some(route) {
+            self.reset_measured_hold();
+            self.measured_hold.route = Some(route);
+        }
+    }
+
+    fn reset_measured_hold(&mut self) {
+        self.measured_hold = MeasuredHold::default();
+        for slot in &mut self.provisional {
+            slot.missed_original = None;
+        }
+    }
+
+    fn observe_missed_original(
+        &mut self,
+        sequence: u64,
+        slots: u8,
+        format: PrimaryFormat,
+        primary: &[u8],
+        received: Instant,
+        route: u64,
+    ) {
+        let Some(miss) = self.provisional.iter().find_map(|slot| {
+            (slot.packet == sequence && slot.sequence == sequence && received < slot.expires)
+                .then_some(slot.missed_original).flatten()
+        }) else { return };
+        if self.measured_hold.route != Some(route) || miss.route != route || slots != 1
+            || self.highest_received.is_none_or(|highest| highest <= sequence)
+            || !format.channels().is_some_and(|channels| crate::lc3::valid_original(channels, primary))
+        {
+            return;
+        }
+        let prior = self.effective_target_extra();
+        if self.measured_hold.observe(sequence, received, miss) && self.effective_target_extra() != prior {
+            self.schedule.paid_pressure = None;
+        }
     }
 
     fn finalize_missing(&mut self, now: Instant) {
@@ -981,7 +1049,14 @@ impl Playback {
             return None;
         }
         let target = (self.target_extra + LATE_HOLD_STEP).min(MAX_EXTRA_FRAMES);
-        let slew = self.protected_target(target).saturating_sub(self.applied_extra).min(SLEW_FRAMES);
+        let effective = self.protected_target(target);
+        if self.effective_target_extra() > self.protected_targets(self.target_extra, 0)
+            && effective <= self.effective_target_extra()
+        {
+            self.schedule.deferred_pressure = None;
+            return None;
+        }
+        let slew = effective.saturating_sub(self.applied_extra).min(SLEW_FRAMES);
         let needed = frames + slew;
         (capacity.writable_frames >= needed
             && capacity.route_frames.saturating_add(needed) <= OUTPUT_CEILING.saturating_sub(capacity.staging_advance))
@@ -1249,6 +1324,11 @@ impl Playback {
         ) {
             return Arrival::Standby;
         }
+        if !repeat && sequence < next && self.deadline.is_some() {
+            if let Some(route) = capacity.and_then(|capacity| capacity.playing_route) {
+                self.observe_missed_original(sequence, slots, format, parts.primary(), now, route);
+            }
+        }
         let before = self.provisional.len();
         self.provisional
             .retain(|slot| !(sequence..sequence + u64::from(slots)).contains(&slot.sequence));
@@ -1513,6 +1593,7 @@ impl Playback {
     }
 
     fn restart_decode(&mut self, start: u64, deadline: Instant) {
+        self.reset_measured_hold();
         self.decode_evidence.received_encoding = ReceivedEncodingUpdate::Reset;
         self.finish_startup_prefix();
         self.deadline_misses.end();
@@ -1773,6 +1854,7 @@ impl Playback {
     }
 
     fn restart_after_discard(&mut self, end: u64, now: Instant, accepted_floor: bool) {
+        self.reset_measured_hold();
         self.next = Some(end);
         self.schedule = OutputSchedule {
             last_silence_cut: self.schedule.last_silence_cut,
@@ -2072,6 +2154,8 @@ impl Playback {
             {
                 self.schedule.buffered_source = false;
             }
+            // Capture the source's own cadence before admission or output slew.
+            let applied_at_due = self.applied_extra;
             let mut cadence = deadline;
             let mut waited = self.schedule.waiting_for_output;
             if let Some(capacity) = capacity.filter(|_| staged.is_none()) {
@@ -2582,7 +2666,9 @@ impl Playback {
             // Apply new hold and recovery decisions to subsequent publications.
             let step = if staged.is_some() || cue.is_some() { 0 } else { target_extra.abs_diff(self.applied_extra).min(SLEW_FRAMES) };
             let input_frames = pcm.len() / CHANNELS;
-            let (expansion, recovery) = if target_extra > self.applied_extra {
+            let baseline = self.protected_targets(self.target_extra, 0);
+            let learned_growth = ordinary_target > baseline && target_extra > self.applied_extra;
+            let (expansion, release) = if target_extra > self.applied_extra {
                 // Retiming the decoder consumes the reserve over the longer
                 // interval. When an earlier release is still buffered, leave
                 // this source block intact to the extent that reserve covers it.
@@ -2595,12 +2681,19 @@ impl Playback {
                 } else {
                     step
                 };
+                let reusable = if learned_growth {
+                    reusable.min(baseline.saturating_sub(prior_applied))
+                } else {
+                    reusable
+                };
                 (step - reuse(&owner, input_frames, reusable), 0)
             } else {
                 self.applied_extra -= step;
                 base -= frame_duration(step);
                 (0, step)
             };
+            let measured_release = self.measured_pcm.release(release);
+            let recovery = measured_release.physical(release);
             // Only retire a complete unmarked native zero block after another
             // such block. Protect normal depth and the next original's attack.
             let silent = plain_original
@@ -2608,7 +2701,7 @@ impl Playback {
                 && !concealed
                 && tag.is_none()
                 && expansion == 0
-                && recovery == 0
+                && release == 0
                 && pcm.iter().all(|&v| v == 0);
             let retire = staged.is_none() && cue.is_none() && silent
                 && self.schedule.prior_silent
@@ -2622,8 +2715,9 @@ impl Playback {
             let state = OutputState {
                 buffered: self.schedule.buffered_source,
                 interrupts_clean_playback: !timely_original,
+                measured_recovery: measured_release.tagged,
             };
-            let paired_slot = if pair_checkpoint && pure_plc && expansion == 0 && recovery == 0 {
+            let paired_slot = if pair_checkpoint && pure_plc && expansion == 0 && release == 0 {
                 standby.zip(capacity.and_then(|c| c.playing_route))
                     .and_then(|(sink, route)| sink.standby_arm_pair(route, pcm))
             } else {
@@ -2637,7 +2731,10 @@ impl Playback {
                 sink.standby_finish(slot, tag, state)
             } else if let (Some(sink), Some(cue)) = (demand, cue) {
                 let release = self.applied_extra.saturating_sub(ordinary_target).min(SLEW_FRAMES);
-                if sink.promote(cue.route, cue.start, state, release) {
+                let measured = self.measured_pcm.release(release);
+                let state = OutputState { measured_recovery: measured.tagged, ..state };
+                if sink.promote(cue.route, cue.start, state, measured.physical(release)) {
+                    self.measured_pcm.settle(measured);
                     self.applied_extra -= release;
                     base -= frame_duration(release);
                     if let Some(received) = native_receipt {
@@ -2666,7 +2763,18 @@ impl Playback {
                 let tag = None;
                 output(owner, adjusted, concealed, 0, tag, state, None)
             };
-            if paired_slot.is_none() && pure_plc && slots == 1 && expansion == 0 && recovery == 0
+            if learned_growth && pressure.is_none() && published_route.is_none() && expansion != 0 {
+                let unfunded = step.saturating_sub(baseline.saturating_sub(prior_applied));
+                self.applied_extra -= unfunded;
+                base -= frame_duration(unfunded);
+            }
+            if published_route.is_some() {
+                self.measured_pcm.settle(measured_release);
+            } else if measured_release.measured() != 0 {
+                self.applied_extra += measured_release.measured();
+                base += frame_duration(measured_release.measured());
+            }
+            if paired_slot.is_none() && pure_plc && slots == 1 && expansion == 0 && release == 0
                 && self.finish_pair_write(sequence, published_route)
             {
                 self.decode_evidence.plc_frames -= (FRAME_SAMPLES / CHANNELS) as u64;
@@ -2732,6 +2840,16 @@ impl Playback {
                         .min(available).min(LATE_HOLD_STEP);
                 }
             }
+            if let Some(route) = published_route {
+                self.set_measured_hold_route(route);
+                if learned_growth {
+                    let learned = self.applied_extra.saturating_sub(prior_applied.max(baseline));
+                    self.measured_pcm.grow(expansion.min(learned));
+                }
+                if let Some(received) = native_receipt.filter(|_| timely_original) {
+                    self.measured_hold.timely(sequence, received);
+                }
+            }
             let repair = published_route
                 .zip(repair_received)
                 .map(|(route, received)| PublishedRepair { route, received });
@@ -2757,6 +2875,8 @@ impl Playback {
                         sequence: slot,
                         packet: sequence,
                         expires: now + LATE_GRACE,
+                        missed_original: published_route.filter(|_| pure_plc && !forced_fallback && slots == 1)
+                            .map(|route| MissedOriginal { route, deadline, applied: applied_at_due }),
                     });
                 }
             } else {
@@ -2783,6 +2903,7 @@ impl Playback {
             self.blocks
                 .retain(|block| block.sequence >= sequence + u64::from(slots));
             if self.concealed >= MAX_CONCEAL {
+                self.reset_measured_hold();
                 let after = sequence + u64::from(slots);
                 let due = now + self.hold();
                 let first = self.blocks.iter().min_by_key(|block| block.sequence);
@@ -2855,6 +2976,7 @@ impl Playback {
             return None;
         }
         self.feedback_at = now + FEEDBACK_INTERVAL;
+        self.set_measured_hold_route(route);
         self.finalize_missing(now);
         let recent_repair = self
             .hold_recovery
@@ -2883,6 +3005,7 @@ impl Playback {
                 0
             };
             self.target_extra = self.target_extra.saturating_sub(FRAMES_PER_MS).max(floor);
+            self.measured_hold.decay(now);
             self.decay_at = now + FEEDBACK_INTERVAL;
         }
         self.hold_recovery.clear();
