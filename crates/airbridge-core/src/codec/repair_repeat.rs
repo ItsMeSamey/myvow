@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::repair_budget::RepairBudget;
-use crate::{wire, Peer, Shared};
+use crate::{Peer, Shared, wire};
 
 const SPACING: Duration = Duration::from_millis(3);
 const NEXT_SPACING: Duration = Duration::from_millis(2);
@@ -20,27 +20,30 @@ pub(crate) struct Scope {
 }
 
 struct Repeat {
-    scope: Scope,
     due: Instant,
     expires: Instant,
     is_second: bool,
     kind: wire::Kind,
     len: usize,
     wire_bytes: usize,
+    body: [u8; MAX_BODY],
 }
 
-/// A single recently sent primary can be protected before its successor exists.
+/// At most two recent primaries can survive a batched capture callback.
+/// Larger batches retain the newest two; fresh primary work always runs first.
 pub(crate) struct PendingRepeat {
-    active: Option<Repeat>,
-    body: [u8; MAX_BODY],
+    active: [Option<Repeat>; 2],
+    next_send: Option<Instant>,
+    scope: Option<Scope>,
     deadline_expired: u64,
 }
 
 impl Default for PendingRepeat {
     fn default() -> Self {
         Self {
-            active: None,
-            body: [0; MAX_BODY],
+            active: [None, None],
+            next_send: None,
+            scope: None,
             deadline_expired: 0,
         }
     }
@@ -48,11 +51,40 @@ impl Default for PendingRepeat {
 
 impl PendingRepeat {
     pub(crate) fn clear(&mut self) {
-        self.active = None;
+        self.active = [None, None];
+        self.next_send = None;
+        self.scope = None;
     }
 
-    /// Only explicit live-scope deadline checks count here. Replacing a pending
-    /// copy with fresh audio or clearing its source is cancellation, not expiry.
+    fn expire(&mut self, now: Instant) {
+        for entry in &mut self.active {
+            if entry.as_ref().is_some_and(|r| now >= r.expires) {
+                self.deadline_expired += 1;
+                *entry = None;
+            }
+        }
+    }
+
+    fn push(&mut self, repeat: Repeat) {
+        // Prefer retaining first repairs over additional copies. On overflow,
+        // retire the oldest first repair so newest primaries retain protection.
+        let remove = self
+            .active
+            .iter()
+            .position(Option::is_none)
+            .or_else(|| {
+                self.active
+                    .iter()
+                    .position(|r| r.as_ref().is_some_and(|r| r.is_second))
+            })
+            .unwrap_or(0);
+        if remove == 0 {
+            self.active[0] = self.active[1].take();
+        }
+        self.active[1] = Some(repeat);
+    }
+
+    /// Scope cancellation and bounded eviction are not deadline expiration.
     pub(crate) fn take_deadline_expired(&mut self) -> u64 {
         std::mem::take(&mut self.deadline_expired)
     }
@@ -66,29 +98,40 @@ impl PendingRepeat {
         wire_bytes: usize,
         budget: &RepairBudget,
     ) {
-        self.clear();
+        if self.scope != Some(scope) {
+            self.clear();
+            self.scope = Some(scope);
+        }
+        self.expire(sent);
         let Some(kind) = kind.as_lc3_repeat() else {
             return;
         };
         if body.is_empty() || body.len() > MAX_BODY || !budget.can_repeat(sent, wire_bytes) {
             return;
         }
-        self.body[..body.len()].copy_from_slice(body);
-        self.active = Some(Repeat {
-            scope,
+        let mut saved = [0; MAX_BODY];
+        saved[..body.len()].copy_from_slice(body);
+        self.push(Repeat {
             due: sent + SPACING,
             expires: sent + FIRST_EXPIRY,
             is_second: false,
             kind,
             len: body.len(),
             wire_bytes,
+            body: saved,
         });
     }
 
     pub(crate) fn wait_time(&self, now: Instant) -> Duration {
         self.active
-            .as_ref()
-            .map_or(Duration::MAX, |r| r.due.saturating_duration_since(now))
+            .iter()
+            .flatten()
+            .map(|r| {
+                let due = self.next_send.map_or(r.due, |gate| r.due.max(gate));
+                due.min(r.expires).saturating_duration_since(now)
+            })
+            .min()
+            .unwrap_or(Duration::MAX)
     }
 
     #[cfg(test)]
@@ -112,35 +155,70 @@ impl PendingRepeat {
         clock: impl FnOnce() -> Instant,
         send: impl FnOnce(wire::Kind, &[u8]) -> bool,
     ) -> bool {
-        let Some(r) = self.active.as_ref() else {
+        if self.scope.is_some_and(|saved| saved != scope) {
+            self.clear();
+            return false;
+        }
+        self.expire(now);
+        if fresh_audio_ready || self.next_send.is_some_and(|gate| now < gate) {
+            return false;
+        }
+        let first_cost: usize = self
+            .active
+            .iter()
+            .flatten()
+            .filter(|r| !r.is_second)
+            .map(|r| r.wire_bytes)
+            .sum();
+        let all_first_paid = budget.can_repeat(now, first_cost);
+        // Recheck every copy against current feedback and the actual remaining
+        // ledger. Individually arming two entries never reserves the same credit twice.
+        let eligible = |r: &Repeat| {
+            if r.is_second {
+                budget.can_repeat_again(now, r.wire_bytes)
+            } else {
+                budget.can_repeat(now, r.wire_bytes)
+            }
+        };
+        for entry in &mut self.active {
+            if entry.as_ref().is_some_and(|r| !eligible(r)) {
+                *entry = None;
+            }
+        }
+        let first = self
+            .active
+            .iter()
+            .position(|r| r.as_ref().is_some_and(|r| !r.is_second));
+        let last = self
+            .active
+            .iter()
+            .rposition(|r| r.as_ref().is_some_and(|r| !r.is_second));
+        let selected = if all_first_paid { first } else { last }
+            .or_else(|| self.active.iter().position(Option::is_some));
+        let Some(selected) = selected else {
             return false;
         };
-        if r.scope != scope || fresh_audio_ready {
-            self.clear();
-            return false;
-        }
-        if now >= r.expires {
-            self.deadline_expired += 1;
-            self.clear();
-            return false;
-        }
+        let r = self.active[selected].as_ref().unwrap();
         if now < r.due {
+            self.next_send = Some(r.due);
             return false;
         }
-        let mut r = self.active.take().unwrap();
-        if r.is_second && !budget.can_repeat_again(now, r.wire_bytes) {
-            return false;
-        }
-        if !budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &self.body[..r.len])) {
+        let mut r = self.active[selected].take().unwrap();
+        let submitted = budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &r.body[..r.len]));
+        let completed = now.max(clock());
+        // Pace attempts as well as successes to avoid a zero-time worker wake
+        // when another entry is due after a failed first submission.
+        self.next_send = Some(completed + MIN_SEPARATION);
+        if !submitted {
             return false;
         }
         if !r.is_second && budget.can_repeat_again(now, r.wire_bytes) {
-            let completed = now.max(clock());
             r.due = (r.due + NEXT_SPACING).max(completed + MIN_SEPARATION);
             r.expires -= FIRST_EXPIRY - SECOND_EXPIRY;
             if r.due < r.expires {
                 r.is_second = true;
-                self.active = Some(r);
+                // Keep insertion order: another primary's first repair takes priority.
+                self.active[selected] = Some(r);
             }
         }
         true
@@ -185,7 +263,7 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::codec::{
-        self, repair, Arrival, Playback, PrimaryDecoder, PrimaryEncoder, PrimaryEncoding,
+        self, Arrival, Playback, PrimaryDecoder, PrimaryEncoder, PrimaryEncoding, repair,
     };
 
     fn scope() -> Scope {
@@ -214,6 +292,222 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn paired_distinct_units_keep_both_paid_first_repairs() {
+        let start = Instant::now();
+        let mut budget = RepairBudget::default();
+        // Earn 300 real saved bytes: enough for two 150-byte carriers.
+        for tick in 0..=30 {
+            budget.sent(start + ms(tick * 10), 1, 150, 0, 160);
+        }
+        let now = start + ms(300);
+        let mut proof = RepairBudget::default();
+        for tick in 0..=30 {
+            proof.sent(start + ms(tick * 10), 1, 150, 0, 160);
+        }
+        assert!(proof.spend_repeat(now, 150, || true));
+        assert!(proof.spend_repeat(now, 150, || true));
+        let mut pending = PendingRepeat::default();
+        let first = [1, 2, 3, 4];
+        let second = [9, 8, 7, 6];
+        pending.arm(scope(), now, wire::Kind::Lc3Audio, &first, 150, &budget);
+        // A ready primary has priority, but its predecessor remains useful.
+        assert!(!pending.send_due(now, scope(), true, &mut budget, |_, _| unreachable!()));
+        pending.arm(scope(), now, wire::Kind::Lc3Audio, &second, 150, &budget);
+        let mut copies = Vec::new();
+        for delay in [3, 4] {
+            assert!(pending.send_due_with_clock(
+                now + ms(delay),
+                scope(),
+                false,
+                &mut budget,
+                || now + ms(delay),
+                |kind, body| {
+                    assert_eq!(kind, wire::Kind::Lc3Repeat);
+                    copies.push(body.to_vec());
+                    true
+                }
+            ));
+        }
+        assert_eq!(copies, [first.to_vec(), second.to_vec()]);
+        assert!(!budget.can_repeat(now + ms(4), 150));
+        assert_eq!(pending.wait_time(now + ms(4)), Duration::MAX);
+    }
+
+    #[test]
+    fn pair_retention_preserves_scarce_credit_newest_priority() {
+        let start = Instant::now();
+        for (saved, expected) in [(299, vec![2]), (300, vec![1, 2])] {
+            let mut budget = RepairBudget::default();
+            budget.sent(start, 1, 150, 0, 150 + saved);
+            let now = start + ms(10);
+            budget.sent(now, 1, 150, 0, 150 + saved);
+            let mut pending = PendingRepeat::default();
+            pending.arm(scope(), now, wire::Kind::Lc3Audio, &[1], 150, &budget);
+            pending.arm(scope(), now, wire::Kind::Lc3Audio, &[2], 150, &budget);
+            let mut actual = Vec::new();
+            for delay in [3, 4] {
+                pending.send_due_with_clock(
+                    now + ms(delay),
+                    scope(),
+                    false,
+                    &mut budget,
+                    || now + ms(delay),
+                    |_, body| {
+                        actual.push(body[0]);
+                        true
+                    },
+                );
+            }
+            assert_eq!(actual, expected, "saved {saved}");
+        }
+    }
+
+    #[test]
+    fn pair_retention_bounds_scope_spacing_and_failed_submissions() {
+        let start = Instant::now();
+        let now = start + ms(10);
+        let funded = || {
+            let mut b = RepairBudget::default();
+            b.sent(start, 1, 150, 0, 450);
+            b.sent(now, 1, 150, 0, 450);
+            b
+        };
+        let arm = |p: &mut PendingRepeat, b: &RepairBudget, id| {
+            p.arm(scope(), now, wire::Kind::Lc3Audio, &[id], 150, b);
+        };
+        // More than two queued primaries keeps the newest two only.
+        let mut b = funded();
+        let mut p = PendingRepeat::default();
+        for id in 1..=3 {
+            arm(&mut p, &b, id);
+        }
+        let completed = now + Duration::from_micros(4_500);
+        assert!(p.send_due_with_clock(
+            now + ms(3),
+            scope(),
+            false,
+            &mut b,
+            || completed,
+            |_, bytes| {
+                assert_eq!(bytes, &[2]);
+                true
+            }
+        ));
+        assert_eq!(p.wait_time(completed), ms(1));
+        assert!(!p.send_due(now + ms(5), scope(), false, &mut b, |_, _| unreachable!()));
+        assert!(p.send_due_with_clock(
+            completed + ms(1),
+            scope(),
+            false,
+            &mut b,
+            || completed + ms(1),
+            |_, bytes| {
+                assert_eq!(bytes, &[3]);
+                true
+            }
+        ));
+        assert!(!b.can_repeat(now + ms(6), 150));
+
+        // Failure removes only the attempted repair and spends no saved bytes.
+        let mut b = funded();
+        let mut p = PendingRepeat::default();
+        arm(&mut p, &b, 1);
+        arm(&mut p, &b, 2);
+        assert!(!p.send_due(now + ms(3), scope(), false, &mut b, |_, _| false));
+        assert!(b.can_repeat(now + ms(3), 300));
+        assert_eq!(p.wait_time(now + ms(3)), ms(1));
+        assert!(p.send_due_with_clock(
+            now + ms(4),
+            scope(),
+            false,
+            &mut b,
+            || now + ms(4),
+            |_, bytes| {
+                assert_eq!(bytes, &[2]);
+                true
+            }
+        ));
+        assert!(b.can_repeat(now + ms(4), 150));
+
+        // Scope retirement removes both entries, including the spacing gate.
+        for field in 0..3 {
+            let mut b = funded();
+            let mut p = PendingRepeat::default();
+            arm(&mut p, &b, 1);
+            arm(&mut p, &b, 2);
+            let mut changed = scope();
+            match field {
+                0 => changed.source += 1,
+                1 => changed.generation += 1,
+                _ => changed.peer.epoch = [2; 16],
+            }
+            assert!(!p.send_due(now + ms(3), changed, false, &mut b, |_, _| unreachable!()));
+            assert_eq!(p.wait_time(now), Duration::MAX);
+            assert_eq!(p.take_deadline_expired(), 0);
+            assert!(b.can_repeat(now, 300));
+        }
+        let mut b = funded();
+        let mut p = PendingRepeat::default();
+        arm(&mut p, &b, 1);
+        arm(&mut p, &b, 2);
+        // A real intervening charge revokes joint funding after enqueue.
+        assert!(b.spend_repeat(now, 150, || true));
+        assert!(p.send_due_with_clock(
+            now + ms(3),
+            scope(),
+            false,
+            &mut b,
+            || now + ms(3),
+            |_, bytes| {
+                assert_eq!(bytes, &[2]);
+                true
+            }
+        ));
+        assert!(!p.send_due(now + ms(4), scope(), false, &mut b, |_, _| unreachable!()));
+        assert_eq!(p.wait_time(now + ms(4)), Duration::MAX);
+    }
+
+    #[test]
+    fn pair_waits_for_newest_when_scarce_and_expires_each_old_entry() {
+        let start = Instant::now();
+        let now = start + ms(10);
+        let mut b = RepairBudget::default();
+        b.sent(start, 1, 150, 0, 449);
+        b.sent(now, 1, 150, 0, 449);
+        let mut p = PendingRepeat::default();
+        p.arm(scope(), now, wire::Kind::Lc3Audio, &[1], 150, &b);
+        p.arm(scope(), now + ms(2), wire::Kind::Lc3Audio, &[2], 150, &b);
+        assert!(!p.send_due(now + ms(3), scope(), false, &mut b, |_, _| unreachable!()));
+        assert_eq!(p.wait_time(now + ms(3)), ms(2));
+        assert!(b.can_repeat(now + ms(3), 299));
+        assert!(p.send_due_with_clock(
+            now + ms(5),
+            scope(),
+            false,
+            &mut b,
+            || now + ms(5),
+            |_, bytes| {
+                assert_eq!(bytes, &[2]);
+                true
+            }
+        ));
+        assert!(!p.send_due(now + ms(6), scope(), false, &mut b, |_, _| unreachable!()));
+        assert_eq!(p.wait_time(now + ms(6)), Duration::MAX);
+
+        let mut p = PendingRepeat::default();
+        let mut b = RepairBudget::default();
+        b.sent(start, 1, 150, 0, 450);
+        b.sent(now, 1, 150, 0, 450);
+        p.arm(scope(), now, wire::Kind::Lc3Audio, &[1], 150, &b);
+        p.arm(scope(), now, wire::Kind::Lc3Audio, &[2], 150, &b);
+        assert!(!p.send_due(now + ms(8), scope(), true, &mut b, |_, _| unreachable!()));
+        assert_eq!(p.take_deadline_expired(), 2);
+        assert_eq!(p.take_deadline_expired(), 0);
+        assert_eq!(p.wait_time(now + ms(8)), Duration::MAX);
+        assert!(b.can_repeat(now + ms(8), 300));
     }
 
     #[test]
@@ -483,8 +777,6 @@ mod tests {
             (changed, 3, false),
             (routed, 3, false),
             (new_peer, 3, false),
-            (link, 3, true),
-            (link, 7, true),
             (link, 8, false),
         ] {
             pending.arm(link, now, wire::Kind::Lc3Audio, &payload, wire, &budget);
@@ -505,13 +797,34 @@ mod tests {
             assert!(budget.can_repeat(now, wire));
         }
         pending.arm(link, now, wire::Kind::Lc3Audio, &payload, wire, &budget);
+        for delay in [3, 7] {
+            assert!(!pending.send_due(
+                now + ms(delay),
+                link,
+                true,
+                &mut budget,
+                |_, _| unreachable!()
+            ));
+            assert!(budget.can_repeat(now, wire));
+        }
+        assert!(!pending.send_due(now + ms(8), link, true, &mut budget, |_, _| unreachable!()));
+        assert_eq!(pending.take_deadline_expired(), 1);
+        assert_eq!(pending.wait_time(now + ms(8)), Duration::MAX);
+        pending.arm(link, now, wire::Kind::Lc3Audio, &payload, wire, &budget);
         assert!(!pending.send_due(now + ms(3), link, false, &mut budget, |_, _| false));
         assert_eq!(pending.wait_time(now), Duration::MAX);
         assert_eq!(pending.take_deadline_expired(), 0);
         assert!(budget.can_repeat(now, wire));
-        pending.arm(link, now, wire::Kind::Lc3Audio, &payload, wire, &budget);
+        pending.arm(
+            link,
+            now + ms(4),
+            wire::Kind::Lc3Audio,
+            &payload,
+            wire,
+            &budget,
+        );
         assert!(
-            pending.send_due(now + ms(3), link, false, &mut budget, |_, body| body
+            pending.send_due(now + ms(7), link, false, &mut budget, |_, body| body
                 == payload)
         );
         assert!(!budget.can_repeat(now, wire));
