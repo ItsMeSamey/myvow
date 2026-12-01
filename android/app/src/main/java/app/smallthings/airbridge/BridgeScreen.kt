@@ -880,7 +880,7 @@ internal class BridgeScreen(
         val dialog = NativeActionSheet.create(
             anchor = toolbar,
             initialStyle = reverbActionSheetStyle(environment.theme),
-            title = activity.getString(R.string.device_audio_title, device.name),
+            title = activity.getString(R.string.settings_title),
             onDismiss = ::closeSettingsDialog,
             statusBarProtection = ReverbDesign.statusBarProtection(activity, environment.theme),
             entryEdge = NativeDialogEdge.TOP,
