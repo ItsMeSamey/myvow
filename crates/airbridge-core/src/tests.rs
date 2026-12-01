@@ -205,7 +205,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
     };
     let probe = |checkpoint, fail_combined| {
         let mut sent = Vec::new();
-        s.send_heartbeat(bind(), checkpoint, || true, |_, kind, bytes| {
+        s.send_heartbeat(bind(), checkpoint, None, || true, |_, kind, bytes| {
             sent.push((kind, bytes.to_vec()));
             !(fail_combined && bytes.len() == silence_run::TIMED_PING_SPAN_BYTES)
         });
@@ -244,7 +244,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
     check_split(&failed[1..], true); // local send failure falls back immediately
     let current = std::cell::Cell::new(true);
     let mut retired = Vec::new();
-    s.send_heartbeat(bind(), Some(span), || current.get(), |_, kind, bytes| {
+    s.send_heartbeat(bind(), Some(span), None, || current.get(), |_, kind, bytes| {
         retired.push((kind, bytes.to_vec()));
         !current.replace(false)
     });
