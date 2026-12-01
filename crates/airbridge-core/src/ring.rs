@@ -16,7 +16,16 @@ pub(crate) const RECOVERY_MIN_SKIP: usize = 84;
 pub(crate) const RECOVERY_MAX_SKIP: usize = 960;
 pub(crate) const RECOVERY_WINDOW: usize = 144;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryAttempt {
+    Unavailable,
+    ShapeRejected,
+    Skipped(usize),
+}
+
+#[derive(Clone, Copy)]
 enum SpliceCheck {
+    Unavailable,
     Accept,
     DifferentContent,
     Reject,
@@ -291,12 +300,20 @@ impl SampleRing {
         read
     }
 
+    #[cfg(test)]
+    pub(crate) fn recovery_skip(&self, limit: usize, blend: usize, phase: u32) -> Option<usize> {
+        match self.probe_recovery_skip(limit, blend, phase) {
+            RecoveryAttempt::Skipped(frames) => Some(frames),
+            _ => None,
+        }
+    }
+
     /// Match both channels against the same buffered waveform offset. The
     /// caller reserves one full callback plus the selected skip before reading.
-    pub(crate) fn recovery_skip(&self, limit: usize, blend: usize, phase: u32) -> Option<usize> {
+    pub(crate) fn probe_recovery_skip(&self, limit: usize, blend: usize, phase: u32) -> RecoveryAttempt {
         debug_assert!((2..=RECOVERY_WINDOW).contains(&blend));
         if limit < RECOVERY_MIN_SKIP {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
         let start = self.read.0.load(Ordering::Relaxed);
         let available = self.nominal_write_cursor().wrapping_sub(start) / CHANNELS;
@@ -304,7 +321,7 @@ impl SampleRing {
             .min(RECOVERY_MAX_SKIP)
             .min(available.saturating_sub(RECOVERY_WINDOW + usize::from(phase != 0)));
         if limit < RECOVERY_MIN_SKIP {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
 
         // Correlation inspects future samples without committing them to an
@@ -314,7 +331,7 @@ impl SampleRing {
             .standby()
             .is_some_and(|slot| slot.intersects(start, scan))
         {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
 
         let reference: [[i64; CHANNELS]; RECOVERY_WINDOW / RECOVERY_STRIDE] =
@@ -366,27 +383,36 @@ impl SampleRing {
             }
         }
         if best_score.0 {
-            return None;
+            return RecoveryAttempt::ShapeRejected;
         }
 
-        match self.check_recovery_splice(start, best, blend, phase, available) {
-            SpliceCheck::Accept => return Some(best),
-            SpliceCheck::Reject => return None,
-            SpliceCheck::DifferentContent => {}
+        let primary = self.check_recovery_splice(start, best, blend, phase, available);
+        match primary {
+            SpliceCheck::Accept => return RecoveryAttempt::Skipped(best),
+            SpliceCheck::Reject => return RecoveryAttempt::ShapeRejected,
+            SpliceCheck::Unavailable | SpliceCheck::DifferentContent => {}
         }
         let center = pure.3 .0;
         let first = center
             .saturating_sub(RECOVERY_LAG_STRIDE - 1)
             .max(RECOVERY_MIN_SKIP);
         let last = (center + RECOVERY_LAG_STRIDE - 1).min(limit);
-        let alternative = (first..=last).min_by_key(|&n| (score(n), std::cmp::Reverse(n)))?;
-        (alternative != best
-            && !score(alternative).0
-            && matches!(
-                self.check_recovery_splice(start, alternative, blend, phase, available),
-                SpliceCheck::Accept
-            ))
-        .then_some(alternative)
+        let Some(alternative) = (first..=last).min_by_key(|&n| (score(n), std::cmp::Reverse(n))) else {
+            return RecoveryAttempt::Unavailable;
+        };
+        let rejected = if matches!(primary, SpliceCheck::Unavailable) {
+            RecoveryAttempt::Unavailable
+        } else {
+            RecoveryAttempt::ShapeRejected
+        };
+        if alternative == best || score(alternative).0 {
+            return rejected;
+        }
+        match self.check_recovery_splice(start, alternative, blend, phase, available) {
+            SpliceCheck::Accept => RecoveryAttempt::Skipped(alternative),
+            SpliceCheck::Unavailable => RecoveryAttempt::Unavailable,
+            SpliceCheck::Reject | SpliceCheck::DifferentContent => rejected,
+        }
     }
 
     fn check_recovery_splice(
@@ -456,7 +482,7 @@ impl SampleRing {
                         .standby()
                         .is_some_and(|s| s.intersects(start, end * CHANNELS))
                 {
-                    return SpliceCheck::DifferentContent;
+                    return SpliceCheck::Unavailable;
                 }
                 let mut stationary = [false; CHANNELS];
                 for begin in (0..best).step_by(24) {

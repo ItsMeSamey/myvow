@@ -665,6 +665,8 @@ pub(crate) struct Playback {
     provisional: VecDeque<MissingSlot>,
     finalized_packets: u64,
     decode_evidence: DecodeEvidence,
+    #[cfg(test)]
+    adjacent_native_cadence_disabled: bool,
     quality: crate::quality::SourceQuality,
     deadline_misses: DeadlineMissRun,
     highest_received: Option<u64>,
@@ -774,6 +776,8 @@ impl Playback {
             provisional: VecDeque::with_capacity(16),
             finalized_packets: 0,
             decode_evidence: DecodeEvidence::default(),
+            #[cfg(test)]
+            adjacent_native_cadence_disabled: false,
             quality: crate::quality::SourceQuality::default(),
             deadline_misses: DeadlineMissRun::default(),
             highest_received: None,
@@ -875,6 +879,37 @@ impl Playback {
         } else {
             self.applied_extra
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_adjacent_native_cadence_for_test(&mut self) {
+        self.adjacent_native_cadence_disabled = true;
+    }
+
+    // Preserve the ordinary cadence when the live route already holds the
+    // exact adjacent original through that deadline.
+    fn adjacent_native_conceal_due(
+        &self, now: Instant, ordinary_due: Instant,
+        reset_due: Instant, next: u64, slots: u8, retire: bool,
+        published: Option<u64>, capacity: Option<OutputCapacity>,
+    ) -> Instant {
+        #[cfg(test)]
+        if self.adjacent_native_cadence_disabled {
+            return reset_due;
+        }
+        let first = self.blocks.iter().min_by_key(|block| block.sequence);
+        let playing = capacity.and_then(|capacity| capacity.playing_route);
+        let eligible = !retire && slots == 1 && self.expected_slots == 1
+            && now <= ordinary_due && ordinary_due <= reset_due
+            && published.is_some() && published == playing
+            && first.is_some_and(|block| {
+                block.sequence == next && block.slots == 1 && block.next_slots == 1
+                    && !block.protected && matches!(block.delivery, Delivery::Original)
+                    && block.received <= now && block.expires >= ordinary_due
+                    && block.format.channels().is_some_and(|channels|
+                        crate::lc3::valid_original(channels, block.parts().primary()))
+            });
+        if eligible { ordinary_due } else { reset_due }
     }
 
     fn effective_target_extra(&self) -> usize {
@@ -2958,6 +2993,16 @@ impl Playback {
                 self.reset_measured_hold();
                 let after = sequence + u64::from(slots);
                 let due = now + self.hold();
+                let due = self.adjacent_native_conceal_due(
+                    now,
+                    base + FRAME_TIME * u32::from(self.expected_slots),
+                    due,
+                    after,
+                    slots,
+                    retire,
+                    published_route,
+                    capacity,
+                );
                 let first = self.blocks.iter().min_by_key(|block| block.sequence);
                 self.next = first.map(|primary| {
                     let start =
@@ -4022,3 +4067,6 @@ mod tests {
 
 #[cfg(test)]
 mod silent_span_pcm_tests;
+
+#[cfg(test)]
+mod adjacent_native_cadence_tests;

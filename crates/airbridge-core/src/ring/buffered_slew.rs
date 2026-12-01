@@ -107,6 +107,50 @@ impl BufferedReader {
         }
     }
 
+    /// Read only normally published frames and retain full FIR support after
+    /// the callback. A parked demand source cannot fund learned repayment.
+    pub(crate) fn read_nominal_advance(
+        &self,
+        queue: &SampleRing,
+        output: &mut [i16],
+        phase: &mut u32,
+        rate: u32,
+        extra_step: u32,
+        extra_budget: u32,
+        spent: u32,
+        reserve: usize,
+    ) -> Option<(ResampledRead, u32)> {
+        let start = queue.read.0.load(Ordering::Relaxed);
+        let requested = output.len() / CHANNELS;
+        let mut plan = queue.demand_read_plan(start, requested, *phase, rate, 0, 0);
+        let available = plan.nominal_frames;
+        let advance = (requested as u64 * u64::from(extra_step)).min(u64::from(extra_budget));
+        let end = u64::from(*phase) + requested as u64 * u64::from(rate) + advance;
+        let frames = end.div_ceil(u64::from(RESAMPLE_UNIT)) as usize;
+        if frames.saturating_add(reserve.max(BUFFERED_SUPPORT_FRAMES)) > available
+            || queue.standby().is_some_and(|slot| {
+                slot.intersects(start, (frames + BUFFERED_SUPPORT_FRAMES) * CHANNELS)
+            })
+        {
+            return None;
+        }
+        plan.usable_frames = available;
+        plan.first_extra_output = requested;
+        let input = queue.reader(start, (frames + BUFFERED_SUPPORT_FRAMES) * CHANNELS);
+        if input.overlay.is_some() {
+            return None;
+        }
+        let rate = Rate {
+            nominal: rate,
+            extra_step: extra_step as i32,
+            extra_budget,
+            spent,
+        };
+        Some(self.render(
+            queue, start, &plan, output, phase, rate, |p| input.sample(p), |_| available,
+        ))
+    }
+
     fn render(
         &self,
         queue: &SampleRing,

@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ring::{
-    SampleRing, RECOVERY_MAX_SKIP, RECOVERY_MIN_SKIP, RECOVERY_WINDOW, RESAMPLE_UNIT,
+    RecoveryAttempt, SampleRing, RECOVERY_MAX_SKIP, RECOVERY_MIN_SKIP, RECOVERY_WINDOW, RESAMPLE_UNIT,
 };
 use crate::{CHANNELS, SAMPLE_RATE};
 
@@ -33,6 +33,85 @@ const ORDINARY_DEBT_MASK: u64 = (1 << DEBT_BITS) - 1;
 const BUFFERED_SOURCE: u64 = 1 << (2 * DEBT_BITS);
 const RECOVERY_MASK: u64 = BUFFERED_SOURCE - 1;
 const ROUTE_STATE_MASK: u64 = (BUFFERED_SOURCE << 1) - 1;
+
+// The existing 16/32768 step is about 488 ppm, a slight pitch shift.
+const LEARNED_REPAYMENT_STEP: u32 = BUFFERED_EXTRA_STEP;
+const NO_LEARNED_ROUTE: u64 = u64::MAX;
+
+/// One render callback owns this lane. The producer owns only the debt
+/// receipt. Keep already-consumed whole frames apart from FIR fractional
+/// history until a single same-route debit can settle.
+struct LearnedRepayment {
+    route: AtomicU64,
+    fraction: AtomicU32,
+    authorized: AtomicBool,
+    unsettled: AtomicUsize,
+    exhausted: AtomicUsize,
+    #[cfg(test)]
+    disabled: AtomicBool,
+    #[cfg(test)]
+    retired: AtomicUsize,
+    #[cfg(test)]
+    exhausted_retired: AtomicUsize,
+}
+
+impl LearnedRepayment {
+    fn new() -> Self {
+        Self {
+            route: AtomicU64::new(NO_LEARNED_ROUTE),
+            fraction: AtomicU32::new(0),
+            authorized: AtomicBool::new(false),
+            unsettled: AtomicUsize::new(0),
+            exhausted: AtomicUsize::new(0),
+            #[cfg(test)]
+            disabled: AtomicBool::new(false),
+            #[cfg(test)]
+            retired: AtomicUsize::new(0),
+            #[cfg(test)]
+            exhausted_retired: AtomicUsize::new(0),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        #[cfg(test)]
+        { !self.disabled.load(Ordering::Relaxed) }
+        #[cfg(not(test))]
+        { true }
+    }
+
+    fn clear(&self) {
+        self.route.store(NO_LEARNED_ROUTE, Ordering::Relaxed);
+        self.fraction.store(0, Ordering::Relaxed);
+        self.authorized.store(false, Ordering::Relaxed);
+        self.unsettled.store(0, Ordering::Relaxed);
+        self.exhausted.store(0, Ordering::Relaxed);
+    }
+
+    fn settle(&self, debit: impl FnOnce(usize) -> bool) {
+        let advanced = self.unsettled.load(Ordering::Relaxed);
+        let exhausted = self.exhausted.load(Ordering::Relaxed);
+        let frames = advanced + exhausted;
+        if frames != 0 && debit(frames) {
+            self.unsettled.store(0, Ordering::Relaxed);
+            self.exhausted.store(0, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                self.retired.fetch_add(advanced, Ordering::Relaxed);
+                self.exhausted_retired.fetch_add(exhausted, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn unpaid(&self) -> usize {
+        self.unsettled.load(Ordering::Relaxed) + self.exhausted.load(Ordering::Relaxed)
+    }
+
+    fn book(&self, advance: u32) {
+        let combined = self.fraction.load(Ordering::Relaxed) + advance;
+        self.fraction.store(combined % RESAMPLE_UNIT, Ordering::Relaxed);
+        self.unsettled.fetch_add((combined / RESAMPLE_UNIT) as usize, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct RecoveryDebt {
@@ -74,6 +153,11 @@ pub(super) fn priority_target_frames(strength: u8) -> usize {
 
 pub(super) fn maximum_source_frames(output_frames: usize) -> usize {
     (output_frames * (RESAMPLE_UNIT + MAX_CORRECTION) as usize).div_ceil(RESAMPLE_UNIT as usize)
+}
+
+fn actual_extra_advance(consumed: usize, before: u32, after: u32, frames: usize, rate: u32) -> i64 {
+    consumed as i64 * i64::from(RESAMPLE_UNIT) + i64::from(after) - i64::from(before)
+        - frames as i64 * i64::from(rate)
 }
 
 /// Maximum output frames this source prefix could supply, even starting at
@@ -354,6 +438,8 @@ pub(crate) struct Playout {
     reserve_callback: AtomicUsize,
     reserve_silence: AtomicUsize,
     phase: AtomicU32,
+    #[cfg(test)]
+    last_playback_rate: AtomicU32,
     rate: AtomicU32,
     average_queue: AtomicUsize,
     clock: ClockEvidence,
@@ -377,6 +463,11 @@ pub(crate) struct Playout {
     recovery_credit: AtomicUsize,
     recovery_probe_wait: AtomicUsize,
     recovery_spliced: AtomicU64,
+    learned_repayment: LearnedRepayment,
+    #[cfg(test)]
+    measured_frame_ledger: [AtomicUsize; 3],
+    #[cfg(test)]
+    research_debt_saturated: AtomicBool,
     faded_out: AtomicBool,
     tail: [AtomicI16; CHANNELS],
     device_tail: [AtomicI16; CHANNELS],
@@ -398,6 +489,8 @@ impl Playout {
             reserve_callback: AtomicUsize::new(0),
             reserve_silence: AtomicUsize::new(0),
             phase: AtomicU32::new(0),
+            #[cfg(test)]
+            last_playback_rate: AtomicU32::new(RESAMPLE_UNIT),
             rate: AtomicU32::new(RESAMPLE_UNIT),
             average_queue: AtomicUsize::new(0),
             clock: ClockEvidence::default(),
@@ -421,6 +514,11 @@ impl Playout {
             recovery_credit: AtomicUsize::new(0),
             recovery_probe_wait: AtomicUsize::new(0),
             recovery_spliced: AtomicU64::new(0),
+            learned_repayment: LearnedRepayment::new(),
+            #[cfg(test)]
+            measured_frame_ledger: std::array::from_fn(|_| AtomicUsize::new(0)),
+            #[cfg(test)]
+            research_debt_saturated: AtomicBool::new(false),
             faded_out: AtomicBool::new(false),
             tail: std::array::from_fn(|_| AtomicI16::new(0)),
             device_tail: std::array::from_fn(|_| AtomicI16::new(0)),
@@ -460,6 +558,7 @@ impl Playout {
         self.qualified_rate.store(RESAMPLE_UNIT, Ordering::Relaxed);
         self.was_buffered.store(false, Ordering::Relaxed);
         self.reset_buffered_advances();
+        self.learned_repayment.clear();
         self.faded_out.store(false, Ordering::Relaxed);
         for sample in &self.tail {
             sample.store(0, Ordering::Relaxed);
@@ -504,10 +603,8 @@ impl Playout {
     }
 
     pub(crate) fn add_split_recovery_frames_for(&self, epoch: u64, frames: usize, learned: usize) -> bool {
-        let added = frames != 0
-            && self
-                .recovery
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        let commit = (frames != 0).then(|| {
+            self.recovery.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                     if state & !ROUTE_STATE_MASK != epoch {
                         return None;
                     }
@@ -519,11 +616,20 @@ impl Playout {
                     pending.ordinary += added - measured;
                     Some(pending.pack(state))
                 })
-                .is_ok();
-        if added {
-            self.interrupt_buffered_qualification();
+        });
+        let Some(Ok(previous)) = commit else { return false };
+        #[cfg(test)]
+        {
+            let room = MAX_RECOVERY_DEBT - RecoveryDebt::unpack(previous).total();
+            if frames > room {
+                self.research_debt_saturated.store(true, Ordering::Relaxed);
+            }
+            self.measured_frame_ledger[0].fetch_add(learned.min(frames).min(room), Ordering::Relaxed);
         }
-        added
+        #[cfg(not(test))]
+        let _ = previous;
+        self.interrupt_buffered_qualification();
+        true
     }
 
     pub(crate) fn interrupt_buffered_qualification(&self) {
@@ -572,8 +678,81 @@ impl Playout {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn research_debt_saturated(&self) -> bool {
+        self.research_debt_saturated.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_frame_ledger(&self) -> ([usize; 3], usize) {
+        let pending = RecoveryDebt::unpack(self.recovery.load(Ordering::Acquire)).learned;
+        (std::array::from_fn(|i| self.measured_frame_ledger[i].load(Ordering::Relaxed)), pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_learned_repayment_for_test(&self) {
+        self.learned_repayment.disabled.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn playback_clock_for_test(&self) -> (u32, u32) {
+        (self.phase.load(Ordering::Relaxed), self.last_playback_rate.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn learned_repayment_research_state(&self) -> (u32, usize, usize) {
+        let lane = &self.learned_repayment;
+        (lane.fraction.load(Ordering::Relaxed), lane.unsettled.load(Ordering::Relaxed),
+         lane.retired.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn learned_repayment_exhaustion_state(&self) -> (usize, usize) {
+        let lane = &self.learned_repayment;
+        (lane.exhausted.load(Ordering::Relaxed), lane.exhausted_retired.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn recovery_spliced_frames(&self) -> u64 {
         self.recovery_spliced.load(Ordering::Relaxed)
+    }
+
+    // A physical trim/dry timeline may retire its own remaining debt. Whole
+    // frames already consumed by this lane are reserved for their own debit.
+    fn retire_playout_timeline(&self, receipt: u64, removed: usize) {
+        let lane = &self.learned_repayment;
+        let route = receipt & !ROUTE_STATE_MASK;
+        if !lane.enabled() || lane.route.load(Ordering::Relaxed) != route {
+            self.spend_recovery(receipt, removed.min(RecoveryDebt::unpack(receipt).total()));
+            return;
+        }
+        let current = self.recovery.load(Ordering::Acquire);
+        if current & !ROUTE_STATE_MASK != route {
+            lane.clear();
+            return;
+        }
+        lane.fraction.store(0, Ordering::Relaxed);
+        lane.authorized.store(false, Ordering::Relaxed);
+        let unsettled = lane.unpaid();
+        let pending = RecoveryDebt::unpack(current);
+        let prior = RecoveryDebt::unpack(receipt);
+        let learned = removed.min(pending.learned.min(prior.learned).saturating_sub(unsettled));
+        let ordinary = removed.saturating_sub(learned).min(pending.ordinary.min(prior.ordinary));
+        self.spend_recovery_parts(current, ordinary, learned);
+    }
+
+    fn settle_learned_repayment(&self, receipt: u64) {
+        let lane = &self.learned_repayment;
+        lane.settle(|frames| {
+            if !self.spend_recovery_parts(receipt, 0, frames) {
+                return false;
+            }
+            // A concurrent deposit after this debit cannot inherit an old
+            // waveform authorization, even before the next callback.
+            if frames == RecoveryDebt::unpack(receipt).learned {
+                lane.authorized.store(false, Ordering::Relaxed);
+            }
+            true
+        });
     }
 
     fn spend_recovery(&self, receipt: u64, frames: usize) -> bool {
@@ -710,9 +889,7 @@ impl Playout {
             available -= dropped;
             self.phase.store(0, Ordering::Relaxed);
             self.reset_buffered_advances();
-            self.spend_recovery(
-                initial_receipt, dropped.min(RecoveryDebt::unpack(initial_receipt).total()),
-            );
+            self.retire_playout_timeline(initial_receipt, dropped);
             self.reset_recovery_pacing();
             dropped
         } else {
@@ -768,14 +945,40 @@ impl Playout {
             self.next_rate(drift_queue, target, requested)
         };
         let rate = fit_rate(preferred, phase, available, requested);
+        #[cfg(test)]
+        self.last_playback_rate.store(rate, Ordering::Relaxed);
         let uninterrupted = !self.take_buffered_interruption();
         let stable = uninterrupted
             && buffered
             && !recovering
             && dropped == 0
             && available > target.max(requested) + maximum_source_frames(requested) + DEADBAND;
-        let (automatic, automatic_step, automatic_budget) =
-            self.buffered_adjustment(buffered, stable, available, requested, target);
+        let lane = &self.learned_repayment;
+        let route = receipt & !ROUTE_STATE_MASK;
+        let enabled = lane.enabled() && !self.reset_pending.load(Ordering::Acquire);
+        let (fraction, retry) = if enabled {
+            if lane.route.load(Ordering::Relaxed) != route {
+                lane.clear();
+            } else if pending.learned == 0 && lane.fraction.load(Ordering::Relaxed) == 0
+                && lane.unpaid() == 0
+            {
+                lane.clear();
+            }
+            (lane.fraction.load(Ordering::Relaxed), lane.unpaid() != 0)
+        } else {
+            (0, false)
+        };
+        let keeps_reader = fraction != 0 || retry;
+        if retry {
+            self.settle_learned_repayment(receipt);
+        }
+        // An existing FIR fraction owns the callback even during a pause.
+        // Do not have the automatic path discard that history on a mode flip.
+        let (automatic, automatic_step, automatic_budget) = if keeps_reader {
+            (self.buffered_extra_spent.load(Ordering::Relaxed), 0, 0)
+        } else {
+            self.buffered_adjustment(buffered, stable, available, requested, target)
+        };
         let mut priority = self.priority_advance.load(Ordering::Relaxed);
         if !buffered && priority != 0 && priority.is_multiple_of(RESAMPLE_UNIT) {
             // Ordinary queue control has resumed ownership of this whole-frame depth.
@@ -834,20 +1037,107 @@ impl Playout {
                 false,
             )
         };
-        let skip = self.recovery_skip(
-            queue,
-            receipt,
-            emergency_target,
-            available,
-            requested,
-            phase,
-        );
+        let attempt = if keeps_reader {
+            RecoveryAttempt::Unavailable
+        } else {
+            self.recovery_skip(queue, receipt, emergency_target, available, requested, phase)
+        };
+        let skip = match attempt {
+            RecoveryAttempt::Skipped(frames) => {
+                if enabled {
+                    lane.clear();
+                }
+                Some(frames)
+            }
+            RecoveryAttempt::ShapeRejected if enabled && pending.ordinary == 0 && pending.learned != 0 => {
+                lane.route.store(route, Ordering::Relaxed);
+                lane.authorized.store(true, Ordering::Relaxed);
+                None
+            }
+            _ => None,
+        };
+        let phase_before = phase;
+        let competing = pending.ordinary != 0 || extra_step != 0 || !spent.is_multiple_of(RESAMPLE_UNIT);
+        let can_advance = enabled && skip.is_none() && !retry && dropped == 0 && uninterrupted
+            && pending.learned != 0 && (!competing || fraction != 0)
+            && lane.authorized.load(Ordering::Relaxed) && lane.route.load(Ordering::Relaxed) == route
+            && self.recovery_epoch() == route && !self.reset_pending.load(Ordering::Acquire);
+        let learned_budget = if can_advance {
+            let budget = pending.learned as u32 * RESAMPLE_UNIT - fraction;
+            if competing {
+                // Finish only the fraction this lane already owns. The next
+                // callback can hand back an integral position without a jump.
+                budget.min(RESAMPLE_UNIT - fraction)
+            } else {
+                budget
+            }
+        } else {
+            0
+        };
+        let learned = if learned_budget != 0 {
+            let before = queue.read_cursor();
+            self.buffered_reader.read_nominal_advance(
+                queue, output, &mut phase, rate, LEARNED_REPAYMENT_STEP,
+                learned_budget, fraction, emergency_target.saturating_sub(DEADBAND),
+            ).map(|(read, spent)| (read, spent, before))
+        } else {
+            None
+        };
         #[cfg(feature = "audio-latency")]
-        let initial_phase = phase;
+        let (mapping_start, mapping_step, mapping_budget) = if learned.is_some() {
+            (fraction, LEARNED_REPAYMENT_STEP as i32, learned_budget)
+        } else if keeps_reader {
+            (fraction, 0, 0)
+        } else {
+            (spent, extra_step, extra_budget)
+        };
         let read = if let Some(skip) = skip {
             self.recovery_spliced
                 .fetch_add(skip as u64, Ordering::Relaxed);
             queue.pop_recovery(output, phase, skip)
+        } else if let Some((read, next_fraction, before)) = learned {
+            let consumed = queue.read_cursor().wrapping_sub(before) / CHANNELS;
+            let advance = actual_extra_advance(consumed, phase_before, phase, requested, rate);
+            // This path proved full nominal support including the trailing
+            // filter margin. A changed route still cannot debit its successor.
+            if read.samples == requested * CHANNELS
+                && next_fraction.checked_sub(fraction).map(i64::from) == Some(advance)
+                && self.recovery_epoch() == route
+                && !self.reset_pending.load(Ordering::Acquire)
+            {
+                lane.book(advance as u32);
+                self.settle_learned_repayment(receipt);
+            } else if self.recovery_epoch() != route || self.reset_pending.load(Ordering::Acquire) {
+                lane.clear();
+            } else {
+                // A reserved nominal read has full support. Preserve the
+                // fractional position if an invariant is ever violated.
+                debug_assert!(false, "reserved learned read did not reconcile");
+                lane.authorized.store(false, Ordering::Relaxed);
+                lane.fraction.store(next_fraction % RESAMPLE_UNIT, Ordering::Relaxed);
+            }
+            read
+        } else if keeps_reader {
+            // Pausing the advance must not hand a fractional timeline back to
+            // the ordinary resampler or rely on a parked source for repayment.
+            let before_read = self.recovery.load(Ordering::Acquire);
+            let (read, retained) =
+                self.buffered_reader.read(queue, output, &mut phase, rate, 0, 0, fraction);
+            lane.fraction.store(retained, Ordering::Relaxed);
+            if fraction != 0 && retained == 0 {
+                // A zero-step read can lose its fraction only at physical
+                // exhaustion. Retire only pre-read learned debt of that
+                // timeline, with separate accounting from progressive advance.
+                lane.authorized.store(false, Ordering::Relaxed);
+                if before_read & !ROUTE_STATE_MASK == route && self.recovery_epoch() == route {
+                    let invalidated = RecoveryDebt::unpack(before_read).learned.saturating_sub(lane.unpaid());
+                    lane.exhausted.fetch_add(invalidated, Ordering::Relaxed);
+                    if !retry {
+                        self.settle_learned_repayment(before_read);
+                    }
+                }
+            }
+            read
         } else {
             if extra_step != 0 || !spent.is_multiple_of(RESAMPLE_UNIT) {
                 // Preserve fractional-source quality even if a thin callback
@@ -884,7 +1174,10 @@ impl Playout {
                 if pending.learned != 0 && read.samples == requested * CHANNELS {
                     let advanced = queue.read_cursor().wrapping_sub(before) / CHANNELS;
                     let paid = advanced.saturating_sub(requested).min(pending.learned);
-                    self.spend_recovery_parts(receipt, 0, paid);
+                    if self.spend_recovery_parts(receipt, 0, paid) {
+                        #[cfg(test)]
+                        self.measured_frame_ledger[2].fetch_add(paid, Ordering::Relaxed);
+                    }
                 }
                 read
             }
@@ -904,7 +1197,7 @@ impl Playout {
             self.reset_buffered_advances();
             // Once this reserve is gone there is no old delay for a resumed
             // stream to remove. A newer route's budget is left untouched.
-            self.spend_recovery(receipt, debt);
+            self.retire_playout_timeline(receipt, debt);
             self.reset_recovery_pacing();
         }
         Rendered {
@@ -916,13 +1209,13 @@ impl Playout {
             #[cfg(feature = "audio-latency")]
             source: if skip.is_some() {
                 let suffix = _untouched.start.max(RECOVERY_WINDOW).._untouched.end;
-                FrameMapping::from_read(&read, initial_phase, RESAMPLE_UNIT, suffix)
+                FrameMapping::from_read(&read, phase_before, RESAMPLE_UNIT, suffix)
             } else {
-                FrameMapping::from_read(&read, initial_phase, rate, _untouched).map(
+                FrameMapping::from_read(&read, phase_before, rate, _untouched).map(
                     |mut mapping| {
-                        mapping.extra_start = spent;
-                        mapping.extra_step = extra_step;
-                        mapping.extra_budget = extra_budget;
+                        mapping.extra_start = mapping_start;
+                        mapping.extra_step = mapping_step;
+                        mapping.extra_budget = mapping_budget;
                         mapping
                     },
                 )
@@ -938,12 +1231,12 @@ impl Playout {
         available: usize,
         requested: usize,
         phase: u32,
-    ) -> Option<usize> {
+    ) -> RecoveryAttempt {
         let pending = RecoveryDebt::unpack(receipt);
         let debt = pending.total();
         if debt == 0 {
             self.reset_recovery_pacing();
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
         let unit = RESAMPLE_UNIT as usize;
         let credit = (self.recovery_credit.load(Ordering::Relaxed)
@@ -957,7 +1250,7 @@ impl Playout {
             && credit >= 4 * RECOVERY_MIN_SKIP * unit
         {
             self.spend_recovery_parts(receipt, pending.ordinary, 0);
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
         let wait = self
             .recovery_probe_wait
@@ -965,25 +1258,28 @@ impl Playout {
             .saturating_sub(requested);
         self.recovery_probe_wait.store(wait, Ordering::Relaxed);
         if wait != 0 || requested < FRAMES_PER_MS {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
         let reserve = target.saturating_sub(DEADBAND);
         let room = available.saturating_sub(requested.max(RECOVERY_WINDOW) + reserve + 1);
         let limit = debt.min(room).min(credit / unit);
         if limit < RECOVERY_MIN_SKIP {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
-        let Some(skip) = queue.recovery_skip(limit, requested.min(RECOVERY_WINDOW), phase) else {
+        let attempt = queue.probe_recovery_skip(limit, requested.min(RECOVERY_WINDOW), phase);
+        let RecoveryAttempt::Skipped(skip) = attempt else {
             self.recovery_probe_wait
                 .store(RECOVERY_PROBE_INTERVAL, Ordering::Relaxed);
-            return None;
+            return attempt;
         };
         if !self.spend_recovery(receipt, skip) {
-            return None;
+            return RecoveryAttempt::Unavailable;
         }
+        #[cfg(test)]
+        self.measured_frame_ledger[1].fetch_add(pending.learned.min(skip), Ordering::Relaxed);
         self.recovery_credit
             .store(credit - skip * unit, Ordering::Relaxed);
-        Some(skip)
+        RecoveryAttempt::Skipped(skip)
     }
 
     // Earn a small advance only from persistent, fully supplied callbacks.
@@ -1558,7 +1854,10 @@ mod tests {
         assert!(playout.add_split_recovery_frames_for(route, 72, 48));
         let receipt = playout.recovery.load(Ordering::Acquire);
         playout.recovery_credit.store(4 * RECOVERY_MIN_SKIP * RESAMPLE_UNIT as usize, Ordering::Relaxed);
-        assert_eq!(playout.recovery_skip(&queue, receipt, TARGET, TARGET, 192, 0), None);
+        assert_eq!(
+            playout.recovery_skip(&queue, receipt, TARGET, TARGET, 192, 0),
+            RecoveryAttempt::Unavailable,
+        );
         let pending = RecoveryDebt::unpack(playout.recovery.load(Ordering::Acquire));
         assert_eq!((pending.ordinary, pending.learned), (0, 48));
         assert!(!pending.active());
@@ -2839,3 +3138,6 @@ mod buffered_tests;
 
 #[cfg(test)]
 mod recovery_content_tests;
+
+#[cfg(test)]
+mod learned_repayment_tests;
