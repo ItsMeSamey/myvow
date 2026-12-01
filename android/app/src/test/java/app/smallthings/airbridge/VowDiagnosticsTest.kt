@@ -15,6 +15,25 @@ class VowDiagnosticsTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
+    fun timingOutcomesSurviveJournalSanitizationWithStrictBounds() {
+        val base = "event=audio_sample reason=periodic"
+        val counts = List(15) { "18446744073709551615" }.joinToString(",")
+        val timing = "aaudio_timing_state=observed aaudio_timing_worker_route=7 " +
+            "aaudio_timing_route=7 aaudio_timing_link=2 aaudio_timing_revision=3 " +
+            "aaudio_timing_unsupported=0 aaudio_timing_ended=1 aaudio_timing_age_us=400 " +
+            "aaudio_timing_transition=14 aaudio_timing_transition_age_us=-1 aaudio_timing_counts_v1=$counts"
+        assertEquals("$base $timing", DiagnosticFields.nativeEvent("$base $timing payload=private"))
+        for (invalid in listOf(
+            "aaudio_timing_state=private", "aaudio_timing_link=-1", "aaudio_timing_ended=2",
+            "aaudio_timing_transition=16", "aaudio_timing_transition_age_us=-2",
+            "aaudio_timing_counts_v1=$counts,0", "aaudio_timing_counts_v1=1,2",
+            "aaudio_timing_counts_v1=" + List(15) { "18446744073709551616" }.joinToString(","),
+        )) assertEquals(base, DiagnosticFields.nativeEvent("$base $invalid"))
+        assertEquals("$base aaudio_timing_state=unscoped aaudio_timing_unsupported=1",
+            DiagnosticFields.nativeEvent("$base aaudio_timing_state=unscoped aaudio_timing_unsupported=1"))
+    }
+
+    @Test
     fun nativeRowsKeepOnlyKnownNumericAndEnumFields() {
         val raw = "event=audio_spike reason=packet_errors peer=192.0.2.22 title=private " +
             "rx_packets=12 rx_packets=90 rtt_ms=7.2 rx_late=33\nsecret=456 key=phrase playback_open=true " +

@@ -15,6 +15,7 @@ use crate::aaudio_device::{
     DeviceConfig, DeviceCounters, DeviceSampleCache, DeviceSampler, OutputBufferTuner,
     OutputShortfallWindow,
 };
+use crate::aaudio_diagnostics::{Event as TimingEvent, TimingDiagnosticCache, TimingDiagnostics};
 use crate::aaudio_timing::{
     confirmed_frames, DeviceTimestamp, DeviceXrunCache, MarkerSlot, OutputFrame, PresentationClock,
     Presented, TimestampAccess, TimestampPoll, MAX_QUEUED_MARKER_WAIT_NS,
@@ -130,6 +131,7 @@ struct StreamState {
     buffer_frames: AtomicI32,
     device_xruns: DeviceXrunCache,
     device_sample: DeviceSampleCache,
+    timing_diagnostics: TimingDiagnosticCache,
 }
 
 pub(crate) struct AudioStream {
@@ -242,6 +244,21 @@ impl AudioStream {
     pub(crate) fn output_device_xruns(&self, now_ns: u64) -> Option<(u64, u32)> {
         let sample = self.state.device_xruns.snapshot(now_ns)?;
         (!self.state.stopping.load(Ordering::Acquire)).then_some(sample)
+    }
+
+    pub(crate) fn append_timing_diagnostics(
+        &self,
+        session: &Session,
+        now_ns: u64,
+        row: &mut String,
+    ) {
+        let scope = session.output_shortfall_scope();
+        let start = row.len();
+        self.state.timing_diagnostics.append(scope, now_ns, row);
+        if session.output_shortfall_scope() != scope {
+            row.truncate(start);
+            row.push_str(" aaudio_timing_state=scope_changed");
+        }
     }
 
     pub(crate) fn append_device_diagnostics(
@@ -367,6 +384,7 @@ struct OutputTiming {
     access: TimestampAccess,
     clock: PresentationClock,
     pending: VecDeque<(OutputMarker, u64)>,
+    diagnostics: TimingDiagnostics,
 }
 
 impl OutputTiming {
@@ -374,6 +392,7 @@ impl OutputTiming {
         if let Some(marker) = callback.output_markers.take() {
             if self.pending.len() == MAX_PENDING_OUTPUT_MARKERS {
                 self.pending.pop_front();
+                self.diagnostics.record(TimingEvent::MarkerEvicted, now_ns);
             }
             self.pending.push_back((marker, now_ns));
         }
@@ -386,13 +405,40 @@ impl OutputTiming {
         stamp: TimestampPoll,
         now_ns: u64,
     ) {
+        self.diagnostics
+            .scope(callback.route_id, session.output_shortfall_scope());
+        self.diagnostics.record(
+            match stamp {
+                TimestampPoll::Confirmed(_) => TimingEvent::Confirmed,
+                TimestampPoll::Miss => TimingEvent::Miss,
+                TimestampPoll::BufferInFlight => TimingEvent::InFlight,
+                TimestampPoll::Unavailable => TimingEvent::Unavailable,
+            },
+            now_ns,
+        );
+        self.poll_observed(session, callback, stamp, now_ns);
+        callback.state.timing_diagnostics.publish(self.diagnostics);
+    }
+
+    fn poll_observed(
+        &mut self,
+        session: &Session,
+        callback: &CallbackState,
+        stamp: TimestampPoll,
+        now_ns: u64,
+    ) {
         if matches!(stamp, TimestampPoll::Miss | TimestampPoll::BufferInFlight) {
             // Neither early-return path can prove an expired marker on this poll.
             self.pending.retain(|(_, observed_ns)| {
-                *observed_ns != 0
+                let keep = *observed_ns != 0
                     && now_ns
                         .checked_sub(*observed_ns)
-                        .is_some_and(|age| age <= MAX_QUEUED_MARKER_WAIT_NS)
+                        .is_some_and(|age| age <= MAX_QUEUED_MARKER_WAIT_NS);
+                if !keep {
+                    self.diagnostics
+                        .pruned_marker(*observed_ns, now_ns, MAX_QUEUED_MARKER_WAIT_NS);
+                }
+                keep
             });
         }
         let invalidate = match stamp {
@@ -412,6 +458,8 @@ impl OutputTiming {
             }
             TimestampPoll::BufferInFlight => {
                 if self.clock.expire_interpolation(now_ns) {
+                    self.diagnostics
+                        .record(TimingEvent::InterpolationExpired, now_ns);
                     self.pending.clear();
                     let _ = callback.output_markers.take();
                 }
@@ -419,6 +467,14 @@ impl OutputTiming {
             }
         };
         if invalidate {
+            self.diagnostics.record(
+                if matches!(stamp, TimestampPoll::Unavailable) {
+                    TimingEvent::UnavailableInvalidated
+                } else {
+                    TimingEvent::ConfirmedInvalidated
+                },
+                now_ns,
+            );
             self.pending.clear();
             let _ = callback.output_markers.take();
             session.invalidate_presentation_latency();
@@ -430,20 +486,43 @@ impl OutputTiming {
                 observed_ns: *observed_ns,
                 xruns: marker.xruns,
             };
-            match self.clock.presented(frame, now_ns) {
-                Presented::Pending => true,
-                Presented::Unavailable => false,
-                Presented::At {
-                    time_ns,
-                    uncertainty_ns,
-                } => {
-                    let _ = session.presentation_latency(
-                        marker.timing,
-                        DeviceFrameTime {
-                            frame_offset: marker.frame_offset,
-                            time_ns,
-                            uncertainty_ns,
+            match self.clock.presented_observed(frame, now_ns) {
+                (Presented::Pending, _) => true,
+                (Presented::Unavailable, expired) => {
+                    self.diagnostics.record(
+                        if expired {
+                            TimingEvent::MarkerExpired
+                        } else {
+                            TimingEvent::DeviceUnavailable
                         },
+                        now_ns,
+                    );
+                    false
+                }
+                (
+                    Presented::At {
+                        time_ns,
+                        uncertainty_ns,
+                    },
+                    _,
+                ) => {
+                    let qualified = session
+                        .presentation_latency(
+                            marker.timing,
+                            DeviceFrameTime {
+                                frame_offset: marker.frame_offset,
+                                time_ns,
+                                uncertainty_ns,
+                            },
+                        )
+                        .is_some();
+                    self.diagnostics.record(
+                        if qualified {
+                            TimingEvent::Qualified
+                        } else {
+                            TimingEvent::CoreUnresolved
+                        },
+                        now_ns,
                     );
                     false
                 }
@@ -554,6 +633,7 @@ impl Stream {
                     access: TimestampAccess::new(),
                     clock: PresentationClock::new(SAMPLE_RATE),
                     pending: VecDeque::with_capacity(MAX_PENDING_OUTPUT_MARKERS),
+                    diagnostics: TimingDiagnostics::default(),
                 });
             }
             // Opening and querying a replacement device can block. If the route
@@ -599,6 +679,12 @@ impl Stream {
             .callback
             .as_ref()
             .expect("open stream has callback state");
+        if let Some(timing) = self.output_timing.as_mut() {
+            timing
+                .diagnostics
+                .scope(callback.route_id, session.output_shortfall_scope());
+            state.timing_diagnostics.publish(timing.diagnostics);
+        }
         let mut last_poll_ns = 0;
         let mut next_device_sample = Instant::now();
         let mut qualifying_buffer = false;
@@ -641,10 +727,17 @@ impl Stream {
                 let Some(stamp) = stamp else {
                     // UNIMPLEMENTED is a property of this stream. A replacement
                     // route gets a new access state and resumes normal sampling.
+                    timing
+                        .diagnostics
+                        .scope(callback.route_id, session.output_shortfall_scope());
+                    timing
+                        .diagnostics
+                        .record(TimingEvent::Unsupported, monotonic_ns());
                     callback.output_xruns.store(-1, Ordering::Release);
                     timing.pending.clear();
                     state.device_xruns.clear();
                     session.invalidate_presentation_latency();
+                    state.timing_diagnostics.publish(timing.diagnostics);
                     continue;
                 };
                 let now_ns = monotonic_ns();
@@ -670,9 +763,16 @@ impl Stream {
             }
         };
         state.device_sample.fail_route(callback.route_id);
-        if self.output_timing.is_some() {
+        if let Some(timing) = self.output_timing.as_mut() {
+            timing
+                .diagnostics
+                .scope(callback.route_id, session.output_shortfall_scope());
+            timing
+                .diagnostics
+                .record(TimingEvent::StreamEnded, monotonic_ns());
             state.device_xruns.clear();
             session.invalidate_presentation_latency();
+            state.timing_diagnostics.publish(timing.diagnostics);
         }
         result
     }

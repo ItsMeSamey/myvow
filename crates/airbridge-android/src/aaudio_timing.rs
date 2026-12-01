@@ -321,8 +321,14 @@ impl PresentationClock {
     }
 
     pub fn presented(&self, marker: OutputFrame, now_ns: u64) -> Presented {
+        self.presented_observed(marker, now_ns).0
+    }
+
+    // The flag identifies only the existing unresolved-wait expiry branch;
+    // valid timestamp brackets still win even after the waiting age threshold.
+    pub fn presented_observed(&self, marker: OutputFrame, now_ns: u64) -> (Presented, bool) {
         if marker.observed_ns == 0 || marker.observed_ns > now_ns {
-            return Presented::Unavailable;
+            return (Presented::Unavailable, false);
         }
         let later = self.later.filter(|stamp| stamp.is_fresh(now_ns));
         // The deadline limits waiting for an unresolved frame. Fresh device
@@ -333,15 +339,15 @@ impl PresentationClock {
             MAX_TIMESTAMP_AGE_NS
         };
         let waiting = if now_ns - marker.observed_ns <= max_wait {
-            Presented::Pending
+            (Presented::Pending, false)
         } else {
-            Presented::Unavailable
+            (Presented::Unavailable, true)
         };
         let Some(later) = later else {
             return waiting;
         };
         if marker.xruns != later.xruns {
-            return Presented::Unavailable;
+            return (Presented::Unavailable, false);
         }
         if marker.frame > later.frame {
             return waiting;
@@ -359,21 +365,24 @@ impl PresentationClock {
             return if marker.frame == later.frame {
                 waiting
             } else {
-                Presented::Unavailable
+                (Presented::Unavailable, false)
             };
         };
         let Some((span_ns, frames, clock_error)) = self.timestamp_interval(earlier, later) else {
-            return Presented::Unavailable;
+            return (Presented::Unavailable, false);
         };
         let offset = marker.frame - earlier.frame;
         let time_ns = earlier.time_ns
             + (u128::from(offset) * u128::from(span_ns) / u128::from(frames)) as u64;
         let uncertainty_ns =
             DEVICE_UNCERTAINTY_NS + clock_error + NANOS_PER_SECOND.div_ceil(self.sample_rate);
-        Presented::At {
-            time_ns,
-            uncertainty_ns,
-        }
+        (
+            Presented::At {
+                time_ns,
+                uncertainty_ns,
+            },
+            false,
+        )
     }
 
     fn timestamp_interval(&self, earlier: Timestamp, later: Timestamp) -> Option<(u64, u64, u64)> {
@@ -415,6 +424,29 @@ mod tests {
             observed_ns: observed_ms * MILLIS,
             xruns,
         }
+    }
+
+    #[test]
+    fn observed_expiry_reports_only_the_actual_unresolved_wait_branch() {
+        let clock = PresentationClock::new(48_000);
+        assert_eq!(
+            clock.presented_observed(marker(480, 1, 0), 251 * MILLIS),
+            (Presented::Pending, false)
+        );
+        assert_eq!(
+            clock.presented_observed(marker(480, 1, 0), 251 * MILLIS + 1),
+            (Presented::Unavailable, true)
+        );
+        assert_eq!(
+            clock.presented_observed(marker(480, 0, 0), 251 * MILLIS),
+            (Presented::Unavailable, false)
+        );
+        let mut clock = PresentationClock::new(48_000);
+        clock.observe(Some(stamp(0, 590, 0)), 591 * MILLIS);
+        clock.observe(Some(stamp(960, 610, 0)), 611 * MILLIS);
+        let (result, expired) = clock.presented_observed(marker(480, 1, 0), 611 * MILLIS);
+        assert!(matches!(result, Presented::At { .. }));
+        assert!(!expired);
     }
 
     #[test]
