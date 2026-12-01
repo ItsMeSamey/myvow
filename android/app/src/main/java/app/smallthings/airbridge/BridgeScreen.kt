@@ -145,6 +145,9 @@ internal class BridgeScreen(
     private val theme = environment.theme.controlTheme
     private val widgets = ReverbApplicationWidgets(activity, environment.theme)
     private val colors = environment.palette
+    private val sheetButtonRecipe = appearance.buttons.neutralText.let { recipe ->
+        recipe.copy(surface = recipe.surface.copy(minimumHeightDp = recipe.minimumTouchTargetDp))
+    }
     val root: FrameLayout = object : FrameLayout(activity), ReverbTextSurfaceScope {
         override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
             pageMotion.isRunning || super.onInterceptTouchEvent(event)
@@ -750,7 +753,10 @@ internal class BridgeScreen(
         }
     }
 
-    private fun sheetButton(label: Int, action: () -> Unit) = widgets.button(activity.getString(label), action = action).apply {
+    private fun sheetButton(label: Int, action: () -> Unit) = NativeMaterialButtonView(
+        activity, sheetButtonRecipe, environment.textDensity, environment.sharedFontResolver, onClick = action,
+    ).apply {
+        widgets.bindButton(this, enabled = true, label = activity.getString(label))
         filterTouchesWhenObscured = true
     }
 
