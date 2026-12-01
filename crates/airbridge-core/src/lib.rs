@@ -2296,11 +2296,17 @@ impl Shared {
         &self,
         peer: SocketAddr,
         checkpoint: Option<silence_run::SilenceSpan>,
+        #[cfg(test)] virtual_sent_at: Option<Instant>,
         same_source: impl Fn() -> bool,
         mut send: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
     ) {
         let mut ping = [0; silence_run::TIMED_PING_SPAN_BYTES];
-        ping[..8].copy_from_slice(&(self.elapsed_micros() | PING_OPUS_DECODER | PING_CODEC_PROFILES).to_le_bytes());
+        let sent_us = self.elapsed_micros();
+        #[cfg(test)]
+        let sent_us = virtual_sent_at.map_or(sent_us, |at| {
+            at.saturating_duration_since(self.start).as_micros() as u64
+        });
+        ping[..8].copy_from_slice(&(sent_us | PING_OPUS_DECODER | PING_CODEC_PROFILES).to_le_bytes());
         #[cfg(feature = "audio-latency")]
         let epoch = self.latency.epoch.load(Ordering::Acquire);
         if let Some(span) = checkpoint {
@@ -2409,7 +2415,11 @@ fn transmit(
     send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
     try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
 ) {
-    transmit_with_clock(s, encoder, send_datagram, try_repeat, Instant::now, thread::park_timeout);
+    transmit_with_clock(
+        s, encoder, send_datagram, try_repeat, Instant::now, thread::park_timeout,
+        #[cfg(test)]
+        false,
+    );
 }
 
 fn transmit_with_clock(
@@ -2419,6 +2429,7 @@ fn transmit_with_clock(
     mut try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
     clock: impl Fn() -> Instant,
     mut wait: impl FnMut(Duration),
+    #[cfg(test)] virtual_wire_clock: bool,
 ) {
     // Shutdown can begin during encoding. Only an already admitted handoff may finish.
     let mut send = |addr, kind, payload: &[u8], retry: Option<&dyn Fn(AudioAttempt) -> bool>| {
@@ -2503,7 +2514,14 @@ fn transmit_with_clock(
                 let sampled = s.rtt_observed_ms.load(Ordering::Acquire).checked_sub(1);
                 let rtt = s.rtt_micros.load(Ordering::Relaxed).checked_sub(1);
                 let fresh = sampled.is_some_and(|at| {
-                    (s.elapsed_micros() / 1000).saturating_sub(at) <= codec::RTT_FRESHNESS_MS
+                    let now_ms = s.elapsed_micros() / 1000;
+                    #[cfg(test)]
+                    let now_ms = if virtual_wire_clock {
+                        now.saturating_duration_since(s.start).as_millis() as u64
+                    } else {
+                        now_ms
+                    };
+                    now_ms.saturating_sub(at) <= codec::RTT_FRESHNESS_MS
                 });
                 let fresh_rtt = rtt.filter(|_| fresh);
                 repair.feedback(now, feedback as u16, fresh_rtt.map(Duration::from_micros));
@@ -2902,6 +2920,8 @@ fn transmit_with_clock(
                 s.send_heartbeat(
                     peer.addr,
                     silence.take_checkpoint(),
+                    #[cfg(test)]
+                    virtual_wire_clock.then(&clock),
                     same_source,
                     |addr, kind, payload| send(addr, kind, payload, None),
                 );

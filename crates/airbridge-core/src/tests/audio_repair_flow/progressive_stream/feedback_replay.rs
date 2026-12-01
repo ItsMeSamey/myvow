@@ -438,6 +438,7 @@ fn run_with(
                 }
             }
         },
+        true,
     );
     s.set_peer(None);
     let relay = relay.into_inner();
