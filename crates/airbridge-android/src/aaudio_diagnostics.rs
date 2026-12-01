@@ -5,7 +5,7 @@
 //! device markers; core-no-immediate-result; qualified; confirmed-invalidated;
 //! unsupported timestamp access; stream-ended; unavailable-invalidated.
 //! Transition IDs are indices + 1. CoreUnresolved includes waiting for clock and
-//! deferred handoff. DeviceUnavailable is opaque and can include unresolved expiry.
+//! deferred handoff. DeviceUnavailable is opaque; identified unresolved expiry is counted separately.
 //! Ages use this process provider monotonic_ns(), expressed in microseconds.
 use std::sync::Mutex;
 

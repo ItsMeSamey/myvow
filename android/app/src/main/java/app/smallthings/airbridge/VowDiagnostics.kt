@@ -226,6 +226,16 @@ internal object DiagnosticFields {
         "queue_lower_frames", "queue_upper_frames", "xruns", "sample_age_us",
     )
 
+    private val timingStates = setOf(
+        "unscoped", "unobserved", "observed", "scope_changed", "unsupported_platform", "row_budget",
+    )
+    private val timingUnsigned = setOf(
+        "aaudio_timing_worker_route", "aaudio_timing_route", "aaudio_timing_link",
+        "aaudio_timing_revision", "aaudio_timing_age_us",
+    )
+    private fun timingUnsigned(value: String): Boolean =
+        integer.matches(value) && value.toULongOrNull() != null
+
     fun nativeEvent(raw: String?): String? {
         if (raw == null || raw.length > 4_096) return null
         val fields = linkedMapOf<String, String>()
@@ -237,6 +247,14 @@ internal object DiagnosticFields {
             val accepted = when {
                 key == "event" -> value in events
                 key == "reason" -> value in reasons
+                key == "aaudio_timing_state" -> value in timingStates
+                key in timingUnsigned -> timingUnsigned(value)
+                key == "aaudio_timing_unsupported" || key == "aaudio_timing_ended" -> value == "0" || value == "1"
+                key == "aaudio_timing_transition" -> value.toIntOrNull()?.let { it in 0..15 } == true && integer.matches(value)
+                key == "aaudio_timing_transition_age_us" -> value == "-1" || timingUnsigned(value)
+                key == "aaudio_timing_counts_v1" -> value.length <= 314 && value.split(',').let { counts ->
+                    counts.size == 15 && counts.all { timingUnsigned(it) }
+                }
                 key == "rtt_ms" -> decimal.matches(value)
                 key == "playback_open" -> value == "true" || value == "false"
                 key in linkTransitionAges -> value == "-1" || (integer.matches(value) && value.toULongOrNull() != null)

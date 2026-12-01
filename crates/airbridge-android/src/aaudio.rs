@@ -486,17 +486,26 @@ impl OutputTiming {
                 observed_ns: *observed_ns,
                 xruns: marker.xruns,
             };
-            match self.clock.presented(frame, now_ns) {
-                Presented::Pending => true,
-                Presented::Unavailable => {
-                    self.diagnostics
-                        .record(TimingEvent::DeviceUnavailable, now_ns);
+            match self.clock.presented_observed(frame, now_ns) {
+                (Presented::Pending, _) => true,
+                (Presented::Unavailable, expired) => {
+                    self.diagnostics.record(
+                        if expired {
+                            TimingEvent::MarkerExpired
+                        } else {
+                            TimingEvent::DeviceUnavailable
+                        },
+                        now_ns,
+                    );
                     false
                 }
-                Presented::At {
-                    time_ns,
-                    uncertainty_ns,
-                } => {
+                (
+                    Presented::At {
+                        time_ns,
+                        uncertainty_ns,
+                    },
+                    _,
+                ) => {
                     let qualified = session
                         .presentation_latency(
                             marker.timing,
@@ -724,11 +733,11 @@ impl Stream {
                     timing
                         .diagnostics
                         .record(TimingEvent::Unsupported, monotonic_ns());
-                    state.timing_diagnostics.publish(timing.diagnostics);
                     callback.output_xruns.store(-1, Ordering::Release);
                     timing.pending.clear();
                     state.device_xruns.clear();
                     session.invalidate_presentation_latency();
+                    state.timing_diagnostics.publish(timing.diagnostics);
                     continue;
                 };
                 let now_ns = monotonic_ns();
@@ -761,9 +770,9 @@ impl Stream {
             timing
                 .diagnostics
                 .record(TimingEvent::StreamEnded, monotonic_ns());
-            state.timing_diagnostics.publish(timing.diagnostics);
             state.device_xruns.clear();
             session.invalidate_presentation_latency();
+            state.timing_diagnostics.publish(timing.diagnostics);
         }
         result
     }
