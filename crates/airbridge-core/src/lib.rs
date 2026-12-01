@@ -3283,14 +3283,24 @@ impl Receiver {
         }
     }
 
+    #[cfg(test)]
     fn record_feedback(s: &Shared, bytes: &[u8]) {
+        Self::record_feedback_received(s, bytes, #[cfg(test)] None);
+    }
+
+    fn record_feedback_received(
+        s: &Shared, bytes: &[u8], #[cfg(test)] received_at: Option<Instant>,
+    ) {
         let [loss, error] = bytes.as_chunks::<2>().0 else {
             unreachable!()
         };
         let loss = u16::from_le_bytes(*loss);
         let error = u16::from_le_bytes(*error);
         if error != quality::UNCHANGED {
-            let report = quality::apply_report(s.elapsed_micros() / 1000, 0, error);
+            let now_ms = s.elapsed_micros() / 1000;
+            #[cfg(test)]
+            let now_ms = received_at.map_or(now_ms, |at| at.saturating_duration_since(s.start).as_millis() as u64);
+            let report = quality::apply_report(now_ms, 0, error);
             s.peer_quality_report.store(report, Ordering::Relaxed);
         }
         if loss <= 1000 {
@@ -3519,6 +3529,21 @@ impl Receiver {
     }
 
     fn handle(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>) {
+        self.handle_received(s, addr, frame, #[cfg(test)] None);
+    }
+
+    // Virtualize only feedback age and Pong RTT in the in-process relay. All
+    // production clock reads and authenticated ingress checks remain in place.
+    #[cfg(test)]
+    fn handle_at(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, at: Instant) {
+        assert!(matches!(frame.kind, Kind::AudioFeedback | Kind::Pong));
+        self.handle_received(s, addr, frame, Some(at));
+    }
+
+    fn handle_received(
+        &mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>,
+        #[cfg(test)] received_at: Option<Instant>,
+    ) {
         let peer = Peer {
             addr,
             epoch: frame.epoch,
@@ -3600,14 +3625,14 @@ impl Receiver {
                 // current link, so an older report must not outlive a newer one.
                 Kind::AudioFeedback if frame.nonce_sequence > self.feedback_counter => {
                     self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback(s, frame.payload);
+                    Self::record_feedback_received(s, frame.payload, #[cfg(test)] received_at);
                     #[cfg(feature = "audio-latency")]
                     s.latency.clear_peer_receipt();
                 }
                 #[cfg(feature = "audio-latency")]
                 Kind::TimedFeedback if frame.nonce_sequence > self.feedback_counter => {
                     self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback(s, &frame.payload[..4]);
+                    Self::record_feedback_received(s, &frame.payload[..4], #[cfg(test)] received_at);
                     let _ = s
                         .latency
                         .record_receipt(&frame.payload[4..], s.timing_now());
@@ -3645,6 +3670,8 @@ impl Receiver {
                 }
                 Kind::Pong => {
                     let received_us = s.elapsed_micros();
+                    #[cfg(test)]
+                    let received_us = received_at.map_or(received_us, |at| at.saturating_duration_since(s.start).as_micros() as u64);
                     #[cfg(feature = "audio-latency")]
                     if frame.payload.len() == 32 {
                         s.record_clock_reply(&frame.payload[8..]);

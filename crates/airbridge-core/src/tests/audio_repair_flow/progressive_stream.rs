@@ -145,7 +145,7 @@ struct RouteTrace {
     recovery_frames: usize,
 }
 
-fn route_trace(player: &codec::Playback, shared: &Shared, start: Instant) -> RouteTrace {
+fn route_trace(player: &codec::Playback, shared: &Shared, _start: Instant) -> RouteTrace {
     RouteTrace {
         hold_raw_effective_applied: player.recovery_margin_for_test(),
         fifo_read_write: (
