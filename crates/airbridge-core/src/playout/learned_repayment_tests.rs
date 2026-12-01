@@ -367,7 +367,12 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
     let mut heard_after_handoff = false;
     let mut previous_mark = None;
     let mut handoff_callbacks = 0;
+    let mut supplied = prefix.clone();
     for tick in 0..3_000 {
+        let read_before = t.playback.read_cursor();
+        let write_before = t.playback.write_cursor();
+        let clock_before = t.playout.playback_clock_for_test();
+        let plain_clock_before = p.playout.playback_clock_for_test();
         let before = t.playout.learned_repayment_research_state();
         let pending = t.playout.recovery_frames();
         let mut a = [0; FRAMES * CHANNELS];
@@ -406,6 +411,38 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
             // above the two-sample rounding tolerance.
             let interior = output > 0 && output + 1 < FRAMES;
             let witnessed = delta.abs() > 2;
+            let publication_tick = ((mark.timing.time_ns - 100_000_000) / 4_000_000) as usize;
+            let expected_cursor = prefix.len() + (publication_tick * FRAMES + MARK) * CHANNELS;
+            assert_eq!(mark.cursor, expected_cursor, "published marker changed source coordinate");
+            if interior && !witnessed {
+                let span = crate::ring::BUFFERED_SUPPORT_FRAMES;
+                let output_start = output.saturating_sub(span);
+                let output_end = (output + span + 1).min(FRAMES);
+                let output_window: Vec<_> = (output_start..output_end).map(|frame| {
+                    let i = frame * CHANNELS;
+                    (frame, [a[i], a[i + 1]], [b[i], b[i + 1]],
+                        [i32::from(a[i]) - i32::from(b[i]), i32::from(a[i + 1]) - i32::from(b[i + 1])])
+                }).collect();
+                let source_frame = mark.cursor / CHANNELS;
+                let source_start = source_frame.saturating_sub(span);
+                let source_end = (source_frame + span + 1).min(supplied.len() / CHANNELS);
+                let source_window: Vec<_> = (source_start..source_end).map(|frame| {
+                    let i = frame * CHANNELS;
+                    let mut marked = [supplied[i], supplied[i + 1]];
+                    if frame == source_frame {
+                        marked[0] += IMPULSE;
+                        marked[1] -= IMPULSE;
+                    }
+                    (frame, [supplied[i], supplied[i + 1]], marked)
+                }).collect();
+                eprintln!(
+                    "tick={tick} tag={mark:?} output={output} route={route} read={read_before}..{} write={write_before} clock={clock_before:?}->{:?} control_clock={plain_clock_before:?}->{:?} pending={pending}->{} advance={before:?}->{after:?} added_uncertainty_ns={added}",
+                    t.playback.read_cursor(), t.playout.playback_clock_for_test(),
+                    p.playout.playback_clock_for_test(), t.playout.recovery_frames(),
+                );
+                eprintln!("output frame/timed/plain/delta={output_window:?}");
+                eprintln!("source frame/plain/timed={source_window:?}");
+            }
             assert!(!interior || witnessed, "mapped interior impulse absent at {output}: {delta}");
             heard_during_advance |= advancing && interior && witnessed;
             heard_after_handoff |= pending == 0 && observed_advance && interior && witnessed;
@@ -417,6 +454,7 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
             }
         }
         let base = linked(FRAMES);
+        supplied.extend_from_slice(&base);
         let mut marked = base.clone();
         marked[MARK * CHANNELS] += IMPULSE;
         marked[MARK * CHANNELS + 1] -= IMPULSE;
