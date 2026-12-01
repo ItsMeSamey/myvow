@@ -18,6 +18,7 @@ use jni::JNIEnv;
 mod aaudio;
 #[cfg(any(target_os = "android", test))]
 mod aaudio_device;
+mod aaudio_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod aaudio_timing;
 mod discovery;
@@ -63,6 +64,10 @@ impl AudioStream {
 
     fn output_device_xruns(&self, _: u64) -> Option<(u64, u32)> {
         None
+    }
+
+    fn append_timing_diagnostics(&self, _: &Session, _: u64, row: &mut String) {
+        row.push_str(" aaudio_timing_state=unsupported_platform");
     }
 
     fn append_device_diagnostics(
@@ -1125,7 +1130,11 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                 if let Some(stream) = active.microphone.as_ref().filter(|_| !microphone_failed) {
                     stream.append_device_diagnostics("aaudio_input", now_ns, None, &mut row);
                 }
-                row
+                let baseline_len = row.len();
+                if let Some(stream) = active.playback.as_ref() {
+                    stream.append_timing_diagnostics(active.session.as_ref(), now_ns, &mut row);
+                }
+                (row, baseline_len)
             });
             let playback_open = active.playback_ready();
             (
@@ -1158,7 +1167,11 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                 (i128::from(route), i64::from(count))
             });
         let diagnostic = match diagnostic {
-            Some(event) => env.new_string(format!("{event} output_buffer_frames={output_buffer_frames} playback_open={playback_open} playback_failed={playback_failed} microphone_failed={microphone_failed} output_device_xruns={output_device_xruns} output_device_xrun_route={output_xrun_route}"))?.into(),
+            Some((event, baseline_len)) => {
+                let suffix = format!(" output_buffer_frames={output_buffer_frames} playback_open={playback_open} playback_failed={playback_failed} microphone_failed={microphone_failed} output_device_xruns={output_device_xruns} output_device_xrun_route={output_xrun_route}");
+                env.new_string(aaudio_diagnostics::finish_row(event, baseline_len, &suffix))?
+                    .into()
+            }
             None => JObject::null(),
         };
         let count = |value: u64| JValue::Long(jlong::try_from(value).unwrap_or(jlong::MAX));
