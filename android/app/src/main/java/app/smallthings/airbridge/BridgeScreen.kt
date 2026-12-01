@@ -589,6 +589,7 @@ internal class BridgeScreen(
     private var settingsInput: NativeAndroidInteropNode? = null
     private var aboutDialog: NativeActionSheet? = null
     private var aboutInput: NativeAndroidInteropNode? = null
+    private var aboutButtons = emptyList<NativeMaterialButtonView>()
     private val product = ReverbTopBarCenterContent.Product(
         identity, "About $appName", ::openAbout,
     )
@@ -715,23 +716,26 @@ internal class BridgeScreen(
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        val repositoryButton = sheetButton(R.string.about_repository) {
+            repositoryError.visibility = if (openRepository()) View.GONE else View.VISIBLE
+        }
+        val artworkButton = sheetButton(R.string.about_artwork_diagnostics) {
+            diagnosticDetails.visibility = View.VISIBLE
+            status.removeCallbacks(refreshArtwork)
+            refreshArtwork.run()
+        }
         val body = column().apply {
             if (!version.isNullOrBlank()) addItem(text(activity.getString(R.string.about_version, version), TextRole.BODY_MEDIUM), 0)
-            addItem(sheetButton(R.string.about_repository) {
-                repositoryError.visibility = if (openRepository()) View.GONE else View.VISIBLE
-            }, GAP)
+            addItem(repositoryButton, GAP)
             addItem(text("ItsMeSamey/VOW-Voiceover-Wi-Fi", TextRole.BODY_SMALL, colors.muted), 0)
             addItem(repositoryError, 0)
-            addItem(sheetButton(R.string.about_artwork_diagnostics) {
-                diagnosticDetails.visibility = View.VISIBLE
-                status.removeCallbacks(refreshArtwork)
-                refreshArtwork.run()
-            }, GAP)
+            addItem(artworkButton, GAP)
             addItem(diagnosticDetails, GAP)
         }
         val input = NativeAndroidInteropNode(body, NativeAndroidInteropRequests())
         aboutDialog = dialog
         aboutInput = input
+        aboutButtons = listOf(repositoryButton, artworkButton)
         dialog.setAnimateCloseButton(true)
         dialog.setContent(
             body = body,
@@ -753,12 +757,18 @@ internal class BridgeScreen(
     private fun closeAbout() {
         val dialog = aboutDialog
         val input = aboutInput
+        val buttons = aboutButtons
         aboutDialog = null
         aboutInput = null
+        aboutButtons = emptyList()
         try {
             dialog?.dismiss()
         } finally {
-            input?.close()
+            try {
+                input?.close()
+            } finally {
+                buttons.forEach(NativeMaterialButtonView::close)
+            }
         }
     }
 
