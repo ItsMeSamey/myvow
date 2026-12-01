@@ -301,3 +301,113 @@ fn settled_progressive_episode_does_not_change_a_later_trim_receipt() {
     playout.retire_playout_timeline(receipt, 20);
     assert_eq!(playout.recovery_frames(), 7);
 }
+
+#[cfg(feature = "audio-latency")]
+#[test]
+fn session_timed_marker_tracks_fir_through_progressive_handoff() {
+    use crate::{CaptureTiming, Config, Mode, PairingKey, Session, codec};
+
+    const FRAMES: usize = 192;
+    const MARK: usize = 80;
+    const DEBT: usize = 114;
+    const IMPULSE: i16 = 4_096;
+
+    let session = || {
+        let session = Session::start(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::Host,
+            key: PairingKey::generate().unwrap(),
+        })
+        .unwrap();
+        session.shutdown();
+        session.inner.connected.store(true, Ordering::Release);
+        session.inner.stopped.store(false, Ordering::Release);
+        session
+    };
+    let timed = session();
+    let plain = session();
+    let t = &timed.inner;
+    let p = &plain.inner;
+    let route = t.playout.recovery_epoch();
+    let plain_route = p.playout.recovery_epoch();
+    let timing_epoch = t.latency.epoch.load(Ordering::Acquire);
+    let target = t.playout_target_frames();
+    let mut seed = 31;
+    let mut linked = |frames| {
+        stereo_noise(&mut seed, frames).chunks_exact(CHANNELS)
+            .flat_map(|pair| [pair[0], -pair[0]]).collect::<Vec<_>>()
+    };
+    let prefix = linked(target + DEBT);
+    let publish = |shared: &crate::Shared, route, pcm: &[i16], debt, tag| {
+        let state = codec::OutputState {
+            buffered: true,
+            interrupts_clean_playback: false,
+            measured_recovery: (debt != 0).then_some((route, debt)),
+            timing_recovery: 0,
+        };
+        assert_eq!(shared.enqueue_decoded_playback(route, pcm, debt, state, |cursor, written| {
+            shared.latency.playback.store_decoded(cursor, written, pcm.len(), tag, timing_epoch, route);
+        }), pcm.len());
+    };
+    publish(t, route, &prefix, DEBT, None);
+    publish(p, plain_route, &prefix, DEBT, None);
+    assert_eq!(t.playback.probe_recovery_skip(DEBT, RECOVERY_WINDOW, 0), RecoveryAttempt::ShapeRejected);
+
+    let mut observed_advance = false;
+    let mut heard_during_advance = false;
+    let mut heard_after_handoff = false;
+    let mut previous_mark = None;
+    let mut handoff_callbacks = 0;
+    for tick in 0..3_000 {
+        let before = t.playout.learned_repayment_research_state();
+        let pending = t.playout.recovery_frames();
+        let mut a = [0; FRAMES * CHANNELS];
+        let mut b = [0; FRAMES * CHANNELS];
+        let timing = timed.pull_playback_timed(&mut a);
+        assert_eq!(timing.samples, a.len());
+        assert_eq!(plain.pull_playback(&mut b), b.len());
+        assert_eq!(t.playback.read_cursor(), p.playback.read_cursor());
+        assert_eq!(t.playout.recovery_epoch(), route);
+        let after = t.playout.learned_repayment_research_state();
+        assert_eq!(after, p.playout.learned_repayment_research_state());
+        assert!(a.chunks_exact(CHANNELS).all(|v| (i32::from(v[0]) + i32::from(v[1])).abs() <= 2));
+        let advancing = before.0 != after.0 || before.2 != after.2;
+        observed_advance |= advancing;
+        if let Some((output, mark)) = timing.marker {
+            assert_eq!(mark.epoch, timing_epoch);
+            assert_eq!(mark.route_epoch, route);
+            assert!(previous_mark.is_none_or(|at| at < mark.timing.time_ns));
+            previous_mark = Some(mark.timing.time_ns);
+            // Only the timed lane has an impulse at the exact tagged input.
+            // The output delta witnesses source support independently of
+            // the timestamp mapper's own interpolation arithmetic.
+            let delta = i32::from(a[output * CHANNELS]) - i32::from(b[output * CHANNELS]);
+            assert!(delta > 500, "mapped source impulse missing at output {output}: {delta}");
+            let right = i32::from(a[output * CHANNELS + 1]) - i32::from(b[output * CHANNELS + 1]);
+            assert!((delta + right).abs() <= 4);
+            heard_during_advance |= advancing;
+            heard_after_handoff |= pending == 0 && observed_advance;
+        }
+        if pending == 0 && observed_advance {
+            handoff_callbacks += 1;
+            if handoff_callbacks == 8 {
+                break;
+            }
+        }
+        let base = linked(FRAMES);
+        let mut marked = base.clone();
+        marked[MARK * CHANNELS] += IMPULSE;
+        marked[MARK * CHANNELS + 1] -= IMPULSE;
+        let tag = codec::AudioTag {
+            frame: MARK,
+            timing: CaptureTiming { time_ns: 100_000_000 + tick * 4_000_000, uncertainty_ns: 100_000 },
+        };
+        publish(t, route, &marked, 0, Some(tag));
+        publish(p, plain_route, &base, 0, None);
+    }
+    assert!(heard_during_advance, "no tag exercised a progressive FIR read");
+    assert!(heard_after_handoff, "no tag survived the ordinary callback handoff");
+    assert_eq!(t.playout.learned_repayment_research_state(), (0, 0, DEBT));
+    assert_eq!(t.playout.recovery_frames(), 0);
+    assert_eq!(t.playout.recovery_spliced_frames(), 0);
+}
