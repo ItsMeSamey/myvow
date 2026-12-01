@@ -2762,7 +2762,7 @@ fn transmit_with_clock(
                 send(peer.addr, kind, payload, None)
             });
             // Yield to fresh audio before any optional repair. A late turn or
-            // a different link or capture route retires this pending frame.
+            // a different link or capture route retires pending repairs.
             let fresh = full_batch || s.capture.len() >= codec::FRAME_SAMPLES;
             #[cfg(feature = "audio-latency")]
             let source = s.latency.capture_after.load(Ordering::Acquire);

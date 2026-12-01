@@ -327,7 +327,6 @@ impl AudioRepair {
         primary: &[u8],
         send: impl FnOnce(bool, &[u8]) -> bool,
     ) -> bool {
-        self.pending.clear();
         let Carrier {
             id,
             now,
@@ -385,6 +384,7 @@ impl AudioRepair {
             return false;
         }
         if !signal {
+            self.pending.clear();
             self.history.clear();
             self.prefer_history = false;
             self.budget.pause_source(now);

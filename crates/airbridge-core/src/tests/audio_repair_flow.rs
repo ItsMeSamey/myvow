@@ -10,15 +10,24 @@ enum Reports {
     None,
     Clean,
     LossSpike,
+    FundedPair,
 }
 
 impl Reports {
     fn loss(self, slot: usize) -> Option<u16> {
         match self {
-            Self::None => None,
+            Self::None | Self::FundedPair => None,
             Self::Clean => Some(0),
             Self::LossSpike => (slot >= SPIKE_SLOT).then_some(750),
         }
+    }
+
+    fn preference(self, slot: usize) -> Option<SendCodecPreference> {
+        matches!(self, Self::FundedPair).then_some(SendCodecPreference {
+            lc3_bitrate_kbps: if slot < 58 { 160 } else { 32 },
+            lc3_channels: SendChannels::Stereo,
+            ..SendCodecPreference::default()
+        })
     }
 
     fn format(self, slot: usize) -> codec::PrimaryFormat {
@@ -62,6 +71,24 @@ fn generated_with_worker_delay(
     reports: Reports,
     worker_wait_floor: Duration,
 ) -> (Vec<Vec<Packet>>, u64) {
+    generated_from_pcm(
+        source_frames,
+        capture_slots,
+        reports,
+        worker_wait_floor,
+        tone,
+        0,
+    )
+}
+
+fn generated_from_pcm(
+    source_frames: usize,
+    capture_slots: usize,
+    reports: Reports,
+    worker_wait_floor: Duration,
+    pcm: impl Fn(usize) -> [i16; codec::FRAME_SAMPLES],
+    repair_start: usize,
+) -> (Vec<Vec<Packet>>, u64) {
     let key = PairingKey::generate().unwrap();
     let remote = wire::Wire::new(&key, false).unwrap();
     let session = Session::start(Config {
@@ -83,11 +110,14 @@ fn generated_with_worker_delay(
     let start = Instant::now();
     let now = Cell::new(start);
     let push = |first| {
+        if let Some(preference) = reports.preference(first) {
+            session.set_send_codec_preference(preference).unwrap();
+        }
         if let Some(loss) = reports.loss(first) {
             let [lo, hi] = loss.to_le_bytes();
             Receiver::record_feedback(s, &[lo, hi, lo, hi]);
         }
-        let callback: Vec<_> = (first..first + capture_slots).flat_map(tone).collect();
+        let callback: Vec<_> = (first..first + capture_slots).flat_map(&pcm).collect();
         assert_eq!(session.push_capture(&callback), callback.len());
     };
     push(0);
@@ -97,6 +127,9 @@ fn generated_with_worker_delay(
             RefCell::new(|optional: bool, kind: Kind, payload: &[u8]| {
                 if !matches!(kind, Kind::Lc3Audio | Kind::Lc3Repeat) {
                     return true;
+                }
+                if optional && sources.len() < repair_start {
+                    return false;
                 }
                 let mut wire_bytes = [0; wire::MAX_FRAME];
                 let len = s.wire.seal(kind, payload, &mut wire_bytes).unwrap().len();
@@ -125,7 +158,9 @@ fn generated_with_worker_delay(
                 let sequence = if fresh {
                     next
                 } else {
-                    next.checked_sub(1).unwrap()
+                    (next.saturating_sub(2)..next)
+                        .find(|&sequence| matches(sequence, false))
+                        .expect("repeat identity must match an emitted primary")
                 };
                 let has_history = matches(sequence, true);
                 assert!(
@@ -174,13 +209,16 @@ fn generated_with_worker_delay(
     s.set_peer(None);
     assert_eq!(sources.len(), source_frames);
     // Charge each additional datagram including its headers against the current
-    // target. Only clean reports can increase that target beyond its initial value.
+    // target, including explicit user bitrate selections in the funded-pair case.
     const IPV4_UDP_BYTES: usize = 28;
     let mut budget = codec::RateControl::default();
     let mut available = 0;
     for slot in 0..source_frames {
         if let Some(loss) = reports.loss(slot) {
             budget.observe(loss, None);
+        }
+        if let Some(preference) = reports.preference(slot) {
+            budget.select_bitrate(preference.lc3_bitrate_kbps);
         }
         available +=
             IPV4_UDP_BYTES + wire::OVERHEAD + codec::HEADER + budget.rate.bitrate as usize / 800;
@@ -328,6 +366,22 @@ fn full_quality_stereo_recovers_from_the_actual_two_hundred_byte_repeat() {
 }
 
 #[test]
+fn paid_pair_callback_retains_both_distinct_stereo_repairs() {
+    // Full-quality stereo units cannot embed their equally large predecessors.
+    // Refused optional sends leave their earned reserve available. Switch to
+    // a lower-cost stereo preference for the callback whose primaries are lost.
+    let sources = generated_from_pcm(84, 2, Reports::FundedPair, Duration::ZERO, tone, 60).0;
+    let first = 58;
+    for slot in first..first + 2 {
+        assert_eq!(sources[slot].len(), 2, "funded unit {slot} lost its repair");
+        assert_eq!(sources[slot][1].body.len(), codec::HEADER + 40);
+        assert!(sources[slot][1].since_capture < Duration::from_millis(8));
+    }
+    assert_ne!(sources[first][1].body, sources[first + 1][1].body);
+    verify_missing_repeats(&sources, first..first + 2, 2);
+}
+
+#[test]
 fn two_lc3_units_in_one_capture_callback_fund_the_second_units_repeat() {
     let sources = generated_transmissions(84, 2, Reports::None);
     let missing = (1..sources.len() - 1)
@@ -353,30 +407,48 @@ fn mono_repair_stays_inside_the_floor_budget_after_a_spike_report() {
 }
 
 fn verify_steady_repeat(sources: &[Vec<Packet>], missing: usize, capture_slots: usize) {
+    verify_missing_repeats(sources, missing..missing + 1, capture_slots);
+}
+
+fn verify_missing_repeats(
+    sources: &[Vec<Packet>],
+    missing: std::ops::Range<usize>,
+    capture_slots: usize,
+) {
     for repeat_delivered in [true, false] {
         let start = Instant::now();
         let mut direct = playback(start);
         let mut impaired = playback(start);
-        let finish = missing + 2;
+        let finish = missing.end + 1;
         for (callback, records) in sources[..finish].chunks(capture_slots).enumerate() {
             let first = callback * capture_slots;
             let capture_time = start + SOURCE_INTERVAL * first as u32;
+            // Deliver every on-time primary before optional repairs; never
+            // move the receiver clock backward within a batched callback.
             for (offset, packets) in records.iter().enumerate() {
                 assert_eq!(packets[0].kind, Kind::Lc3Audio);
                 direct.ingest(&packets[0].body, capture_time);
-                if first + offset != missing {
+                if !missing.contains(&(first + offset)) {
                     impaired.ingest(&packets[0].body, capture_time);
-                } else if repeat_delivered {
-                    // Deliver the whole emitted repeat before either the normal playback
-                    // deadline or the next capture callback. Sender expiry is tested separately.
-                    assert_eq!(packets[1].kind, Kind::Lc3Repeat);
+                }
+            }
+            if repeat_delivered {
+                let mut repairs: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(offset, _)| missing.contains(&(first + offset)))
+                    .map(|(_, packets)| &packets[1])
+                    .collect();
+                repairs.sort_by_key(|packet| packet.since_capture);
+                for packet in repairs {
+                    assert_eq!(packet.kind, Kind::Lc3Repeat);
                     assert_eq!(
                         impaired.ingest_repeat(
-                            &packets[1].body,
-                            capture_time + packets[1].since_capture,
+                            &packet.body,
+                            capture_time + packet.since_capture,
                             None
                         ),
-                        codec::Arrival::Repeat,
+                        codec::Arrival::Repeat
                     );
                 }
             }
@@ -384,29 +456,40 @@ fn verify_steady_repeat(sources: &[Vec<Packet>], missing: usize, capture_slots: 
                 let slot = first + offset;
                 let due = start
                     + SOURCE_INTERVAL * slot as u32
-                    + Duration::from_millis(if slot == missing { 8 } else { 9 });
+                    + Duration::from_millis(if missing.contains(&slot) { 8 } else { 9 });
                 let expected = render(&mut direct, due);
                 let heard = render(&mut impaired, due);
-                if slot == missing {
+                if missing.contains(&slot) {
                     assert!(expected.iter().any(|sample| sample.unsigned_abs() > 1000));
                 }
-                if repeat_delivered || slot < missing {
+                if repeat_delivered || slot < missing.start {
                     assert_eq!(heard, expected, "source slot {slot}");
                 }
             }
         }
         let frames = (codec::FRAME_SAMPLES / CHANNELS) as u64;
         let evidence = impaired.take_decode_evidence();
-        assert_eq!(evidence.deadline_misses.slots, 1);
+        assert_eq!(evidence.deadline_misses.slots, missing.len() as u64);
         assert_eq!(
             evidence.fec_frames,
-            if repeat_delivered { frames } else { 0 }
+            if repeat_delivered {
+                frames * missing.len() as u64
+            } else {
+                0
+            }
         );
         assert_eq!(
             evidence.plc_frames,
-            if repeat_delivered { 0 } else { frames }
+            if repeat_delivered {
+                0
+            } else {
+                frames * missing.len() as u64
+            }
         );
-        assert_eq!(evidence.original_frames, (missing as u64 + 1) * frames);
+        assert_eq!(
+            evidence.original_frames,
+            (finish - missing.len()) as u64 * frames
+        );
     }
 }
 
