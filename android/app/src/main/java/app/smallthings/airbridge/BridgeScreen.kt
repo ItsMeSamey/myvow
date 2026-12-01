@@ -569,7 +569,7 @@ internal class BridgeScreen(
     private val toolbar = VowTopBar(
         activity, environment.theme, root, identity, activity.getString(R.string.about_title, appName),
         activity.getString(R.string.permissions_title), activity.getString(R.string.connections_title),
-        ::openAbout, ::openPermissions, ::openConnections,
+        activity.getColor(R.color.permission_attention), ::openAbout, ::openPermissions, ::openConnections,
     )
     private val connectionsToolbar = ReverbTopBar(activity, environment.theme, root)
     private val backAction = ReverbTopBarActionContent(ReverbIcon.Back, "Back", { closePage() })
