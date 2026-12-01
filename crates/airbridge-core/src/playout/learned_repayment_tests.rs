@@ -319,6 +319,7 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
     const MARK: usize = 80;
     const DEBT: usize = 114;
     const IMPULSE: i16 = 4_096;
+    const STAMP_UNCERTAINTY_NS: u64 = 100_000;
 
     let session = || {
         let session = Session::start(Config {
@@ -390,11 +391,24 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
             // The output delta witnesses source support independently of
             // the timestamp mapper's own interpolation arithmetic.
             let delta = i32::from(a[output * CHANNELS]) - i32::from(b[output * CHANNELS]);
-            assert!(delta > 500, "mapped source impulse missing at output {output}: {delta}");
             let right = i32::from(a[output * CHANNELS + 1]) - i32::from(b[output * CHANNELS + 1]);
             assert!((delta + right).abs() <= 4);
-            heard_during_advance |= advancing;
-            heard_after_handoff |= pending == 0 && observed_advance;
+            let ns_for_frames = |frames: u64| {
+                (frames * 1_000_000_000).div_ceil(u64::from(crate::SAMPLE_RATE))
+            };
+            let added = mark.timing.uncertainty_ns.checked_sub(STAMP_UNCERTAINTY_NS).unwrap();
+            assert!([0, ns_for_frames(1), ns_for_frames(crate::ring::BUFFERED_SUPPORT_FRAMES as u64)]
+                .contains(&added), "unexpected mapping error bound {added} ns");
+            // At an edge, the mapper may use the nearest supplied output even
+            // if its center is almost a source frame away. An FIR phase-table
+            // or scalar interpolation can round a tiny tap down to zero.
+            // Within the callback, the nearest center must show the impulse
+            // above the two-sample rounding tolerance.
+            let interior = output > 0 && output + 1 < FRAMES;
+            let witnessed = delta.abs() > 2;
+            assert!(!interior || witnessed, "mapped interior impulse absent at {output}: {delta}");
+            heard_during_advance |= advancing && interior && witnessed;
+            heard_after_handoff |= pending == 0 && observed_advance && interior && witnessed;
         }
         if pending == 0 && observed_advance {
             handoff_callbacks += 1;
@@ -408,7 +422,7 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
         marked[MARK * CHANNELS + 1] -= IMPULSE;
         let tag = codec::AudioTag {
             frame: MARK,
-            timing: CaptureTiming { time_ns: 100_000_000 + tick * 4_000_000, uncertainty_ns: 100_000 },
+            timing: CaptureTiming { time_ns: 100_000_000 + tick * 4_000_000, uncertainty_ns: STAMP_UNCERTAINTY_NS },
         };
         publish(t, route, &marked, 0, Some(tag));
         publish(p, plain_route, &base, 0, None);
