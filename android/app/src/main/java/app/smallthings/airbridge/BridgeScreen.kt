@@ -21,7 +21,6 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -146,6 +145,9 @@ internal class BridgeScreen(
     private val theme = environment.theme.controlTheme
     private val widgets = ReverbApplicationWidgets(activity, environment.theme)
     private val colors = environment.palette
+    private val sheetButtonRecipe = appearance.buttons.neutralText.let { recipe ->
+        recipe.copy(surface = recipe.surface.copy(minimumHeightDp = recipe.minimumTouchTargetDp))
+    }
     val root: FrameLayout = object : FrameLayout(activity), ReverbTextSurfaceScope {
         override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
             pageMotion.isRunning || super.onInterceptTouchEvent(event)
@@ -466,9 +468,7 @@ internal class BridgeScreen(
         addRow(playbackBoostRow, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
         addRow(playbackPriority.row, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
     }
-    private val timingStatus = TextView(activity).apply {
-        setTextColor(colors.muted)
-        textSize = 16f
+    private val timingStatus = widgets.text(secondary = true, role = TextRole.BODY_MEDIUM).apply {
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
     private var presentedTiming: ReceiveTimingPresentation? = null
@@ -538,11 +538,8 @@ internal class BridgeScreen(
         val label = activity.getString(
             if (timing.canStop) R.string.receive_timing_stop else R.string.receive_timing_collect
         )
-        if (startTiming.text.toString() != label) startTiming.text = label
-        startTiming.isEnabled = status == ReceiveDiagnosticStatus.AVAILABLE || timing.canStop
-        saveTiming.isEnabled = timing.canSave
-        startTiming.alpha = if (startTiming.isEnabled) 1f else 0.5f
-        saveTiming.alpha = if (saveTiming.isEnabled) 1f else 0.5f
+        widgets.bindButton(startTiming, status == ReceiveDiagnosticStatus.AVAILABLE || timing.canStop, label = label)
+        widgets.bindButton(saveTiming, timing.canSave)
     }
 
     private var mediaPermissionDialog: VowPermissionReview? = null
@@ -595,6 +592,7 @@ internal class BridgeScreen(
     private var settingsInput: NativeAndroidInteropNode? = null
     private var aboutDialog: NativeActionSheet? = null
     private var aboutInput: NativeAndroidInteropNode? = null
+    private var aboutButtons = emptyList<NativeMaterialButtonView>()
     private val product = ReverbTopBarCenterContent.Product(
         identity, "About $appName", ::openAbout,
     )
@@ -692,9 +690,7 @@ internal class BridgeScreen(
             statusBarProtection = ReverbDesign.statusBarProtection(activity, environment.theme),
             entryEdge = NativeDialogEdge.TOP,
         )
-        val status = TextView(activity).apply {
-            setTextColor(colors.ink)
-            textSize = 16f
+        val status = widgets.text().apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         fun refreshArtworkStatus() {
@@ -723,23 +719,26 @@ internal class BridgeScreen(
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        val repositoryButton = sheetButton(R.string.about_repository) {
+            repositoryError.visibility = if (openRepository()) View.GONE else View.VISIBLE
+        }
+        val artworkButton = sheetButton(R.string.about_artwork_diagnostics) {
+            diagnosticDetails.visibility = View.VISIBLE
+            status.removeCallbacks(refreshArtwork)
+            refreshArtwork.run()
+        }
         val body = column().apply {
             if (!version.isNullOrBlank()) addItem(text(activity.getString(R.string.about_version, version), TextRole.BODY_MEDIUM), 0)
-            addItem(sheetButton(R.string.about_repository) {
-                repositoryError.visibility = if (openRepository()) View.GONE else View.VISIBLE
-            }, GAP)
+            addItem(repositoryButton, GAP)
             addItem(text("ItsMeSamey/VOW-Voiceover-Wi-Fi", TextRole.BODY_SMALL, colors.muted), 0)
             addItem(repositoryError, 0)
-            addItem(sheetButton(R.string.about_artwork_diagnostics) {
-                diagnosticDetails.visibility = View.VISIBLE
-                status.removeCallbacks(refreshArtwork)
-                refreshArtwork.run()
-            }, GAP)
+            addItem(artworkButton, GAP)
             addItem(diagnosticDetails, GAP)
         }
         val input = NativeAndroidInteropNode(body, NativeAndroidInteropRequests())
         aboutDialog = dialog
         aboutInput = input
+        aboutButtons = listOf(repositoryButton, artworkButton)
         dialog.setAnimateCloseButton(true)
         dialog.setContent(
             body = body,
@@ -754,24 +753,28 @@ internal class BridgeScreen(
         }
     }
 
-    private fun sheetButton(label: Int, action: () -> Unit) = Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
-        text = activity.getString(label)
-        setAllCaps(false)
-        setTextColor(colors.ink)
-        minHeight = dp(48)
+    private fun sheetButton(label: Int, action: () -> Unit) = NativeMaterialButtonView(
+        activity, sheetButtonRecipe, environment.textDensity, environment.sharedFontResolver, onClick = action,
+    ).apply {
+        widgets.bindButton(this, enabled = true, label = activity.getString(label))
         filterTouchesWhenObscured = true
-        setOnClickListener { action() }
     }
 
     private fun closeAbout() {
         val dialog = aboutDialog
         val input = aboutInput
+        val buttons = aboutButtons
         aboutDialog = null
         aboutInput = null
+        aboutButtons = emptyList()
         try {
             dialog?.dismiss()
         } finally {
-            input?.close()
+            try {
+                input?.close()
+            } finally {
+                buttons.forEach(NativeMaterialButtonView::close)
+            }
         }
     }
 
@@ -877,7 +880,7 @@ internal class BridgeScreen(
         val dialog = NativeActionSheet.create(
             anchor = toolbar,
             initialStyle = reverbActionSheetStyle(environment.theme),
-            title = activity.getString(R.string.device_audio_title, device.name),
+            title = activity.getString(R.string.settings_title),
             onDismiss = ::closeSettingsDialog,
             statusBarProtection = ReverbDesign.statusBarProtection(activity, environment.theme),
             entryEdge = NativeDialogEdge.TOP,
@@ -2241,6 +2244,8 @@ internal class BridgeScreen(
         receiveToggle.close()
         permissionNotice.close()
         toolbar.cancelInput()
+        startTiming.close()
+        saveTiming.close()
         homeCancelRequest.close()
         accept.close()
         decline.close()

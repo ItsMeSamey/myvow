@@ -41,7 +41,7 @@
     <string name="permissions_battery_error">Android could not open VOW’s app settings.</string>
     <string name="notifications_enable">Enable notifications</string>
     <string name="connections_title">Connections</string>
-    <string name="device_audio_title">Audio for %1$s</string>
+    <string name="settings_title">Settings</string>
     <string name="device_send_codec">Outgoing codec</string>
     <string name="device_send_codec_lc3">LC3</string>
     <string name="device_send_codec_opus">Opus</string>
