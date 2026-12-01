@@ -7,7 +7,7 @@
 //! Transition IDs are indices + 1. CoreUnresolved includes waiting for clock and
 //! deferred handoff. DeviceUnavailable is opaque; identified unresolved expiry is counted separately.
 //! Ages use this process provider monotonic_ns(), expressed in microseconds.
-use std::sync::Mutex;
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -118,20 +118,81 @@ impl TimingDiagnostics {
     }
 }
 
-/// Only worker and diagnostics reader access this cache, never the callback.
-/// Reader copies under try_lock then formats outside it. Worker publication uses
-/// a brief lock so terminal/unsupported observations cannot disappear forever.
+/// One supervisor worker owns all publications, including sequential stream
+/// reopen and terminal paths. Callbacks never publish; diagnostics only read.
+/// This is the DeviceXrunCache sequence/atomic-field protocol: no writer waits,
+/// and readers make one bounded attempt then report unavailable on interference.
 #[derive(Default)]
-pub(super) struct TimingDiagnosticCache(Mutex<Option<TimingDiagnostics>>);
+pub(super) struct TimingDiagnosticCache {
+    sequence: AtomicU64,
+    route: AtomicU64,
+    flags: AtomicU64,
+    link: AtomicU64,
+    revision: AtomicU64,
+    observed_ns: AtomicU64,
+    counts: [AtomicU64; EVENTS],
+    transition: AtomicU64,
+    transition_ns: AtomicU64,
+}
 impl TimingDiagnosticCache {
     pub(super) fn publish(&self, value: TimingDiagnostics) {
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(value);
+        self.sequence.fetch_add(1, Ordering::Relaxed);
+        // Seeing any new field must also reveal that this publication began.
+        fence(Ordering::Release);
+        self.route.store(value.route, Ordering::Relaxed);
+        self.flags.store(
+            u64::from(value.unsupported)
+                | (u64::from(value.ended) << 1)
+                | (u64::from(value.scope.is_some()) << 2),
+            Ordering::Relaxed,
+        );
+        let (link, revision) = value.scope.unwrap_or_default();
+        self.link.store(link, Ordering::Relaxed);
+        self.revision.store(revision, Ordering::Relaxed);
+        self.observed_ns.store(value.observed_ns, Ordering::Relaxed);
+        for (slot, count) in self.counts.iter().zip(value.counts) {
+            slot.store(count, Ordering::Relaxed);
+        }
+        self.transition.store(value.transition, Ordering::Relaxed);
+        self.transition_ns
+            .store(value.transition_ns, Ordering::Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+    fn load(&self) -> TimingDiagnostics {
+        let flags = self.flags.load(Ordering::Relaxed);
+        TimingDiagnostics {
+            route: self.route.load(Ordering::Relaxed),
+            unsupported: flags & 1 != 0,
+            ended: flags & 2 != 0,
+            scope: (flags & 4 != 0).then(|| {
+                (
+                    self.link.load(Ordering::Relaxed),
+                    self.revision.load(Ordering::Relaxed),
+                )
+            }),
+            observed_ns: self.observed_ns.load(Ordering::Relaxed),
+            counts: std::array::from_fn(|index| self.counts[index].load(Ordering::Relaxed)),
+            transition: self.transition.load(Ordering::Relaxed),
+            transition_ns: self.transition_ns.load(Ordering::Relaxed),
         }
     }
+    fn finish_snapshot(
+        &self,
+        sequence: u64,
+        value: TimingDiagnostics,
+    ) -> Option<TimingDiagnostics> {
+        fence(Ordering::Acquire);
+        (sequence == self.sequence.load(Ordering::Relaxed)).then_some(value)
+    }
+    fn snapshot(&self) -> Option<TimingDiagnostics> {
+        let sequence = self.sequence.load(Ordering::Acquire);
+        if sequence == 0 || !sequence.is_multiple_of(2) {
+            return None;
+        }
+        self.finish_snapshot(sequence, self.load())
+    }
     pub(super) fn append(&self, scope: Option<(u64, u64)>, now_ns: u64, out: &mut String) {
-        let snapshot = self.0.try_lock().ok().and_then(|slot| *slot);
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = self.snapshot() {
             snapshot.append(scope, now_ns, out);
         } else {
             out.push_str(" aaudio_timing_state=unobserved");
@@ -142,6 +203,77 @@ impl TimingDiagnosticCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_reader_cannot_block_or_hide_terminal_publication() {
+        let cache = TimingDiagnosticCache::default();
+        assert!(cache.snapshot().is_none());
+        let mut before = TimingDiagnostics::default();
+        before.scope(7, Some((2, 3)));
+        before.record(Event::Qualified, 1000);
+        cache.publish(before);
+        let read_sequence = cache.sequence.load(Ordering::Acquire);
+        let read_fields = cache.load();
+        let mut ended = before;
+        ended.record(Event::StreamEnded, 2000);
+        cache.publish(ended);
+        assert!(cache.finish_snapshot(read_sequence, read_fields).is_none());
+        let terminal = cache.snapshot().unwrap();
+        assert!(terminal.ended);
+        assert_eq!(terminal.transition_ns, 2000);
+        // A reader during publication refuses a partial row without spinning.
+        cache.sequence.fetch_add(1, Ordering::Relaxed);
+        assert!(cache.snapshot().is_none());
+        cache.sequence.fetch_add(1, Ordering::Release);
+        let mut replacement = TimingDiagnostics::default();
+        replacement.scope(8, Some((4, 5)));
+        replacement.record(Event::Miss, 3000);
+        cache.publish(replacement);
+        let current = cache.snapshot().unwrap();
+        assert_eq!(current.route, 8);
+        assert_eq!(current.scope, Some((4, 5)));
+        assert!(!current.ended);
+        assert_eq!(current.counts[Event::StreamEnded as usize], 0);
+    }
+    #[test]
+    fn concurrent_snapshots_never_mix_route_scope_counters_or_flags() {
+        use std::sync::Arc;
+        let cache = Arc::new(TimingDiagnosticCache::default());
+        let writer = Arc::clone(&cache);
+        let thread = std::thread::spawn(move || {
+            for serial in 1..=10_000u64 {
+                writer.publish(TimingDiagnostics {
+                    route: serial,
+                    scope: Some((serial + 1, serial + 2)),
+                    unsupported: serial % 2 == 0,
+                    ended: serial % 3 == 0,
+                    observed_ns: serial + 3,
+                    counts: [serial; EVENTS],
+                    transition: serial + 4,
+                    transition_ns: serial + 5,
+                });
+            }
+        });
+        let check = |value: TimingDiagnostics| {
+            let serial = value.route;
+            assert_eq!(value.scope, Some((serial + 1, serial + 2)));
+            assert_eq!(value.observed_ns, serial + 3);
+            assert_eq!(value.counts, [serial; EVENTS]);
+            assert_eq!(value.transition, serial + 4);
+            assert_eq!(value.transition_ns, serial + 5);
+            assert_eq!(value.unsupported, serial % 2 == 0);
+            assert_eq!(value.ended, serial % 3 == 0);
+        };
+        for _ in 0..10_000 {
+            if let Some(value) = cache.snapshot() {
+                check(value);
+            }
+        }
+        thread.join().unwrap();
+        let last = cache.snapshot().unwrap();
+        check(last);
+        assert_eq!(last.route, 10_000);
+    }
+
     #[test]
     fn poll_misses_do_not_invalidate_or_replace_transition() {
         let mut d = TimingDiagnostics::default();
