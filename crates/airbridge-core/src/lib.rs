@@ -1550,7 +1550,17 @@ impl Session {
     pub fn presentation_latency(
         &self,
         timing: PlaybackTiming,
+        device: DeviceFrameTime,
+    ) -> Option<LatencyBounds> {
+        self.presentation_latency_before_return(timing, device, || {})
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn presentation_latency_before_return(
+        &self,
+        timing: PlaybackTiming,
         mut device: DeviceFrameTime,
+        before_return: impl FnOnce(),
     ) -> Option<LatencyBounds> {
         let s = &self.inner;
         let (offset, tag) = timing.marker?;
@@ -1573,7 +1583,10 @@ impl Session {
         };
         #[cfg(not(feature = "receive-burst-diagnostics"))]
         let result = s.latency.present(tag, device, s.timing_now());
-        if timing.route_epoch != s.playout.recovery_epoch() || s.return_path.unconfirmed() {
+        before_return();
+        if timing.route_epoch != s.playout.recovery_epoch() || s.return_path.unconfirmed()
+            || !s.latency.presentation_current(tag.commitment)
+        {
             return None;
         }
         #[cfg(feature = "receive-burst-diagnostics")]
@@ -1593,7 +1606,9 @@ impl Session {
         let Some(presentation_ns) = s.timing_origin.checked_add(stage.device.time_ns) else {
             return;
         };
-        if s.playout.recovery_epoch() == route {
+        if s.playout.recovery_epoch() == route
+            && s.latency.presentation_current(stage.tag.commitment)
+        {
             s.receive_burst.record_qualified_stage(
                 generation,
                 stage.tag,

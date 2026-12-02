@@ -754,6 +754,67 @@ fn decoded_marker_requires_the_matching_presented_frame_and_live_route() {
     assert!(receiver.presentation_latency(timing, device).is_none());
 }
 
+#[cfg(feature = "audio-latency")]
+#[test]
+fn presentation_return_rejects_a_binding_changed_after_measurement_qualification() {
+    for rebind in [false, true] {
+        let session = workerless_session();
+        let s = &session.inner;
+        s.connected.store(true, Ordering::Release);
+        let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let route = s.playout.recovery_epoch();
+        let epoch = s.latency.epoch.load(Ordering::Acquire);
+        // Seed a consistent zero-offset exchange immediately before the source;
+        // these are synthetic clock operands, not a scheduling deadline.
+        let at = s.timing_now().saturating_sub(3);
+        assert!(s.latency.begin_exchange(epoch, at));
+        s.latency.record_exchange([at, at + 1, at + 2, at + 3]);
+        assert!(s.latency.peer_support.load(Ordering::Acquire));
+        let tag = latency::ReceivedAudioTag::new(
+            latency::AudioTag {
+                // Keep this test independent of initial FIR boundary support.
+                frame: PLAYOUT_TARGET_FRAMES / 2,
+                timing: CaptureTiming { time_ns: at + 3, uncertainty_ns: 1 },
+            },
+            s.latency.presentation_admission(binding),
+        );
+        assert!(tag.commitment.is_some());
+        let pcm = [7_100; PLAYOUT_TARGET_FRAMES * CHANNELS];
+        assert_eq!(s.enqueue_playback_with(route, &pcm, 0, |cursor, written| {
+            assert!(s.latency.playback.store_decoded(
+                cursor, written, pcm.len(), Some(tag), epoch, route,
+            ).is_some());
+        }), pcm.len());
+        let timing = session.pull_playback_timed(&mut [0; PLAYOUT_TARGET_FRAMES * CHANNELS]);
+        assert_eq!(timing.samples, pcm.len());
+        let device = DeviceFrameTime {
+            frame_offset: timing.marker_frame().expect("actual rendered source marker"),
+            time_ns: monotonic_ns(),
+            uncertainty_ns: 1,
+        };
+        let called = std::cell::Cell::new(false);
+        let result = session.presentation_latency_before_return(timing, device, || {
+            called.set(true);
+            assert!(session.latest_presentation_latency().is_some(),
+                "the callback must follow successful measurement qualification");
+            if rebind {
+                s.latency.bind_feedback_link(binding + 1, s.timing_now(), false);
+            }
+        });
+        assert!(called.get());
+        assert_eq!(s.playout.recovery_epoch(), route);
+        assert_eq!(s.latency.epoch.load(Ordering::Acquire), epoch);
+        if rebind {
+            assert!(result.is_none());
+            assert!(session.latest_presentation_latency().is_none());
+            assert!(session.presentation_latency(timing, device).is_none());
+        } else {
+            let bounds = result.expect("unchanged binding returns its qualified reading");
+            assert_eq!(session.latest_presentation_latency(), Some(bounds));
+        }
+    }
+}
+
 #[test]
 fn audio_callback_contention_is_distinct_from_queue_starvation() {
     let session = workerless_session();
