@@ -4733,9 +4733,6 @@ impl Engine {
                 Some(UnboundRetirement::Bound(peer)) => {
                     live.view.stats.peer = Some(peer);
                     live.view.stats.remote_disconnected = false;
-                    if superseded {
-                        return true;
-                    }
                 }
                 Some(retired) => {
                     if superseded {
@@ -4753,6 +4750,10 @@ impl Engine {
         }
         let stats = live.view.stats;
         let changed = stats != sampled;
+        if live.has_connected && superseded {
+            // Polling a still-bound old session cannot confirm the new selection.
+            return changed;
+        }
         if stats.remote_disconnected {
             return self.finish_remote_disconnect();
         }
@@ -8553,7 +8554,17 @@ mod tests {
             device: desired.view.peer.clone(),
             direction: OfferDirection::Outgoing,
         });
-        assert!(engine.poll_link_transport(Instant::now()));
+        let now = Instant::now();
+        let retry_at = now + FIRST_RECOVERY_RETRY;
+        engine.desired.as_mut().unwrap().retry_at = Some(retry_at);
+        assert!(engine.poll_link_transport_with(now, |_| Some(UnboundRetirement::Bound(LOOPBACK))));
+        assert!(!engine.poll_link_transport_with(now, |_| panic!("already sampled a bound peer")));
+        let desired = engine.desired.as_ref().unwrap();
+        assert_eq!(desired.retry_at, Some(retry_at));
+        assert!(desired.connected_since.is_none());
+        assert_eq!(engine.state.pending.as_ref().unwrap().id, "replacement-offer");
+        engine.live.as_mut().unwrap().view.stats.peer = None;
+        assert!(engine.poll_link_transport(now));
         assert!(engine.live.is_none());
         assert_eq!(engine.desired.unwrap().view.id, "replacement");
         assert_eq!(engine.state.pending.unwrap().id, "replacement-offer");
