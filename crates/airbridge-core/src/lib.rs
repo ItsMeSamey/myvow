@@ -10,6 +10,7 @@ mod demand_output;
 mod decode_wake;
 mod diagnostics;
 mod feedback_receipt;
+mod feedback_wire;
 mod evidence_time;
 mod rtt_evidence;
 use evidence_time::{Stamp as AgeStamp, Time as EvidenceTime};
@@ -27,6 +28,8 @@ pub mod discovery;
 mod media;
 mod playback_gain;
 mod playback_preroll;
+#[cfg(all(test, feature = "audio-latency"))]
+mod peer_feedback_tests;
 mod playout;
 mod quality;
 #[cfg(any(unix, test))]
@@ -1550,8 +1553,12 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn latest_peer_presentation_snapshot(&self) -> LatencySnapshot {
         let s = &self.inner;
-        s.latency
-            .peer_presentation_snapshot(|| s.timing_now(), s.timing_session, s.timing_origin)
+        s.latency.peer_presentation_snapshot(
+            || s.audio_evidence.link_generation.load(Ordering::Acquire),
+            || s.timing_now(),
+            s.timing_session,
+            s.timing_origin,
+        )
     }
 
     #[cfg(feature = "audio-latency")]
@@ -2259,20 +2266,22 @@ impl Shared {
             }
             #[cfg(feature = "receive-burst-diagnostics")]
             self.receive_burst.invalidate_scope();
-            self.audio_evidence
+            let _link_generation = self.audio_evidence
                 .link_generation
-                .fetch_add(1, Ordering::Release);
+                .fetch_add(1, Ordering::Release)
+                .wrapping_add(1);
             self.capture.revoke_idle();
             self.same_socket_retry_until.store(0, Ordering::Release);
             address.pending_retry_until_us = 0;
-            if different {
-                #[cfg(feature = "audio-latency")]
-                {
-                    self.latency
-                        .capture_after
-                        .fetch_max(self.timing_now(), Ordering::Release);
-                    self.latency.rebind();
+            #[cfg(feature = "audio-latency")]
+            {
+                let cutoff = self.timing_now();
+                if different {
+                    self.latency.capture_after.fetch_max(cutoff, Ordering::Release);
                 }
+                self.latency.bind_feedback_link(_link_generation, cutoff, different);
+            }
+            if different {
                 self.media.bind_peer(peer.map(|peer| peer.epoch));
                 wake_routes = self.routes.bind_peer(peer.map(|peer| peer.epoch));
                 self.preferences.bind_peer(peer.map(|peer| peer.epoch));
@@ -2452,19 +2461,56 @@ impl Shared {
         }
     }
 
-    fn send_feedback(&self, to: SocketAddr, payload: [u8; 4]) {
+    #[cfg(feature = "audio-latency")]
+    fn feedback_offer(
+        &self,
+        binding: u64,
+        now: impl FnOnce() -> u64,
+    ) -> (u64, feedback_wire::Timing, u64) {
+        let _publication = self.playback_publication.lock().unwrap();
+        let route = self.playout.recovery_epoch();
+        let (timing, token) = self.latency.feedback_timing(binding, route, now);
+        (route, timing, token)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn feedback_offer_is_current(&self, binding: u64, route: u64, token: u64) -> bool {
+        self.latency.feedback_token_is_current(token)
+            && self.playout.recovery_epoch() == route
+            && self.audio_evidence.link_generation.load(Ordering::Acquire) == binding
+    }
+
+    fn send_feedback(&self, to: SocketAddr, binding: u64, metrics: [u8; 4]) {
+        let current_binding = || self.audio_evidence.link_generation.load(Ordering::Acquire) == binding;
+        let binding_scope = |attempt| matches!(attempt, AudioAttempt::First) && current_binding();
+        let submit = |timing: feedback_wire::Timing, scope: &dyn Fn(AudioAttempt) -> bool| {
+            let mut buffer = [0; feedback_wire::SAMPLE_BYTES];
+            let body = timing.encode(metrics, &mut buffer);
+            self.send_with_retry(to, Kind::AudioFeedback, body, Some(scope), |packet| {
+                self.socket.send_to(packet, to)
+            });
+        };
         #[cfg(feature = "audio-latency")]
-        if self.latency.peer_support.load(Ordering::Acquire) {
-            let route = self.playout.recovery_epoch();
-            if let Some(receipt) = self.latency.receipt(route, self.timing_now()) {
-                let mut timed = [0; 4 + latency::RECEIPT_BYTES];
-                timed[..4].copy_from_slice(&payload);
-                timed[4..].copy_from_slice(&receipt);
-                self.send(to, Kind::TimedFeedback, &timed);
-                return;
+        {
+            let (route, timing, token) = self.feedback_offer(binding, || self.timing_now());
+            if timing != feedback_wire::Timing::Unavailable {
+                let stale = std::cell::Cell::new(false);
+                submit(timing, &|attempt| {
+                    if !binding_scope(attempt) {
+                        return false;
+                    }
+                    let live = self.feedback_offer_is_current(binding, route, token);
+                    stale.set(!live);
+                    live
+                });
+                if !stale.get() {
+                    return;
+                }
+                // The sealed packet never reached local send. Keep this turn's
+                // metrics without calling a superseded timing scope a withdrawal.
             }
         }
-        self.send(to, Kind::AudioFeedback, &payload);
+        submit(feedback_wire::Timing::Unavailable, &binding_scope);
     }
 }
 
@@ -3439,6 +3485,7 @@ impl Receiver {
         let Some(peer) = self.peer else {
             return false;
         };
+        let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
         self.sync_playback_policy(s);
         let opus = &mut self.opus;
         #[cfg(feature = "receive-burst-diagnostics")]
@@ -3611,7 +3658,7 @@ impl Receiver {
                 let loss = loss.unwrap_or(quality::UNAVAILABLE).to_le_bytes();
                 let error = self.quality.encoded(report_quality).to_le_bytes();
                 let payload = [loss[0], loss[1], error[0], error[1]];
-                s.send_feedback(peer.addr, payload);
+                s.send_feedback(peer.addr, binding, payload);
             }
         }
         opus.active()
@@ -3657,8 +3704,8 @@ impl Receiver {
         self.handle_received(s, addr, frame, feedback_ingress, #[cfg(test)] None);
     }
 
-    // Virtualize only feedback age and Pong RTT in the in-process relay. All
-    // production clock reads and authenticated ingress checks remain in place.
+    // Model feedback age, timing-receipt time and Pong RTT in the in-process
+    // relay. Authenticated ingress and production timing validation stay in place.
     #[cfg(test)]
     fn handle_at(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, at: Instant) {
         assert!(matches!(frame.kind, Kind::AudioFeedback | Kind::Pong));
@@ -3750,17 +3797,22 @@ impl Receiver {
                 // current link, so an older report must not outlive a newer one.
                 Kind::AudioFeedback if frame.nonce_sequence > self.feedback_counter => {
                     self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback_received(s, frame.payload, feedback_ingress);
+                    let metrics: [u8; feedback_wire::METRIC_BYTES] =
+                        frame.payload[..feedback_wire::METRIC_BYTES].try_into().unwrap();
+                    Self::record_feedback_received(s, &metrics, feedback_ingress);
                     #[cfg(feature = "audio-latency")]
-                    s.latency.clear_peer_receipt();
-                }
-                #[cfg(feature = "audio-latency")]
-                Kind::TimedFeedback if frame.nonce_sequence > self.feedback_counter => {
-                    self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback_received(s, &frame.payload[..4], feedback_ingress);
-                    let _ = s
-                        .latency
-                        .record_receipt(&frame.payload[4..], s.timing_now());
+                    if feedback_wire::valid_metrics(metrics) {
+                        let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
+                        let now = s.timing_now();
+                        #[cfg(test)]
+                        let now = received_at.map_or(now, |at| {
+                            at.saturating_duration_since(s.start)
+                                .as_nanos()
+                                .min(u128::from(u64::MAX)) as u64
+                        });
+                        let timing = feedback_wire::Timing::decode(frame.payload);
+                        s.latency.record_feedback_timing(binding, timing, now);
+                    }
                 }
                 Kind::Ping => {
                     let (stamp, suffix) = frame.payload.split_at(8);

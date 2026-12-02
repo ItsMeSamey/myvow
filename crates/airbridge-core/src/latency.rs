@@ -4,6 +4,8 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
+use crate::feedback_wire::{Timing, RECEIPT_BYTES};
+
 // Only short probes relay a calibrated offset beyond the raw anchor window.
 const SHORT_EXCHANGE_NS: u64 = 100_000_000;
 // A fresh broad probe can intersect with other fresh raw bounds.
@@ -19,7 +21,6 @@ const EXCHANGES: usize = 8;
 const PENDING_PRESENTATIONS: usize = 8;
 pub(crate) const MAX_CAPTURE_UNCERTAINTY_NS: u64 = 100_000_000;
 pub(crate) const TAG_BYTES: usize = 14;
-pub(crate) const RECEIPT_BYTES: usize = 24;
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn session_id() -> u64 {
@@ -120,7 +121,7 @@ pub struct LatencyReading {
 pub struct LatencyScope {
     /// Process-local native session identifier.
     pub session: u64,
-    /// Clock-evidence generation within the session. Advances on rebind or a proven clock break.
+    /// Directional timing-evidence generation within the session.
     pub epoch: u64,
     /// Local output identity on receive or capture reset cutoff on send.
     pub route: u64,
@@ -641,11 +642,26 @@ struct Presented {
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<QualifiedStage>,
     route: u64,
+    output_witness: Option<u64>,
     local_time: u64,
     latest_device_time: u64,
     proof_probe_send: u64,
     source_time: u64,
     bounds: LatencyBounds,
+}
+
+impl Presented {
+    fn receipt(self, route: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
+        if self.route != route || now.checked_sub(self.local_time)? >= MAX_ANCHOR_AGE_NS {
+            return None;
+        }
+        let mut bytes = [0; RECEIPT_BYTES];
+        bytes[..8].copy_from_slice(&self.local_time.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.source_time.to_le_bytes());
+        bytes[16..20].copy_from_slice(&u32::try_from(self.bounds.lower_ns).ok()?.to_le_bytes());
+        bytes[20..24].copy_from_slice(&u32::try_from(self.bounds.upper_ns).ok()?.to_le_bytes());
+        Some(bytes)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -679,6 +695,7 @@ enum Qualification {
 #[derive(Clone, Copy)]
 struct PeerPresented {
     capture_scope: u64,
+    evidence_epoch: u64,
     observed: u64,
     source_time: u64,
     received_at: u64,
@@ -709,12 +726,29 @@ struct Clock {
     // Post-conflict evidence must belong to the new segment on both clocks.
     clock_boundary: Option<ClockBoundary>,
     peer_latest: Option<PeerPresented>,
+    // Local send-direction scope used by snapshot consumers, independent
+    // of the remote output's wire generation and the local receive scope.
+    peer_evidence_epoch: u64,
+    feedback_link: u64,
+    reauthenticated_at: Option<u64>,
+    feedback_route_ready: bool,
+    // Zero has never advertised a presentation. A nonzero closed witness
+    // remains withdrawn until a qualified presentation opens its successor.
+    output_witness: u64,
+    output_witness_live: bool,
+    peer_witness: u64,
+    peer_witness_withdrawn: bool,
     // A withdrawal clears the displayable reading, but cannot admit old timestamps.
     last_presentation_time: Option<u64>,
     last_peer_presentation_time: Option<u64>,
 }
 
 impl Clock {
+    fn retire_peer_receipt(&mut self) {
+        self.peer_latest = None;
+        self.peer_evidence_epoch = self.peer_evidence_epoch.wrapping_add(1);
+    }
+
     fn last_incompatible_probe(&self, new: Exchange, bounds: (i128, i128)) -> Option<Exchange> {
         self.exchanges
             .iter()
@@ -731,6 +765,7 @@ impl Clock {
     }
 
     fn retire_clock_segment(&mut self, witness: Option<Exchange>, local_receive: u64) {
+        self.output_witness_live = false;
         let (old_until, proof_until, remote_ceiling) = witness.map_or((0, 0, u64::MAX), |old| {
             let (_, hi) = old.offset_bounds(local_receive - old.local_send);
             (
@@ -741,6 +776,7 @@ impl Clock {
             )
         });
         self.evidence_epoch = self.evidence_epoch.wrapping_add(1);
+        self.peer_evidence_epoch = self.peer_evidence_epoch.wrapping_add(1);
         let cut = self.clock_boundary.get_or_insert_with(Default::default);
         cut.remote = cut.remote.max(remote_ceiling);
         // An earlier event remains useful only when it was certainly over by
@@ -820,6 +856,14 @@ impl Clock {
             lower_ns: min.max(0) as u64,
             upper_ns: max as u64,
         };
+        let feedback_route = self.feedback_link != 0 && self.feedback_route_ready
+            && self.playback_route == Some(frame.route);
+        if feedback_route && !self.output_witness_live {
+            if let Some(next) = self.output_witness.checked_add(1) {
+                self.output_witness = next;
+                self.output_witness_live = true;
+            }
+        }
         self.latest = Some(Presented {
             #[cfg(feature = "receive-burst-diagnostics")]
             stage: frame
@@ -833,6 +877,8 @@ impl Clock {
                     bounds,
                 }),
             route: frame.route,
+            output_witness: (feedback_route && self.output_witness_live)
+                .then_some(self.output_witness),
             local_time: device.time_ns,
             latest_device_time: device.time_ns.saturating_add(device.uncertainty_ns),
             proof_probe_send: self.latest_probe_send,
@@ -999,17 +1045,33 @@ pub(crate) struct Measurement {
 }
 
 impl Measurement {
+    #[cfg(test)]
     pub(crate) fn rebind(&self) {
+        self.bind_feedback_link(0, 0, true);
+    }
+
+    pub(crate) fn bind_feedback_link(&self, binding: u64, cutoff: u64, different_peer: bool) {
         let mut clock = self.clock.lock().unwrap();
         self.handoff.retire();
-        self.handoff.clock_conflict.store(false, Release);
-        self.peer_support.store(false, Release);
-        self.last_rendered.store(0, Relaxed);
-        *clock = Clock {
-            epoch: self.epoch.fetch_add(1, AcqRel).wrapping_add(1),
-            evidence_epoch: clock.evidence_epoch.wrapping_add(1),
-            ..Clock::default()
-        };
+        if different_peer {
+            self.handoff.clock_conflict.store(false, Release);
+            self.peer_support.store(false, Release);
+            self.last_rendered.store(0, Relaxed);
+            *clock = Clock {
+                epoch: self.epoch.fetch_add(1, AcqRel).wrapping_add(1),
+                evidence_epoch: clock.evidence_epoch.wrapping_add(1),
+                peer_evidence_epoch: clock.peer_evidence_epoch,
+                output_witness: clock.output_witness,
+                ..Clock::default()
+            };
+        }
+        clock.feedback_link = binding;
+        clock.reauthenticated_at = (!different_peer).then_some(cutoff);
+        clock.feedback_route_ready = false;
+        clock.output_witness_live = false;
+        clock.peer_witness = 0;
+        clock.peer_witness_withdrawn = false;
+        clock.retire_peer_receipt();
     }
 
     pub(crate) fn begin_exchange(&self, epoch: u64, at: u64) -> bool {
@@ -1115,6 +1177,10 @@ impl Measurement {
             {
                 // Reopen only after a fresh ordered probe has intersected
                 // post-break evidence. Retain original published observations.
+                clock.output_witness_live = false;
+                if !conflict && !rollback && !offset_break {
+                    clock.retire_peer_receipt();
+                }
                 self.handoff.clock_conflict.store(true, Release);
                 self.handoff.retire();
                 clock.pending.fill(None);
@@ -1275,6 +1341,8 @@ impl Measurement {
         let mut clock = self.clock.lock().unwrap();
         self.handoff.retire();
         clock.playback_route = Some(route);
+        clock.feedback_route_ready = true;
+        clock.output_witness_live = false;
         clock.invalidated_at = None;
         clock.latest = None;
         clock.pending.fill(None);
@@ -1296,6 +1364,7 @@ impl Measurement {
 
     fn withdraw_output(&self, clock: &mut Clock, session_now: impl FnOnce() -> u64) {
         self.handoff.retire();
+        clock.output_witness_live = false;
         // Sample in the same session-relative domain as device.time_ns while
         // retiring the route's observations, including a busy handoff slot.
         clock.invalidated_at = Some(session_now());
@@ -1314,29 +1383,102 @@ impl Measurement {
         clock.pending.fill(None);
     }
 
-    pub(crate) fn receipt(&self, route_epoch: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
+    // Called under Shared's playback publication lock, as on route reset.
+    pub(crate) fn feedback_timing(
+        &self,
+        binding: u64,
+        route: u64,
+        now: impl FnOnce() -> u64,
+    ) -> (Timing, u64) {
         let mut clock = self.clock.lock().unwrap();
-        self.handoff.drain(&mut clock, route_epoch, now);
-        let Presented {
-            route,
-            local_time: time,
-            source_time,
-            bounds,
-            ..
-        } = clock.latest?;
-        if route != route_epoch || now.checked_sub(time)? >= MAX_ANCHOR_AGE_NS {
-            return None;
+        let token = self.handoff.generation.load(Acquire);
+        if clock.feedback_link != binding
+            || !clock.feedback_route_ready
+            || clock.playback_route != Some(route)
+        {
+            return (Timing::Unavailable, token);
         }
-        let mut bytes = [0; RECEIPT_BYTES];
-        bytes[..8].copy_from_slice(&time.to_le_bytes());
-        bytes[8..16].copy_from_slice(&source_time.to_le_bytes());
-        bytes[16..20].copy_from_slice(&u32::try_from(bounds.lower_ns).ok()?.to_le_bytes());
-        bytes[20..24].copy_from_slice(&u32::try_from(bounds.upper_ns).ok()?.to_le_bytes());
-        Some(bytes)
+        let now = now();
+        self.handoff.drain(&mut clock, route, now);
+        let generation = clock.output_witness;
+        let timing = if generation == 0 {
+            Timing::Unavailable
+        } else if !clock.output_witness_live {
+            Timing::Withdraw(generation)
+        } else {
+            clock.latest
+                .filter(|p| p.output_witness == Some(generation))
+                .and_then(|p| p.receipt(route, now))
+                .map_or(Timing::Keep(generation), |receipt| Timing::Sample(generation, receipt))
+        };
+        (timing, token)
     }
 
+    pub(crate) fn feedback_token_is_current(&self, token: u64) -> bool {
+        self.handoff.generation.load(Acquire) == token
+    }
+
+    #[cfg(test)]
+    fn receipt(&self, route: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
+        let mut clock = self.clock.lock().unwrap();
+        self.handoff.drain(&mut clock, route, now);
+        clock.latest?.receipt(route, now)
+    }
+
+    pub(crate) fn record_feedback_timing(&self, binding: u64, timing: Timing, now: u64) {
+        let mut clock = self.clock.lock().unwrap();
+        if clock.feedback_link != binding {
+            return;
+        }
+        let generation = match timing {
+            Timing::Unavailable => {
+                if clock.peer_latest.is_some() {
+                    clock.retire_peer_receipt();
+                }
+                return;
+            }
+            Timing::Keep(g) | Timing::Withdraw(g) | Timing::Sample(g, _) => g,
+        };
+        if generation < clock.peer_witness {
+            return;
+        }
+        if generation > clock.peer_witness {
+            clock.retire_peer_receipt();
+            clock.peer_witness = generation;
+            clock.peer_witness_withdrawn = false;
+        }
+        if clock.peer_witness_withdrawn {
+            return;
+        }
+        match timing {
+            Timing::Withdraw(_) => {
+                if clock.peer_latest.is_some() {
+                    clock.retire_peer_receipt();
+                }
+                clock.peer_witness_withdrawn = true;
+            }
+            Timing::Keep(_) => {
+                let capture = self.capture_after.load(Acquire);
+                let epoch = clock.peer_evidence_epoch;
+                let conflict = self.handoff.clock_conflict.load(Acquire);
+                clock.peer_latest = clock.peer_latest.filter(|peer| {
+                    !conflict && peer.capture_scope == capture && peer.evidence_epoch == epoch
+                });
+            }
+            Timing::Sample(_, receipt) => {
+                self.record_receipt_locked(&mut clock, &receipt, now);
+            }
+            Timing::Unavailable => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_receipt(&self, bytes: &[u8], now: u64) -> Option<()> {
         let mut clock = self.clock.lock().unwrap();
+        self.record_receipt_locked(&mut clock, bytes, now)
+    }
+
+    fn record_receipt_locked(&self, clock: &mut Clock, bytes: &[u8], now: u64) -> Option<()> {
         let observed = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
         let source_time = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
         let lower_ns = u64::from(u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?));
@@ -1350,6 +1492,11 @@ impl Measurement {
                     || observed <= cut.remote
             })
             || source_time < capture_scope
+            // Same-peer reauthentication does not retire capture or its
+            // clock. The receipt still needs proof that its capture is new.
+            || clock.reauthenticated_at.is_some_and(|cut| {
+                source_time.saturating_sub(MAX_CAPTURE_UNCERTAINTY_NS) <= cut
+            })
             || source_time > now
         {
             return None;
@@ -1397,6 +1544,7 @@ impl Measurement {
         }
         clock.peer_latest = Some(PeerPresented {
             capture_scope,
+            evidence_epoch: clock.peer_evidence_epoch,
             observed,
             source_time,
             received_at: now,
@@ -1411,30 +1559,37 @@ impl Measurement {
     }
 
     pub(crate) fn clear_peer_receipt(&self) {
-        self.clock.lock().unwrap().peer_latest = None;
+        self.clock.lock().unwrap().retire_peer_receipt();
     }
 
     pub(crate) fn peer_presentation_snapshot(
         &self,
+        binding: impl FnOnce() -> u64,
         now: impl FnOnce() -> u64,
         session: u64,
         timing_origin: u64,
     ) -> LatencySnapshot {
         let clock = self.clock.lock().unwrap();
-        let scope = LatencyScope {
+        let mut scope = LatencyScope {
             session,
-            epoch: clock.evidence_epoch,
+            epoch: clock.peer_evidence_epoch,
             route: self.capture_after.load(Acquire),
         };
         let now = now();
         let observation = clock.peer_latest.and_then(|peer| {
-            if now >= peer.reading.expires_at_ns || peer.capture_scope != scope.route {
+            if clock.feedback_link != binding()
+                || now >= peer.reading.expires_at_ns
+                || peer.capture_scope != scope.route
+            {
                 return None;
             }
             let expiry = timing_origin.checked_add(peer.reading.expires_at_ns)?;
             // The conservative bound may precede this session. Convert to absolute
             // monotonic time before flooring at boot, which no presentation predates.
             let earliest = expiry.saturating_sub(MAX_ANCHOR_AGE_NS);
+            // A clock break can retain a proven earlier observation. Its
+            // original scope remains visible until it expires or is retired.
+            scope.epoch = peer.evidence_epoch;
             Some(LatencyObservation {
                 reading: LatencyReading {
                     bounds: peer.reading.bounds,
@@ -1465,7 +1620,7 @@ mod tests {
         }
 
         pub(crate) fn latest_peer(&self, now: u64) -> Option<LatencyReading> {
-            self.peer_presentation_snapshot(|| now, 0, 0)
+            self.peer_presentation_snapshot(|| 0, || now, 0, 0)
                 .observation
                 .map(|observation| observation.reading)
         }
@@ -2069,6 +2224,105 @@ mod tests {
     }
 
     #[test]
+    fn scoped_feedback_fences_historical_clock_evidence_and_reopens_with_a_new_witness() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        m.reset_playback_route(4);
+        let probe = |us: [u64; 4]| {
+            let stamps = us.map(|u| u * 1000);
+            assert!(m.begin_exchange(0, stamps[0]));
+            m.record_exchange(stamps);
+        };
+        probe([1_000_000, 1_039_000, 1_040_000, 1_041_000]);
+        let tag = LocatedTag {
+            cursor: 0,
+            epoch: 0,
+            route_epoch: 4,
+            timing: CaptureTiming { time_ns: 920 * MS, uncertainty_ns: MS },
+        };
+        let frame = DeviceFrameTime { frame_offset: 0, time_ns: 990 * MS, uncertainty_ns: 2 * MS };
+        m.present(tag, frame, 1041 * MS).unwrap();
+        let old = m.latest(4, 1041 * MS).unwrap();
+        let (Timing::Sample(first, offered), token) =
+            m.feedback_timing(1, 4, || 1041 * MS)
+        else { panic!("missing first publication"); };
+        assert_eq!(u64::from_le_bytes(offered[..8].try_into().unwrap()), 990 * MS);
+        assert_eq!(m.feedback_timing(1, 4, || old.expires_at_ns).0, Timing::Keep(first));
+
+        // This rollback preserves the historical local observation, while
+        // the publication lineage that advertised it is now retired.
+        probe([1_041_000, 1_039_980, 1_040_010, 1_082_000]);
+        assert_eq!(m.latest(4, 1085 * MS), Some(old));
+        assert_eq!(m.feedback_timing(1, 4, || 1085 * MS).0, Timing::Withdraw(first));
+        assert!(!m.feedback_token_is_current(token));
+        assert_eq!(m.feedback_timing(1, 5, || 1085 * MS).0, Timing::Unavailable);
+        probe([1_120_000, 1_120_100, 1_120_300, 1_123_000]);
+        assert_eq!(m.feedback_timing(1, 4, || 1125 * MS).0, Timing::Withdraw(first));
+        clock_frame(&m, 1178, 1250).unwrap();
+        let (Timing::Sample(next, offered), _) = m.feedback_timing(1, 4, || 1252 * MS)
+        else { panic!("missing post-conflict publication"); };
+        assert!(next > first);
+        assert_eq!(u64::from_le_bytes(offered[..8].try_into().unwrap()), 1250 * MS);
+        m.output_moved_at(|| 1260 * MS);
+        assert_eq!(m.feedback_timing(1, 4, || 1260 * MS).0, Timing::Withdraw(next));
+    }
+
+    #[test]
+    fn scoped_feedback_reauth_and_source_boundaries_require_new_native_capture_evidence() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, true);
+        m.peer_support.store(true, Release);
+        let original = receipt(1250, 1200, 49, 51);
+        m.record_feedback_timing(1, Timing::Sample(1, original), 1270 * MS);
+        let sample = |link, now| m.peer_presentation_snapshot(|| link, || now, 0, 0).observation;
+        let old = sample(1, 1270 * MS).unwrap();
+        assert_eq!(old.reading.expires_at_ns, 2749 * MS);
+        m.record_feedback_timing(1, Timing::Keep(1), 1500 * MS);
+        assert_eq!(sample(1, 1500 * MS), Some(old));
+        m.record_feedback_timing(1, Timing::Sample(1, original), 1600 * MS);
+        assert_eq!(sample(1, 1600 * MS), Some(old));
+        assert_eq!(sample(1, old.reading.expires_at_ns), None);
+
+        m.bind_feedback_link(2, 1300 * MS, false);
+        assert_eq!(sample(1, 1400 * MS), None);
+        assert_eq!(sample(2, 1400 * MS), None);
+        let ambiguous = receipt(1450, 1400, 49, 51);
+        m.record_feedback_timing(1, Timing::Sample(2, ambiguous), 1470 * MS);
+        m.record_feedback_timing(2, Timing::Sample(2, ambiguous), 1470 * MS);
+        assert_eq!(sample(2, 1470 * MS), None);
+        let fresh = receipt(1451, 1401, 49, 51);
+        m.record_feedback_timing(2, Timing::Sample(2, fresh), 1471 * MS);
+        let replacement = sample(2, 1471 * MS).unwrap();
+        assert_eq!(replacement.event.source_time, 1401 * MS);
+        assert_eq!(replacement.reading.expires_at_ns, 2950 * MS);
+        m.capture_after.store(1402 * MS, Release);
+        m.clear_peer_receipt();
+        m.record_feedback_timing(2, Timing::Keep(2), 1500 * MS);
+        m.record_feedback_timing(2, Timing::Sample(2, fresh), 1501 * MS);
+        assert_eq!(sample(2, 1501 * MS), None);
+        m.record_feedback_timing(2, Timing::Sample(2, receipt(1453, 1403, 49, 51)), 1502 * MS);
+        assert_eq!(sample(2, 1502 * MS).unwrap().event.source_time, 1403 * MS);
+    }
+
+    #[test]
+    fn retained_peer_history_keeps_its_pre_break_scope_until_retired() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        trip(&m, [1000, 1001, 1002, 1003]);
+        m.record_feedback_timing(1, Timing::Sample(1, receipt(1050, 1000, 49, 51)), 1060 * MS);
+        let snap = |now| m.peer_presentation_snapshot(|| 1, || now * MS, 0, 0);
+        let original = snap(1060);
+        assert!(original.observation.is_some());
+        trip(&m, [1100, 1101, 1102, 1103]);
+        trip(&m, [1200, 1301, 1302, 1203]);
+        assert_eq!(snap(1210), original);
+        m.record_feedback_timing(1, Timing::Keep(1), 1211 * MS);
+        let retired = snap(1211);
+        assert_eq!(retired.observation, None);
+        assert_ne!(retired.scope, original.scope);
+    }
+
+    #[test]
     fn increasing_stamps_do_not_admit_old_captures_after_an_offset_step() {
         for next in [2400, 2600] {
             let m = Measurement::default();
@@ -2212,7 +2466,7 @@ mod tests {
         let clock = Measurement::default();
         let scopes = |now| {
             let rx = clock.presentation_snapshot(|| 4, || now, 7, 0);
-            let tx = clock.peer_presentation_snapshot(|| now, 7, 0);
+            let tx = clock.peer_presentation_snapshot(|| 0, || now, 7, 0);
             assert_eq!(rx.scope.epoch, tx.scope.epoch);
             (rx, tx)
         };
@@ -2297,7 +2551,7 @@ mod tests {
         sender.peer_support.store(true, Release);
         let report = receiver.receipt(4, 1_400 * MS).unwrap();
         sender.record_receipt(&report, 1_400 * MS).unwrap();
-        let sender_snapshot = || sender.peer_presentation_snapshot(|| 1_400 * MS, 23, 6_000 * MS);
+        let sender_snapshot = || sender.peer_presentation_snapshot(|| 0, || 1_400 * MS, 23, 6_000 * MS);
         let tx = sender_snapshot();
         assert_eq!(
             tx.scope,
@@ -2340,7 +2594,7 @@ mod tests {
             .unwrap();
         let observation = |origin| {
             sender
-                .peer_presentation_snapshot(|| 100 * MS, 8, origin)
+                .peer_presentation_snapshot(|| 0, || 100 * MS, 8, origin)
                 .observation
                 .unwrap()
         };

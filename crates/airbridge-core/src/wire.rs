@@ -5,8 +5,8 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 
 #[cfg(feature = "audio-latency")]
-use crate::latency::{RECEIPT_BYTES, TAG_BYTES};
-use crate::{audio_preferences, codec, media, random_bytes, routes, silence_run, PairingKey};
+use crate::latency::TAG_BYTES;
+use crate::{audio_preferences, codec, feedback_wire, media, random_bytes, routes, silence_run, PairingKey};
 
 const MAGIC: [u8; 4] = *b"ABR6";
 const HEADER: usize = 32;
@@ -49,8 +49,6 @@ pub(crate) enum Kind {
     ClockPing = 17,
     #[cfg(feature = "audio-latency")]
     ClockPong = 18,
-    #[cfg(feature = "audio-latency")]
-    TimedFeedback = 20,
     AudioPreferences = 26,
     AudioPreferencesAck = 27,
     MediaSnapshotReceipt = 21,
@@ -118,7 +116,7 @@ impl Kind {
             }
             (10, media::COMMAND_BYTES | media::SEEK_COMMAND_BYTES) => Self::MediaCommand,
             (11, media::ACK_BYTES) => Self::MediaAck,
-            (14, 4) => Self::AudioFeedback,
+            (14, feedback_wire::SHORT_BYTES..=feedback_wire::SAMPLE_BYTES) => Self::AudioFeedback,
             (15, routes::MESSAGE_BYTES) => Self::AudioRouteRequest,
             (16, routes::MESSAGE_BYTES) => Self::AudioRouteAck,
             (26, audio_preferences::MESSAGE_BYTES | audio_preferences::PROFILE_MESSAGE_BYTES) => {
@@ -131,8 +129,6 @@ impl Kind {
             (17, 8) => Self::ClockPing,
             #[cfg(feature = "audio-latency")]
             (18, 24) => Self::ClockPong,
-            #[cfg(feature = "audio-latency")]
-            (20, length) if length == 4 + RECEIPT_BYTES => Self::TimedFeedback,
             (28, silence_run::SPAN_BYTES | silence_run::DOUBLE_SPAN_BYTES) => Self::SilenceSpan,
             (29, length) if wrapped_lc3_length(length) => Self::AfterSilence,
             (30, length) if wrapped_lc3_length(length) => Self::AfterSilenceRepeat,
@@ -311,6 +307,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feedback_requires_authentication_and_only_canonical_bodies_supply_timing() {
+        use feedback_wire::{Timing, SAMPLE_BYTES, SHORT_BYTES};
+        let key = PairingKey([42; 32]);
+        let join = Wire::new(&key, false).unwrap();
+        let host = Wire::new(&key, true).unwrap();
+        let metrics = [50, 0, 70, 0];
+        let mut body = [0; SAMPLE_BYTES];
+        let mut packet = [0; MAX_FRAME];
+        for timing in [Timing::Unavailable, Timing::Keep(4), Timing::Withdraw(4), Timing::Sample(4, [7; 24])] {
+            let payload = timing.encode(metrics, &mut body);
+            let wire = join.seal(Kind::AudioFeedback, payload, &mut packet).unwrap();
+            let mut received = wire.to_vec();
+            let frame = host.open(&mut received).unwrap();
+            assert_eq!(&frame.payload[..4], &metrics);
+            assert_eq!(Timing::decode(frame.payload), timing);
+            if payload.len() == SAMPLE_BYTES {
+                assert!(host.open(&mut wire[..OVERHEAD + SHORT_BYTES].to_vec()).is_none());
+            }
+        }
+        for length in [4, SHORT_BYTES - 1, SAMPLE_BYTES + 1] {
+            assert_eq!(Kind::decode(14, length), None);
+        }
+        for length in [SHORT_BYTES, SHORT_BYTES + 1, 28, SAMPLE_BYTES - 1] {
+            let canonical = Timing::Sample(4, [7; 24]).encode(metrics, &mut body);
+            let payload = &canonical[..length];
+            let wire = join.seal(Kind::AudioFeedback, payload, &mut packet).unwrap();
+            let mut received = wire.to_vec();
+            let frame = host.open(&mut received).unwrap();
+            assert_eq!(&frame.payload[..4], &metrics);
+            assert_eq!(Timing::decode(frame.payload), Timing::Unavailable);
+        }
+        assert_eq!(Kind::decode(20, 28), None);
+        assert!(feedback_wire::valid_metrics(metrics));
+        assert!(!feedback_wire::valid_metrics([0, 8, 70, 0]));
+        assert!(!feedback_wire::valid_metrics([50, 0, 0, 8]));
+    }
+
+    #[test]
     fn previous_generation_cannot_start_a_session_with_the_same_pairing_key() {
         let key = PairingKey([42; 32]);
         let join = Wire::new(&key, false).unwrap();
@@ -355,7 +389,6 @@ mod tests {
     fn lc3_audio_kinds_accept_compact_units_and_ignore_retired_kinds() {
         let min = codec::HEADER + 1;
         let max = codec::HEADER + codec::MAX_PACKET;
-        assert_eq!(Kind::decode(14, 4), Some(Kind::AudioFeedback));
         for kind in [Kind::Lc3Audio, Kind::Lc3Repeat] {
             assert_eq!(Kind::decode(kind as u8, min), Some(kind));
             assert_eq!(Kind::decode(kind as u8, max), Some(kind));

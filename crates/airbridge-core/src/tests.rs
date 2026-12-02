@@ -1244,7 +1244,11 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
         epoch: [1; 16],
     };
     let feed = |receiver: &mut Receiver, peer: Peer, counter, loss: u16, error: u16| {
-        let payload = [loss.to_le_bytes(), error.to_le_bytes()].concat();
+        let [loss_lo, loss_hi] = loss.to_le_bytes();
+        let [error_lo, error_hi] = error.to_le_bytes();
+        let mut bytes = [0; feedback_wire::SAMPLE_BYTES];
+        let payload = feedback_wire::Timing::Unavailable
+            .encode([loss_lo, loss_hi, error_lo, error_hi], &mut bytes);
         receiver.handle_with_ingress(
             shared,
             peer.addr,
@@ -1252,7 +1256,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
                 epoch: peer.epoch,
                 nonce_sequence: counter,
                 kind: Kind::AudioFeedback,
-                payload: &payload,
+                payload,
             },
             now + Duration::from_millis(counter),
         );
@@ -1308,11 +1312,12 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     assert_ne!(before.report,after.report);
     assert!(after.received_ns>before.received_ns);
     // The liveness handoff must carry the socket-return timestamp too.
-    let payload=[20u16.to_le_bytes(),80u16.to_le_bytes()].concat();
+    let mut bytes = [0; feedback_wire::SAMPLE_BYTES];
+    let payload = feedback_wire::Timing::Unavailable.encode([20, 0, 80, 0], &mut bytes);
     let ingress=now+Duration::from_millis(4);
     shared.stopped.store(false,Ordering::Release);
     receiver.handle_liveness_received(shared,Some((restarted.addr,Frame {
-        epoch:restarted.epoch,nonce_sequence:4,kind:Kind::AudioFeedback,payload:&payload,
+        epoch:restarted.epoch,nonce_sequence:4,kind:Kind::AudioFeedback,payload,
     })),ingress);
     shared.stopped.store(true,Ordering::Release);
     assert_eq!(shared.feedback_receipt.snapshot(generation).unwrap().received_ns,

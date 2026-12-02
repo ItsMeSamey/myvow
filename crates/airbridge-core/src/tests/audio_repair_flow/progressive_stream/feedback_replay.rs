@@ -204,10 +204,11 @@ impl Relay {
             }
             let (_, datagrams) = returns.pop_first().unwrap();
             for datagram in datagrams {
+                let mut feedback = [0; feedback_wire::SAMPLE_BYTES];
                 let (kind, payload) = match &datagram {
                     ReturnPacket::Pong(stamp) => (Kind::Pong, stamp.as_slice()),
                     ReturnPacket::Feedback(report) => {
-                        (Kind::AudioFeedback, report.delivered.as_slice())
+                        (Kind::AudioFeedback, feedback_wire::Timing::Unavailable.encode(report.delivered, &mut feedback))
                     }
                 };
                 let prior = sender.audio_feedback.load(Ordering::Relaxed);
