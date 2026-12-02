@@ -442,6 +442,7 @@ struct HoldOriginal {
 struct HoldRecoveryEvidence {
     originals: [Option<HoldOriginal>; 10],
     cursor: usize,
+    release_slots_since_boundary: usize,
     adverse: bool,
     near_deadline_repair: Option<PublishedRepair>,
 }
@@ -454,6 +455,8 @@ impl HoldRecoveryEvidence {
             self.originals[self.cursor] = Some(HoldOriginal { received, release_slack });
             self.cursor = (self.cursor + 1) % self.originals.len();
         }
+        self.release_slots_since_boundary =
+            (self.release_slots_since_boundary + usize::from(slots)).min(self.originals.len());
     }
 
     fn healthy(&self, now: Instant) -> bool {
@@ -469,6 +472,9 @@ impl HoldRecoveryEvidence {
     fn can_reduce(&self, applied: usize, advance: Duration) -> bool {
         if advance.is_zero() {
             return true;
+        }
+        if self.release_slots_since_boundary < self.originals.len() {
+            return false;
         }
         let Some(first) = self.originals[0] else {
             return false;
@@ -490,9 +496,10 @@ impl HoldRecoveryEvidence {
         latest.duration_since(earliest) >= Duration::from_millis(50)
     }
 
-    fn reset_originals(&mut self) {
-        self.originals.fill(None);
-        self.cursor = 0;
+    fn invalidate_release_proof(&mut self) {
+        // Keep observations of earlier native deliveries. An earlier deadline
+        // needs a complete window on the new timing basis, replacing each slot.
+        self.release_slots_since_boundary = 0;
     }
 
     fn clear(&mut self) {
@@ -887,7 +894,7 @@ impl Playback {
         let protection = protection.min(100);
         if self.protection_preference != protection {
             self.schedule.paid_pressure = None;
-            self.hold_recovery.reset_originals();
+            self.hold_recovery.invalidate_release_proof();
         }
         self.protection_preference = protection;
         self.seed_protection_floor();
@@ -977,7 +984,7 @@ impl Playback {
 
     fn reset_measured_hold(&mut self) {
         self.measured_hold = MeasuredHold::default();
-        self.hold_recovery.reset_originals();
+        self.hold_recovery.invalidate_release_proof();
         for slot in &mut self.provisional {
             slot.missed_original = None;
         }
