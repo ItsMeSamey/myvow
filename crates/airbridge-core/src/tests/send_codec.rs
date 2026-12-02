@@ -303,6 +303,7 @@ fn received_encoding_tracks_decoded_primary_and_expires_with_its_link() {
         activity: ReceiveActivity::default(),
         peer: None,
         pending: None,
+        established_retry: None,
         last_seen: start,
         replay: ReplayWindow::default(),
         first_counter: 0,
@@ -358,6 +359,7 @@ fn repeat_capability_receiver(shared: &Shared, peer: Peer) -> Receiver {
     let now = Instant::now();
     let mut receiver = Receiver {
         activity: ReceiveActivity::default(), peer: None, pending: None,
+        established_retry: None,
         last_seen: now, replay: ReplayWindow::default(), first_counter: 0,
         latest_bound_counter: 0, expired_peer: None, returns: Default::default(), feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),

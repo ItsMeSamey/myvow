@@ -3683,6 +3683,81 @@ struct Pending {
     issued: Instant,
 }
 
+// Only the just-committed proof may retry a lost final reply. This is not
+// authority to reconnect: the original deadline and binding remain fixed.
+struct EstablishedRetry {
+    proof: Pending,
+    generation: u64,
+    challenge_at: Option<Instant>,
+    established_at: Option<Instant>,
+    challenges: u8,
+    replies: u8,
+}
+
+impl EstablishedRetry {
+    fn timely(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.proof.issued)
+            .is_some_and(|age| age < CHALLENGE_TIMEOUT)
+    }
+
+    fn current(&self, s: &Shared) -> bool {
+        let Ok(peer) = s.peer.try_lock() else {
+            return false;
+        };
+        self.timely(return_probe::control_now())
+            && peer.current == Some(self.proof.peer)
+            && !peer.retired_unbound
+            && !s.stopped.load(Ordering::Acquire)
+            && !s.remote_disconnected.load(Ordering::Acquire)
+            && s.connected.load(Ordering::Acquire)
+            && self.generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+            && !s.return_path.recovering(self.generation)
+    }
+
+    fn send(&mut self, s: &Shared, kind: Kind) {
+        let now = return_probe::control_now();
+        if !self.current(s) {
+            return;
+        }
+        let (last, attempts) = if kind == Kind::Challenge {
+            (self.challenge_at, self.challenges)
+        } else {
+            (self.established_at, self.replies)
+        };
+        if attempts >= 4
+            || last.is_some_and(|at| {
+                now.checked_duration_since(at)
+                    .is_none_or(|age| age < HELLO_RETRY / 2)
+            })
+        {
+            return;
+        }
+        let mut body = [0; 32];
+        body[..16].copy_from_slice(&self.proof.peer.epoch);
+        body[16..].copy_from_slice(&self.proof.challenge);
+        let attempted = std::cell::Cell::new(None);
+        let allowed = || self.current(s);
+        s.seal_repeat_if_current(kind, &body, Some(&allowed), |packet| {
+            attempted.set(Some(return_probe::control_now()));
+            #[cfg(test)]
+            if let Some(sent) = tests::primary_return_blackout::reverse_handoff(s, kind, packet) {
+                return sent.is_ok_and(|len| len == packet.len());
+            }
+            s.try_send_packet(self.proof.peer.addr, packet)
+        });
+        // A transient guard/lock conflict did not attempt a socket handoff.
+        if let Some(at) = attempted.get() {
+            if kind == Kind::Challenge {
+                self.challenges += 1;
+                self.challenge_at = Some(at);
+            } else {
+                self.replies += 1;
+                self.established_at = Some(at);
+            }
+        }
+    }
+}
+
 struct ExpiredPeer {
     peer: Peer,
     deadline_us: u64,
@@ -3708,6 +3783,7 @@ struct Receiver {
     activity: ReceiveActivity,
     peer: Option<Peer>,
     pending: Option<Pending>,
+    established_retry: Option<EstablishedRetry>,
     last_seen: Instant,
     replay: ReplayWindow,
     first_counter: u64,
@@ -3720,6 +3796,7 @@ struct Receiver {
 
 impl Receiver {
     fn connect(&mut self, s: &Shared, peer: Peer, first_counter: u64, announce: impl FnOnce()) {
+        self.established_retry = None;
         let continuation = self.returns.episode.filter(|episode| episode.continuing);
         let expected = continuation.map(|episode| (peer, episode.scope.generation))
             .or_else(|| self.peer.filter(|_| self.returns.receive_only)
@@ -4488,10 +4565,27 @@ impl Receiver {
     }
 
     fn challenge_joiner(&mut self, s: &Shared, peer: Peer) {
-        let pending_matches = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT);
+        if self.established_retry.as_ref().is_some_and(|retry| {
+            retry.proof.peer == peer
+                && self.peer == Some(peer)
+                && retry.generation == self.returns.generation
+                && retry.timely(return_probe::control_now())
+                && retry.challenges < 4
+                && retry.replies < 4
+        }) {
+            self.established_retry
+                .as_mut()
+                .unwrap()
+                .send(s, Kind::Challenge);
+            return;
+        }
+        self.established_retry = None;
+        let pending_matches = self.pending.as_ref().is_some_and(|p| {
+            p.peer == peer
+                && return_probe::control_now()
+                    .checked_duration_since(p.issued)
+                    .is_some_and(|age| age < CHALLENGE_TIMEOUT)
+        });
         if !pending_matches {
             let Ok(challenge) = random_bytes() else {
                 return;
@@ -4499,7 +4593,7 @@ impl Receiver {
             self.pending = Some(Pending {
                 peer,
                 challenge,
-                issued: Instant::now(),
+                issued: return_probe::control_now(),
             });
         }
         let pending = self.pending.as_ref().unwrap();
@@ -4510,13 +4604,47 @@ impl Receiver {
     }
 
     fn confirm_joiner(&mut self, s: &Shared, peer: Peer, frame: Frame<'_>) {
-        if self.pending.as_ref().is_some_and(|p| {
-            p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT && p.challenge == frame.payload
+        if self.established_retry.as_ref().is_some_and(|retry| {
+            retry.proof.peer == peer
+                && self.peer == Some(peer)
+                && retry.proof.challenge == frame.payload
+                && retry.generation == self.returns.generation
+                && retry.timely(return_probe::control_now())
         }) {
-            let challenge = self.pending.take().unwrap().challenge;
+            self.established_retry
+                .as_mut()
+                .unwrap()
+                .send(s, Kind::Established);
+            return;
+        }
+        if self.pending.as_ref().is_some_and(|p| {
+            p.peer == peer
+                && return_probe::control_now()
+                    .checked_duration_since(p.issued)
+                    .is_some_and(|age| age < CHALLENGE_TIMEOUT)
+                && p.challenge == frame.payload
+        }) {
+            let proof = self.pending.take().unwrap();
+            let challenge = proof.challenge;
             let recovering = self.returns.receive_only
-                || self.returns.episode.is_some_and(|episode| episode.continuing);
-            self.connect(s, peer, frame.nonce_sequence, || send_established(s, peer, challenge, recovering));
+                || self
+                    .returns
+                    .episode
+                    .is_some_and(|episode| episode.continuing);
+            self.connect(s, peer, frame.nonce_sequence, || {
+                send_established(s, peer, challenge, recovering)
+            });
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if self.peer == Some(peer) && self.first_counter == frame.nonce_sequence {
+                self.established_retry = Some(EstablishedRetry {
+                    proof,
+                    generation: self.returns.generation,
+                    challenge_at: None,
+                    established_at: None,
+                    challenges: 0,
+                    replies: 0,
+                });
+            }
         }
     }
 
@@ -4836,19 +4964,29 @@ impl Receiver {
         match frame.kind {
             Kind::Challenge => {
                 let challenge = frame.payload[16..].try_into().unwrap();
-                self.pending = Some(Pending {
-                    peer,
-                    challenge,
-                    issued: Instant::now(),
-                });
+                if !self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.peer == peer && pending.challenge == challenge)
+                {
+                    self.pending = Some(Pending {
+                        peer,
+                        challenge,
+                        issued: return_probe::control_now(),
+                    });
+                }
                 s.send_link_control(peer.addr, Kind::Confirm, &challenge);
                 self.observe_pending_recovery(s, peer, frame.nonce_sequence);
             }
-            Kind::Established if self.pending.as_ref().is_some_and(|pending| {
-                pending.peer == peer
-                    && pending.issued.elapsed() < CHALLENGE_TIMEOUT
-                    && pending.challenge == frame.payload[16..]
-            }) => {
+            Kind::Established
+                if self.pending.as_ref().is_some_and(|pending| {
+                    pending.peer == peer
+                        && return_probe::control_now()
+                            .checked_duration_since(pending.issued)
+                            .is_some_and(|age| age < CHALLENGE_TIMEOUT)
+                        && pending.challenge == frame.payload[16..]
+                }) =>
+            {
                 self.pending = None;
                 self.connect(s, peer, frame.nonce_sequence, || {});
             }
@@ -4920,6 +5058,7 @@ fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
         activity: ReceiveActivity::default(),
         peer: None,
         pending: None,
+        established_retry: None,
         last_seen: Instant::now(),
         replay: ReplayWindow::default(),
         first_counter: 0,

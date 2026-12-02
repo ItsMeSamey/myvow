@@ -269,6 +269,7 @@ fn bound(from: &Session, to: &Session, at: Instant) -> Receiver {
         activity: ReceiveActivity::default(),
         peer: None,
         pending: None,
+        established_retry: None,
         last_seen: at,
         replay: ReplayWindow::default(),
         first_counter: 0,
@@ -1422,4 +1423,264 @@ fn receive_only_services_peer_watchdog_and_current_player_control_without_sendin
     assert!(s.audio_evidence.render_pcm_frames.load(Ordering::Acquire) > rendered_before + 48_000);
     assert_eq!(s.playout.recovery_epoch(), route);
     assert!(s.audio_evidence.original_frames.load(Ordering::Acquire) > native_before + 48_000);
+}
+
+#[test]
+fn lost_first_established_retries_without_a_second_host_commit() {
+    lost_established(false);
+}
+
+#[test]
+fn exhausted_established_retry_recovers_before_cached_deadline() {
+    lost_established(true);
+}
+
+fn lost_established(exhaust: bool) {
+    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    let key = PairingKey::generate().unwrap();
+    let host = Session::start(Config {
+        bind,
+        mode: Mode::Host,
+        key: key.clone(),
+    })
+    .unwrap();
+    host.shutdown();
+    let join = Session::start(Config {
+        bind,
+        mode: Mode::Join(host.local_addr()),
+        key,
+    })
+    .unwrap();
+    join.shutdown();
+    let origin = Instant::now();
+    let fresh = || Receiver {
+        activity: ReceiveActivity::default(),
+        peer: None,
+        pending: None,
+        established_retry: None,
+        last_seen: origin,
+        replay: ReplayWindow::default(),
+        first_counter: 0,
+        latest_bound_counter: 0,
+        expired_peer: None,
+        feedback_counter: 0,
+        opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), origin),
+        quality: quality::QualitySample::default(),
+        returns: Default::default(),
+    };
+    let mut hr = fresh();
+    let mut jr = fresh();
+    host.inner.stopped.store(false, Ordering::Release);
+    join.inner.stopped.store(false, Ordering::Release);
+    HOOKS.with(|slot| {
+        assert!(
+            slot.borrow_mut()
+                .replace(Hooks {
+                    endpoints: vec![host.inner.clone(), join.inner.clone()],
+                    ..Hooks::default()
+                })
+                .is_none()
+        )
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOOKS.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    let _reset = Reset;
+    let deliver =
+        |receiver: &mut Receiver, target: &Session, sender: &Session, mut bytes: Vec<u8>, ms| {
+            let frame = target.inner.wire.open(&mut bytes).unwrap();
+            at_time(origin + Duration::from_millis(ms), || {
+                receiver.handle(&target.inner, sender.local_addr(), frame)
+            });
+        };
+    let take = |endpoint, kind| {
+        HOOKS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let sent = &mut slot.as_mut().unwrap().sent;
+            let i = sent
+                .iter()
+                .position(|(e, k, _)| *e == endpoint && *k == kind)
+                .expect("expected sealed control handoff");
+            sent.remove(i).2
+        })
+    };
+    deliver(
+        &mut hr,
+        &host,
+        &join,
+        seal(&join.inner, Kind::Hello, &[]),
+        0,
+    );
+    deliver(&mut jr, &join, &host, take(0, Kind::Challenge), 1);
+    let join_issued = jr.pending.as_ref().unwrap().issued;
+    let confirm = take(1, Kind::Confirm);
+    deliver(&mut hr, &host, &join, confirm.clone(), 2);
+    let lost = take(0, Kind::Established);
+    let generation = host
+        .inner
+        .audio_evidence
+        .link_generation
+        .load(Ordering::Acquire);
+    let first_counter = hr.first_counter;
+    let last_seen = hr.last_seen;
+    let floor = host.inner.playback_floor.load(Ordering::Acquire);
+    assert!(hr.peer.is_some());
+    assert!(jr.peer.is_none());
+    // Incidental reader contention must defer, not manufacture a new proof.
+    let proof = hr.established_retry.as_ref().unwrap().proof.challenge;
+    {
+        let _peer_reader = host.inner.peer.lock().unwrap();
+        deliver(
+            &mut hr,
+            &host,
+            &join,
+            seal(&join.inner, Kind::Hello, &[]),
+            150,
+        );
+    }
+    assert!(hr.pending.is_none());
+    assert_eq!(
+        hr.established_retry.as_ref().unwrap().proof.challenge,
+        proof
+    );
+    assert_eq!(hr.established_retry.as_ref().unwrap().challenges, 0);
+    HOOKS.with(|slot| assert!(slot.borrow().as_ref().unwrap().sent.is_empty()));
+    // Actual fresh wire nonces, with the first final reply withheld.
+    deliver(
+        &mut hr,
+        &host,
+        &join,
+        seal(&join.inner, Kind::Hello, &[]),
+        300,
+    );
+    deliver(&mut jr, &join, &host, take(0, Kind::Challenge), 301);
+    assert_eq!(
+        jr.pending.as_ref().unwrap().issued,
+        join_issued,
+        "identical re-challenge cannot renew pending proof"
+    );
+    deliver(&mut hr, &host, &join, take(1, Kind::Confirm), 302);
+    let retried = take(0, Kind::Established);
+    assert_eq!(
+        host.inner
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire),
+        generation,
+        "lost final reply cannot cause another host audio reset"
+    );
+    assert_eq!(hr.first_counter, first_counter);
+    assert_eq!(hr.last_seen, last_seen);
+    assert_eq!(host.inner.playback_floor.load(Ordering::Acquire), floor);
+    if !exhaust {
+        deliver(&mut jr, &join, &host, retried, 303);
+        let joined = join
+            .inner
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire);
+        assert!(jr.peer.is_some());
+        // Replayed Confirm and reordered original Established cannot commit twice.
+        deliver(&mut hr, &host, &join, confirm, 304);
+        deliver(&mut jr, &join, &host, lost, 305);
+        assert_eq!(
+            host.inner
+                .audio_evidence
+                .link_generation
+                .load(Ordering::Acquire),
+            generation
+        );
+        assert_eq!(
+            join.inner
+                .audio_evidence
+                .link_generation
+                .load(Ordering::Acquire),
+            joined
+        );
+    } else {
+        assert!(jr.peer.is_none());
+    }
+    // Stop and stale cached generation cannot emit even authenticated replies.
+    host.inner.stopped.store(true, Ordering::Release);
+    at_time(origin + Duration::from_millis(350), || {
+        hr.established_retry
+            .as_mut()
+            .unwrap()
+            .send(&host.inner, Kind::Established);
+    });
+    host.inner.stopped.store(false, Ordering::Release);
+    let retry = hr.established_retry.as_mut().unwrap();
+    retry.generation = generation.wrapping_add(1);
+    at_time(origin + Duration::from_millis(351), || {
+        retry.send(&host.inner, Kind::Established)
+    });
+    retry.generation = generation;
+    assert_eq!(retry.replies, 1);
+    HOOKS.with(|slot| assert!(slot.borrow().as_ref().unwrap().sent.is_empty()));
+    let next_at = if exhaust {
+        // Drop remaining retries, then recover before the original deadline.
+        for ms in [450, 600, 750] {
+            deliver(
+                &mut hr,
+                &host,
+                &join,
+                seal(&join.inner, Kind::Hello, &[]),
+                ms,
+            );
+            let _lost = take(0, Kind::Challenge);
+        }
+        assert_eq!(hr.established_retry.as_ref().unwrap().challenges, 4);
+        900
+    } else {
+        2_000
+    };
+    // The fixed original host deadline ends idempotence: a later legitimate
+    // handshake gets a new challenge and follows the incumbent commit path.
+    deliver(
+        &mut hr,
+        &host,
+        &join,
+        seal(&join.inner, Kind::Hello, &[]),
+        next_at,
+    );
+    assert!(hr.established_retry.is_none());
+    assert!(hr.pending.is_some());
+    let next_challenge = take(0, Kind::Challenge);
+    if exhaust {
+        deliver(&mut jr, &join, &host, next_challenge, next_at + 1);
+        deliver(&mut hr, &host, &join, take(1, Kind::Confirm), next_at + 2);
+        deliver(
+            &mut jr,
+            &join,
+            &host,
+            take(0, Kind::Established),
+            next_at + 3,
+        );
+        assert!(jr.peer.is_some());
+    } else {
+        let mut bytes = next_challenge;
+        let frame = join.inner.wire.open(&mut bytes).unwrap();
+        let next_proof = &frame.payload[16..];
+        deliver(
+            &mut hr,
+            &host,
+            &join,
+            seal(&join.inner, Kind::Confirm, next_proof),
+            next_at + 1,
+        );
+    }
+    assert_eq!(
+        host.inner
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire),
+        generation + 1
+    );
+    host.inner.stopped.store(true, Ordering::Release);
+    join.inner.stopped.store(true, Ordering::Release);
 }

@@ -39,6 +39,7 @@ fn bound() -> (Session, Wire, Receiver, Peer, Instant) {
         activity: Default::default(),
         peer: None,
         pending: None,
+        established_retry: None,
         last_seen: base,
         replay: Default::default(),
         first_counter: 0,
