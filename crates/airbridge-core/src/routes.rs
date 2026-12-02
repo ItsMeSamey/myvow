@@ -459,7 +459,15 @@ impl RouteState {
     }
 
     pub(crate) fn wait_time(&self, now: Instant) -> Duration {
-        let data = self.data.lock().unwrap();
+        Self::wait_time_for(&self.data.lock().unwrap(), now)
+    }
+
+    pub(crate) fn try_wait_time(&self, now: Instant) -> Option<Duration> {
+        let data = self.data.try_lock().ok()?;
+        Some(Self::wait_time_for(&data, now))
+    }
+
+    fn wait_time_for(data: &RouteData, now: Instant) -> Duration {
         let mut wait = TIMEOUT;
         for slot in &data.routes {
             if let Some(request) = &slot.inbound {

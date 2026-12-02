@@ -36,7 +36,7 @@ impl Echo {
     }
     pub(crate) fn observed(pong:&[u8],cookie:u64)->Option<Self>{
         let stamp=u64::from_le_bytes(pong.get(..8)?.try_into().ok()?);
-        if stamp!=(cookie|crate::PING_OPUS_DECODER|crate::PING_CODEC_PROFILES) {return None;}
+        if stamp!=(cookie|crate::PING_CAPABILITIES) {return None;}
         match pong.len() {
             8=>Some(Self::Basic),
             32=>Some(Self::Timed(u64::from_le_bytes(pong[8..16].try_into().ok()?))),
@@ -229,14 +229,14 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn ordinary_quiet_echo_shapes_match_the_sent_cookie_and_any_returned_clock() {
-    use crate::{PING_CODEC_PROFILES,PING_OPUS_DECODER,silence_run};
+    use crate::{PING_CAPABILITIES,PING_OPUS_REPEAT,silence_run};
     use std::time::Instant;
     let base=Instant::now();
     let sent=Time::model(base);
     let received=Time::model(base+Duration::from_millis(10));
     let mut ping=[0;silence_run::TIMED_PING_SPAN_BYTES];
     let cookie=123u64;
-    ping[..8].copy_from_slice(&(cookie|PING_CODEC_PROFILES|PING_OPUS_DECODER).to_le_bytes());
+    ping[..8].copy_from_slice(&(cookie|PING_CAPABILITIES).to_le_bytes());
     ping[silence_run::PING_SPAN_BYTES..].copy_from_slice(&77u64.to_le_bytes());
     let mut pong=[0;32];
     pong[..8].copy_from_slice(&ping[..8]);
@@ -249,6 +249,8 @@ fn ordinary_quiet_echo_shapes_match_the_sent_cookie_and_any_returned_clock() {
         ledger.confirmed_after(3,0,sent.age.unwrap(),received).is_some()
     };
     assert!(check(&ping[..8],&pong[..8]));
+    let without_repeat = (cookie | (PING_CAPABILITIES & !PING_OPUS_REPEAT)).to_le_bytes();
+    assert!(!check(&ping[..8], &without_repeat));
     assert!(check(&ping[..silence_run::PING_SPAN_BYTES],&pong[..8]));
     assert!(check(&ping,&pong));
     // A receiver without clock exchange support returns the exact basic echo.

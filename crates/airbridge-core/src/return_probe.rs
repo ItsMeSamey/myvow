@@ -79,6 +79,16 @@ impl Tx {
         self.unconfirmed.store(generation, Ordering::Release);
         self.nudge.store(generation, Ordering::Release);
     }
+    // A nudge can arrive between the heartbeat turn and an optional Opus
+    // handoff. Yield the copy on contention, leaving the nudge for the worker.
+    pub fn nudge_pending(&self, scope: Scope, now: impl FnOnce() -> EvidenceTime) -> bool {
+        if scope.generation == 0 || self.nudge.load(Ordering::Acquire) != scope.generation {
+            return false;
+        }
+        self.nudge_scope.try_lock().map_or(true, |pending| {
+            pending.is_some_and(|episode| episode.scope == scope && !episode.expired(now()))
+        })
+    }
     pub fn take_nudge(&self, scope: Scope, now: impl FnOnce() -> EvidenceTime) -> bool {
         let generation = scope.generation;
         if generation == 0 || self.nudge.load(Ordering::Acquire) != generation {
@@ -238,8 +248,11 @@ mod tests {
         let episode = Episode::new(good, 0, t, entered).unwrap();
         tx.enter(episode);
         assert!(tx.unconfirmed());
+        assert!(!tx.nudge_pending(Scope { source: 0, ..good }, || entered));
+        assert!(tx.nudge_pending(good, || entered));
         assert!(!tx.take_nudge(Scope { source: 0, ..good }, || entered));
         assert!(tx.take_nudge(good, || entered));
+        assert!(!tx.nudge_pending(good, || entered));
         assert!(!tx.take_nudge(good, || entered));
         tx.clear();
         assert!(!tx.unconfirmed());

@@ -5,7 +5,7 @@ mod codec_profile;
 use crate::{wire::Kind, SendCodecPreference, Session};
 pub use codec_profile::CodecProfileRegister;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -235,16 +235,26 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RepeatPolicySnapshot {
+    context: u64,
+    revision: u64,
+    pub(crate) codec: Option<SendCodecPreference>,
+    pub(crate) protection: u8,
+}
+
 pub(crate) struct PreferenceState {
     data: Mutex<Data>,
     protection: AtomicU8,
     codec: AtomicU32,
+    repeat_revision: AtomicU64,
 }
 impl Default for PreferenceState {
     fn default() -> Self {
         Self {
             data: Mutex::new(Data::default()),
             codec: AtomicU32::new(u32::MAX),
+            repeat_revision: AtomicU64::new(0),
             protection: AtomicU8::new(AudioPreferences::default().protection.value),
         }
     }
@@ -360,6 +370,19 @@ impl Data {
     }
 }
 impl PreferenceState {
+    /// Optional work never waits for persistence/commit. The existing data
+    /// lock makes revision and committed values coherent, including ABA edits.
+    pub(crate) fn repeat_snapshot(&self) -> Option<RepeatPolicySnapshot> {
+        let data = self.data.try_lock().ok()?;
+        let revision = self.repeat_revision.load(Ordering::Acquire);
+        if data.exhausted || revision == u64::MAX { return None; }
+        let codec = data.configuration.and_then(|config| {
+            let profile = data.committed.codec_profiles[usize::from(config.writer)];
+            (profile.revision != 0).then_some(profile.preference)
+        });
+        Some(RepeatPolicySnapshot { context: data.context, revision, codec,
+            protection: data.committed.protection.value })
+    }
     fn publish(&self, data: &Data) {
         self.protection
             .store(data.committed.protection.value, Ordering::Release);
@@ -373,6 +396,8 @@ impl PreferenceState {
             },
             Ordering::Release,
         );
+        // publish is serialized by data; exhaustion disables optional proofs.
+        let _ = self.repeat_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
     }
     pub(super) fn local_codec_profile(&self) -> Option<SendCodecPreference> {
         let value = self.codec.load(Ordering::Acquire);
@@ -674,7 +699,13 @@ impl PreferenceState {
         }
     }
     pub(crate) fn wait_time(&self, now: Instant) -> Duration {
-        let data = self.data.lock().unwrap();
+        Self::wait_time_for(&self.data.lock().unwrap(), now)
+    }
+    pub(crate) fn try_wait_time(&self, now: Instant) -> Option<Duration> {
+        let data = self.data.try_lock().ok()?;
+        Some(Self::wait_time_for(&data, now))
+    }
+    fn wait_time_for(data: &Data, now: Instant) -> Duration {
         if !data.connected
             || !data.storage_confirmed
             || data.exhausted

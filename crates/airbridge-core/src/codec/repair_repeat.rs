@@ -1,4 +1,4 @@
-use crate::evidence_time::Time;
+use crate::evidence_time::{Stamp, Time};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,38 @@ pub(crate) struct Scope {
     pub(crate) source: u64,
 }
 
+/// Receipt for the actual Opus frame, captured before encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpusPermit {
+    pub(crate) scope: Scope,
+    pub(crate) input_source: u64,
+    pub(crate) settings: crate::send_codec_preference::RepeatSettings,
+    pub(crate) encoding: crate::SentEncoding,
+    #[cfg(feature = "audio-latency")]
+    pub(crate) native_route: u64,
+    #[cfg(feature = "audio-latency")]
+    pub(crate) capture_epoch: u64,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct OpusRepeatCheck {
+    pub(crate) permit: OpusPermit,
+    pub(crate) due: Instant,
+    pub(crate) expires: Instant,
+    pub(crate) sent_age: Stamp,
+}
+impl OpusRepeatCheck {
+    pub(crate) fn timely(self, now: Time) -> bool {
+        now.active >= self.due && now.active < self.expires
+            && now.fresh(self.sent_age, FIRST_EXPIRY)
+    }
+}
+
 struct Repeat {
     due: Instant,
     expires: Instant,
     is_second: bool,
+    opus: Option<OpusPermit>,
+    sent_age: Option<Stamp>,
     kind: wire::Kind,
     len: usize,
     wire_bytes: usize,
@@ -99,7 +127,33 @@ impl PendingRepeat {
         wire_bytes: usize,
         budget: &RepairBudget,
     ) {
+        self.arm_inner(scope, sent.into(), kind, body, wire_bytes, budget, None, None);
+    }
+
+    pub(crate) fn arm_opus(
+        &mut self, permit: OpusPermit, started: impl Into<Time>, sent: impl Into<Time>, kind: wire::Kind,
+        body: &[u8], wire_bytes: usize, budget: &RepairBudget,
+    ) {
+        if kind != wire::Kind::Lc3Audio {
+            #[cfg(feature = "audio-latency")]
+            if kind != wire::Kind::TaggedLc3 { return; }
+            #[cfg(not(feature = "audio-latency"))]
+            return;
+        }
+        let started = started.into();
         let sent = sent.into();
+        if permit.encoding.codec != crate::SendCodec::Opus
+            || started.age.is_none_or(|stamp| !sent.fresh(stamp, FIRST_EXPIRY))
+            || sent.active < started.active
+            || sent.active + SPACING >= started.active + FIRST_EXPIRY
+        { return; }
+        self.arm_inner(permit.scope, sent, kind, body, wire_bytes, budget, Some(permit), Some(started));
+    }
+
+    fn arm_inner(
+        &mut self, scope: Scope, sent: Time, kind: wire::Kind, body: &[u8],
+        wire_bytes: usize, budget: &RepairBudget, opus: Option<OpusPermit>, started: Option<Time>,
+    ) {
         if self.scope != Some(scope) {
             self.clear();
             self.scope = Some(scope);
@@ -115,8 +169,10 @@ impl PendingRepeat {
         saved[..body.len()].copy_from_slice(body);
         self.push(Repeat {
             due: sent + SPACING,
-            expires: sent + FIRST_EXPIRY,
+            expires: started.unwrap_or(sent) + FIRST_EXPIRY,
             is_second: false,
+            opus,
+            sent_age: started.unwrap_or(sent).age,
             kind,
             len: body.len(),
             wire_bytes,
@@ -149,6 +205,7 @@ impl PendingRepeat {
         self.send_due_with_clock(now, scope, fresh_audio_ready, budget, Instant::now, send)
     }
 
+    #[cfg(test)]
     pub(crate) fn send_due_with_clock(
         &mut self,
         now: impl Into<Time>,
@@ -158,12 +215,29 @@ impl PendingRepeat {
         clock: impl FnOnce() -> Instant,
         send: impl FnOnce(wire::Kind, &[u8]) -> bool,
     ) -> bool {
+        self.send_due_with_permit(now, scope, fresh_audio_ready, budget, clock,
+            |kind, body, _| send(kind, body))
+    }
+
+    pub(crate) fn send_due_with_permit(
+        &mut self, now: impl Into<Time>, scope: Scope, fresh_audio_ready: bool,
+        budget: &mut RepairBudget, clock: impl FnOnce() -> Instant,
+        send: impl FnOnce(wire::Kind, &[u8], Option<OpusRepeatCheck>) -> bool,
+    ) -> bool {
         let now = now.into();
         if self.scope.is_some_and(|saved| saved != scope) {
             self.clear();
             return false;
         }
         self.expire(now.active);
+        // Opus also expires across suspend; LC3 retains its incumbent policy.
+        for entry in &mut self.active {
+            if entry.as_ref().is_some_and(|r| r.opus.is_some()
+                && r.sent_age.is_none_or(|stamp| !now.fresh(stamp, FIRST_EXPIRY))) {
+                self.deadline_expired += 1;
+                *entry = None;
+            }
+        }
         if fresh_audio_ready || self.next_send.is_some_and(|gate| now < gate) {
             return false;
         }
@@ -208,7 +282,8 @@ impl PendingRepeat {
             return false;
         }
         let mut r = self.active[selected].take().unwrap();
-        let submitted = budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &r.body[..r.len]));
+        let proof = r.opus.map(|permit| OpusRepeatCheck { permit, due: r.due, expires: r.expires, sent_age: r.sent_age.unwrap() });
+        let submitted = budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &r.body[..r.len], proof));
         let completed = now.active.max(clock());
         // Pace attempts as well as successes to avoid a zero-time worker wake
         // when another entry is due after a failed first submission.
@@ -216,7 +291,7 @@ impl PendingRepeat {
         if !submitted {
             return false;
         }
-        if !r.is_second && budget.can_repeat_again(now, r.wire_bytes) {
+        if r.opus.is_none() && !r.is_second && budget.can_repeat_again(now, r.wire_bytes) {
             r.due = (r.due + NEXT_SPACING).max(completed + MIN_SEPARATION);
             r.expires -= FIRST_EXPIRY - SECOND_EXPIRY;
             if r.due < r.expires {
@@ -233,17 +308,62 @@ impl Shared {
     /// Optional media must never wait behind a full kernel queue or share a
     /// ciphertext nonce with the original primary.
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(test)]
     pub(crate) fn try_send_audio_repeat(
         &self,
         to: SocketAddr,
         kind: wire::Kind,
         body: &[u8],
     ) -> bool {
+        self.try_send_audio_repeat_guarded(to, kind, body, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn try_send_audio_repeat_guarded(
+        &self, to: SocketAddr, kind: wire::Kind, body: &[u8],
+        allowed: Option<&dyn Fn() -> bool>,
+    ) -> bool {
+        self.seal_repeat_if_current(kind, body, allowed, |frame| self.try_send_packet(to, frame))
+    }
+
+    pub(crate) fn seal_repeat_if_current(
+        &self, kind: wire::Kind, body: &[u8], allowed: Option<&dyn Fn() -> bool>,
+        handoff: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        if allowed.is_some_and(|check| !check()) { return false; }
         let mut packet = [0; wire::MAX_FRAME];
-        let Some(frame) = self.wire.seal(kind, body, &mut packet) else {
-            return false;
-        };
-        self.try_send_packet(to, frame)
+        let Some(frame) = self.wire.seal(kind, body, &mut packet) else { return false; };
+        // A change during sealing cancels the optional packet. Its nonce stays
+        // spent; only an accepted handoff consumes repair byte credit.
+        if allowed.is_some_and(|check| !check()) { return false; }
+        handoff(frame)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn try_send_audio_repeat_guarded(
+        &self, _: SocketAddr, _: wire::Kind, _: &[u8], _: Option<&dyn Fn() -> bool>,
+    ) -> bool { false }
+
+    pub(crate) fn opus_repeat_current(&self, permit: OpusPermit, kind: wire::Kind) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.peer_accepts_opus_repeat(permit.scope.generation)
+            || self.repeat_settings() != Some(permit.settings)
+            || self.capture_source.load(Ordering::Acquire) != permit.input_source
+            || self.capture_expired.load(Ordering::Acquire)
+            || self.stopped.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire)
+            || self.peer.try_lock().ok().is_none_or(|p| p.current != Some(permit.scope.peer) || p.retired_unbound)
+            || self.sent_encoding.try_lock().ok().is_none_or(|p| *p != Some(permit.encoding))
+        { return false; }
+        #[cfg(feature = "audio-latency")]
+        if self.latency.capture_after.load(Ordering::Acquire) != permit.scope.source
+            || self.latency.native_capture_route.load(Ordering::Acquire) != permit.native_route
+            || self.latency.epoch.load(Ordering::Acquire) != permit.capture_epoch
+            || (matches!(kind, wire::Kind::TaggedLc3 | wire::Kind::TaggedLc3Repeat)
+                && !self.latency.peer_support.load(Ordering::Acquire))
+        { return false; }
+        #[cfg(not(feature = "audio-latency"))]
+        let _ = kind;
+        true
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -253,6 +373,7 @@ impl Shared {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(test)]
     pub(crate) fn try_send_audio_repeat(&self, _: SocketAddr, _: wire::Kind, _: &[u8]) -> bool {
         false
     }

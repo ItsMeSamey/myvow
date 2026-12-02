@@ -2,6 +2,7 @@ mod return_probe_edges;
 pub(crate) mod primary_return_blackout;
 mod send_codec;
 mod audio_accounting;
+mod opus_repeat_wire;
 mod audio_repair_flow;
 mod capture_interval;
 

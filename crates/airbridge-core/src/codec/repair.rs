@@ -294,6 +294,23 @@ impl AudioRepair {
             .arm(scope, sent, kind, body, wire_bytes, &self.budget);
     }
 
+    pub(crate) fn arm_opus_repeat(
+        &mut self, permit: super::repair_repeat::OpusPermit, started: impl Into<Time>, sent: impl Into<Time>,
+        kind: crate::wire::Kind, body: &[u8], wire_bytes: usize,
+    ) {
+        self.pending.arm_opus(permit, started, sent, kind, body, wire_bytes, &self.budget);
+    }
+
+    pub(crate) fn repeat_due_with_permit(
+        &mut self, now: impl Into<Time>, scope: super::repair_repeat::Scope,
+        fresh_ready: bool, clock: impl FnOnce() -> Instant,
+        send: impl FnOnce(crate::wire::Kind, &[u8], Option<super::repair_repeat::OpusRepeatCheck>) -> bool,
+    ) -> bool {
+        let sent = self.pending.send_due_with_permit(now, scope, fresh_ready, &mut self.budget, clock, send);
+        if sent { self.prefer_history = true; }
+        sent
+    }
+
     pub(crate) fn repeat_wait(&self, now: impl Into<Time>) -> Duration {
         let now = now.into();
         self.pending.wait_time(now.active)
@@ -315,6 +332,7 @@ impl AudioRepair {
         self.repeat_due_with_clock(now, scope, fresh_ready, Instant::now, send)
     }
 
+    #[cfg(test)]
     pub(crate) fn repeat_due_with_clock(
         &mut self,
         now: impl Into<Time>,

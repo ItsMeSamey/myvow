@@ -61,6 +61,27 @@ impl PrimaryDecoder {
         self.last = Some(format);
     }
 
+    /// A failed optional decode must leave the live state available for FEC or PLC.
+    /// The decode worker lazily allocates and reuses one Opus state for this purpose.
+    pub(super) fn decode_opus_repeat(
+        &mut self,
+        scratch: &mut Option<super::Decoder>,
+        bytes: &[u8],
+        pcm: &mut [i16; FRAME_SAMPLES],
+    ) -> bool {
+        let Some(live) = self.opus.as_mut() else { return false; };
+        if scratch.is_none() {
+            *scratch = super::Decoder::new().ok();
+        }
+        let Some(candidate) = scratch.as_mut() else { return false; };
+        live.copy_state_to(candidate);
+        if !candidate.decode(Some(bytes), pcm, false) {
+            return false;
+        }
+        std::mem::swap(live, candidate);
+        true
+    }
+
     /// Each set bit identifies a 10 ms slot containing decoded source audio.
     /// Other slots have already undergone concealment.
     pub(super) fn decode_original(
