@@ -163,6 +163,7 @@ impl Challenge {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixture_provenance as proof;
     use super::super::{frame_ns, CaptureTiming};
     use super::*;
     const BASE: u64 = 10_000_000_000;
@@ -183,7 +184,7 @@ mod tests {
                 time_ns: BASE + frame_ns(t),
                 uncertainty_ns: 16_000_000,
             });
-            h.push(pcm, stamp);
+            h.push(pcm, stamp, &proof(pcm));
         }
         h
     }
@@ -221,9 +222,9 @@ mod tests {
             Some(Boundary::Pending(120))
         ));
         let cut = Challenge::new(&tap, 120);
-        tap.push(&a[15760..15840], None);
+        tap.push(&a[15760..15840], None, &proof(&a[15760..15840]));
         assert!(matches!(cut.check(&raw, &tap), Some(Boundary::Pending(80))));
-        tap.push(&a[15840..16100], None);
+        tap.push(&a[15840..16100], None, &proof(&a[15840..16100]));
         assert!(matches!(cut.check(&raw,&tap),Some(Boundary::Covered(n)) if tap.len()-n==50));
         let i = tap.len() - 80;
         tap.samples[i][0] ^= 1;
@@ -247,7 +248,7 @@ mod tests {
                 Some(Boundary::Pending(360))
             ));
             let cut = Challenge::new(&tap, 360);
-            tap.push(&a[15280..16160], None);
+            tap.push(&a[15280..16160], None, &proof(&a[15280..16160]));
             assert!(
                 cut.check(&raw, &tap).is_none(),
                 "ambiguous terminal, silent={silent}"

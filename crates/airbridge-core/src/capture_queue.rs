@@ -1,9 +1,144 @@
 //! Single-producer capture FIFO with one lossless, sparse run of stereo zeroes.
-use crate::{ring::SampleRing, CHANNELS};
+use crate::{ring::SampleRing, CaptureProvenance, CHANNELS};
+use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_PENDING: u64 = (isize::MAX as u64) & !1;
+const PROVENANCE_RECORDS: usize = 64;
+
+/// Interleaved stereo scalar offsets in one returned codec input. Missing
+/// metadata is neither generated audio nor a new source authority.
+pub(crate) enum CaptureRange {
+    Captured { scalars: Range<usize>, provenance: Option<CaptureProvenance> },
+    Generated { scalars: Range<usize> },
+}
+
+impl CaptureRange {
+    pub(crate) fn shift(&mut self, offset: usize) {
+        let range = match self {
+            Self::Captured { scalars, .. } | Self::Generated { scalars } => scalars,
+        };
+        range.start += offset;
+        range.end += offset;
+    }
+}
+
+struct ProvenanceRecord {
+    first: u64,
+    end: u64,
+    provenance: CaptureProvenance,
+}
+
+struct Claim<'a>(&'a AtomicBool);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+fn claim(value: &AtomicBool) -> Option<Claim<'_>> {
+    value.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+    Some(Claim(value))
+}
+
+/// Fixed metadata capacity allocated with the queue. A same-side claim makes
+/// one attempt: metadata pressure never changes PCM acceptance or progress.
+struct ProvenanceRecords {
+    slots: Box<[UnsafeCell<Option<ProvenanceRecord>>]>,
+    read: AtomicU64,
+    write: AtomicU64,
+    reading: AtomicBool,
+    writing: AtomicBool,
+}
+
+// SAFETY: producer writes an empty slot before Release-publishing write;
+// consumer reads/drops published slots before Release-publishing read.
+// Acquire cursors prevent reuse while the preceding owner retains a slot.
+// Single-attempt claims serialize same-side callers without waiting.
+unsafe impl Sync for ProvenanceRecords {}
+
+impl ProvenanceRecords {
+    fn new() -> Self {
+        Self {
+            slots: (0..PROVENANCE_RECORDS).map(|_| UnsafeCell::new(None)).collect(),
+            read: AtomicU64::new(0), write: AtomicU64::new(0),
+            reading: AtomicBool::new(false), writing: AtomicBool::new(false),
+        }
+    }
+
+    fn publish(&self, first: u64, accepted_scalars: usize, provenance: &CaptureProvenance) {
+        if accepted_scalars == 0 { return; }
+        let Some(_writer) = claim(&self.writing) else { return; };
+        let write = self.write.load(Ordering::Relaxed);
+        if write.wrapping_sub(self.read.load(Ordering::Acquire)) >= PROVENANCE_RECORDS as u64 {
+            return;
+        }
+        let slot = &self.slots[write as usize % PROVENANCE_RECORDS];
+        // SAFETY: the claimed producer exclusively owns this empty slot.
+        unsafe { *slot.get() = Some(ProvenanceRecord {
+            first, end: first.wrapping_add(accepted_scalars as u64),
+            provenance: provenance.clone(),
+        }); }
+        self.write.store(write.wrapping_add(1), Ordering::Release);
+    }
+
+    fn discard_locked(&self, through: u64, mut read: u64, write: u64) -> u64 {
+        while read != write {
+            let slot = &self.slots[read as usize % PROVENANCE_RECORDS];
+            // SAFETY: the reader claim owns all published, unread slots.
+            let record = unsafe { (&*slot.get()).as_ref().expect("published capture provenance") };
+            let ahead = record.end.wrapping_sub(through);
+            if ahead != 0 && ahead <= MAX_PENDING { break; }
+            // SAFETY: the producer cannot reuse this slot until read is published.
+            unsafe { *slot.get() = None; }
+            read = read.wrapping_add(1);
+        }
+        self.read.store(read, Ordering::Release);
+        read
+    }
+
+    fn discard_through(&self, through: u64) {
+        let Some(_reader) = claim(&self.reading) else { return; };
+        self.discard_locked(through, self.read.load(Ordering::Relaxed), self.write.load(Ordering::Acquire));
+    }
+
+    fn coverage(&self, first: u64, count: usize) -> Vec<CaptureRange> {
+        if count == 0 { return Vec::new(); }
+        let unknown = |scalars| CaptureRange::Captured { scalars, provenance: None };
+        let Some(_reader) = claim(&self.reading) else { return vec![unknown(0..count)]; };
+        let write = self.write.load(Ordering::Acquire);
+        let mut read = self.discard_locked(first, self.read.load(Ordering::Relaxed), write);
+        let mut offset = 0;
+        let mut ranges = Vec::new();
+        while offset < count && read != write {
+            let slot = &self.slots[read as usize % PROVENANCE_RECORDS];
+            // SAFETY: the reader claim retains this published slot until consumed.
+            let record = unsafe { (&*slot.get()).as_ref().expect("published capture provenance") };
+            let position = first.wrapping_add(offset as u64);
+            let start = record.first.wrapping_sub(position);
+            let before = if start > MAX_PENDING { 0 } else { start.min((count - offset) as u64) as usize };
+            if before != 0 {
+                ranges.push(unknown(offset..offset + before));
+                offset += before;
+                continue;
+            }
+            let available = record.end.wrapping_sub(position);
+            if available == 0 || available > MAX_PENDING {
+                read = self.discard_locked(position, read, write);
+                continue;
+            }
+            let scalars = (available as usize).min(count - offset);
+            let native_offset = position.wrapping_sub(record.first) as usize / CHANNELS;
+            let provenance = record.provenance.slice_frames(native_offset, scalars / CHANNELS)
+                .unwrap_or_else(|| record.provenance.unqualified_frames(scalars / CHANNELS));
+            ranges.push(CaptureRange::Captured { scalars: offset..offset + scalars, provenance: Some(provenance) });
+            offset += scalars;
+            if scalars as u64 == available {
+                read = self.discard_locked(first.wrapping_add(offset as u64), read, write);
+            }
+        }
+        if offset < count { ranges.push(unknown(offset..count)); }
+        ranges
+    }
+}
 
 pub(crate) struct CaptureQueue {
     pcm: SampleRing,
@@ -17,6 +152,7 @@ pub(crate) struct CaptureQueue {
     proven_generation: AtomicU64,
     proven_through: AtomicU64,
     interval_pending: AtomicBool,
+    provenance: ProvenanceRecords,
 }
 
 impl CaptureQueue {
@@ -32,6 +168,7 @@ impl CaptureQueue {
             proven_generation: AtomicU64::new(0),
             proven_through: AtomicU64::new(0),
             interval_pending: AtomicBool::new(false),
+            provenance: ProvenanceRecords::new(),
         }
     }
 
@@ -84,6 +221,15 @@ impl CaptureQueue {
     pub(crate) fn push_interleaved_with<const INPUT_CHANNELS: usize>(
         &self,
         input: &[i16],
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
+        self.push_interleaved_with_provenance::<INPUT_CHANNELS>(input, None, publish)
+    }
+
+    pub(crate) fn push_interleaved_with_provenance<const INPUT_CHANNELS: usize>(
+        &self,
+        input: &[i16],
+        provenance: Option<&CaptureProvenance>,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
         const { assert!(INPUT_CHANNELS == 1 || INPUT_CHANNELS == CHANNELS) };
@@ -149,6 +295,9 @@ impl CaptureQueue {
             // nonzero stereo frame. Both lanes, including a single LSB, count.
             self.last_signal_end.store(next, Ordering::Relaxed);
         }
+        if let Some(provenance) = provenance {
+            self.provenance.publish(write, accepted, provenance);
+        }
         publish(write as usize, accepted);
         self.write.store(next, Ordering::Release);
         accepted
@@ -190,9 +339,24 @@ impl CaptureQueue {
     }
 
     pub(crate) fn pop(&self, out: &mut [i16]) -> usize {
+        self.pop_recorded(out, None)
+    }
+
+    /// Only the sender consumes provenance; capture callbacks never allocate
+    /// the returned coverage vector.
+    pub(crate) fn pop_with_provenance(&self, out: &mut [i16]) -> (usize, Vec<CaptureRange>) {
+        let mut provenance = Vec::new();
+        let count = self.pop_recorded(out, Some(&mut provenance));
+        (count, provenance)
+    }
+
+    fn pop_recorded(&self, out: &mut [i16], provenance: Option<&mut Vec<CaptureRange>>) -> usize {
         let read = self.read.load(Ordering::Relaxed);
         let count = self.write.load(Ordering::Acquire).wrapping_sub(read) as usize;
         let count = count.min(out.len()) & !1;
+        if let Some(provenance) = provenance {
+            *provenance = self.provenance.coverage(read, count);
+        }
         let gap = self.gap_in(read, count);
         if gap.is_empty() {
             let got = self.pcm.pop(&mut out[..count]);
@@ -204,8 +368,9 @@ impl CaptureQueue {
             let after = self.pcm.pop(&mut out[gap.end..count]);
             debug_assert_eq!(after, count - gap.end);
         }
-        self.read
-            .store(read.wrapping_add(count as u64), Ordering::Release);
+        let through = read.wrapping_add(count as u64);
+        self.read.store(through, Ordering::Release);
+        self.provenance.discard_through(through);
         count
     }
 
@@ -218,8 +383,9 @@ impl CaptureQueue {
         let count = count.min(wanted) & !1;
         let gap = self.gap_in(read, count);
         self.pcm.discard(count - gap.len());
-        self.read
-            .store(read.wrapping_add(count as u64), Ordering::Release);
+        let through = read.wrapping_add(count as u64);
+        self.read.store(through, Ordering::Release);
+        self.provenance.discard_through(through);
     }
 }
 

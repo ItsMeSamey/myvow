@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use airbridge_core::{
-    monotonic_ns, AudioDiagnostics, CaptureTiming, Config, LatencyOrigin, LatencySnapshot, Mode,
-    OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope, SendChannels, SendCodec,
-    SendCodecPreference, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
+    monotonic_ns, AudioDiagnostics, CaptureProducer, CaptureTiming, Config, LatencyOrigin,
+    LatencySnapshot, Mode, OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope,
+    SendChannels, SendCodec, SendCodecPreference, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
 };
 use jni::objects::{JByteBuffer, JClass, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
@@ -91,18 +91,41 @@ struct ActiveSession {
 
 // Each AudioRecord activation has its own publication gate. Reading from the
 // Android device never holds it, so revoking an input can discard a late read.
-struct RecordCapture(Mutex<Option<Arc<Session>>>);
+struct RecordCapture {
+    target: Mutex<Option<Arc<Session>>>,
+    capture_producer: CaptureProducer,
+}
 
 impl RecordCapture {
     fn new(session: Option<Arc<Session>>) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(session)))
+        Arc::new(Self {
+            target: Mutex::new(session),
+            capture_producer: CaptureProducer::new(),
+        })
     }
 
     fn target(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
-        self.0
+        self.target
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn start_with_capture_grant<G, T>(grant: &OnceLock<G>, original: G, start: impl FnOnce() -> T) -> T {
+    // Native startup may call back synchronously. An activation's first grant
+    // must already be visible, and a later attempt must not replace it.
+    let _ = grant.set(original);
+    start()
+}
+
+#[test]
+fn native_start_installs_original_capture_grant_before_first_callback() {
+    let grant = OnceLock::new();
+    let first_callback = start_with_capture_grant(&grant, 7_u64, || grant.get().copied());
+    assert_eq!(first_callback, Some(7));
+    let later_callback = start_with_capture_grant(&grant, 11, || grant.get().copied());
+    assert_eq!(later_callback, Some(7));
 }
 
 #[derive(Default)]
@@ -682,6 +705,15 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
         ];
         let mut empty_since = None;
         loop {
+            // Keep the grant that existed before Android transfers this block.
+            // The activation gate remains free while read may block.
+            let acquisition = {
+                let target = capture.target();
+                let Some(session) = target.as_deref() else {
+                    return Ok(JNI_FALSE);
+                };
+                session.begin_capture(&capture.capture_producer)
+            };
             let read_started_ns = monotonic_ns();
             // SAFETY: read was resolved against record's class with the exact signature above.
             // The buffer and class stay live for the whole call, with no Rust borrow during read.
@@ -735,10 +767,19 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
             // SAFETY: the direct buffer is aligned, privately owned by this thread, and
             // AudioRecord wrote the validated number of bytes before returning from read.
             let pcm = unsafe { std::slice::from_raw_parts(address, count / size_of::<i16>()) };
+            let provenance = acquisition.finish(count / frame_bytes);
             if mono {
-                push_mono(pcm, |samples| session.push_capture_timed(samples, ingress));
+                push_mono(pcm, |samples, offset| {
+                    let frames = samples.len() / CHANNELS;
+                    let part = provenance.slice_frames(offset, frames).unwrap_or_else(|| {
+                        // Invalid coverage retains the original grant and owner;
+                        // it cannot turn a retired grant into missing metadata.
+                        provenance.unqualified_frames(frames)
+                    });
+                    session.push_capture_timed_with_provenance(samples, ingress, &part)
+                });
             } else {
-                session.push_capture_timed(pcm, ingress);
+                session.push_capture_timed_with_provenance(pcm, ingress, &provenance);
             }
         }
     })
@@ -772,22 +813,48 @@ fn capture_ingress_includes_transfer_before_the_reader_resumes() {
     assert!((resumed_ns..=observed_by_ns.saturating_add(1_000)).contains(&latest_ns));
 }
 
-fn push_mono(input: &[i16], mut push: impl FnMut(&[i16]) -> usize) -> usize {
+fn push_mono(input: &[i16], mut push: impl FnMut(&[i16], usize) -> usize) -> usize {
     let mut stereo = [0; PACKET_FRAMES * CHANNELS];
     let mut accepted = 0;
+    let mut offset = 0;
     for chunk in input.chunks(PACKET_FRAMES) {
         let stereo = &mut stereo[..chunk.len() * CHANNELS];
         let (frames, _) = stereo.as_chunks_mut::<CHANNELS>();
         for (frame, &sample) in frames.iter_mut().zip(chunk) {
             frame.fill(sample);
         }
-        let pushed = push(stereo) / CHANNELS;
+        let pushed = push(stereo, offset) / CHANNELS;
         accepted += pushed;
         if pushed < chunk.len() {
             break;
         }
+        offset += chunk.len();
     }
     accepted
+}
+
+#[test]
+fn mono_expansion_preserves_native_frame_offsets_and_partial_acceptance() {
+    let input: Vec<_> = (0..PACKET_FRAMES + 3).map(|i| i as i16).collect();
+    let mut offsets = Vec::new();
+    let accepted = push_mono(&input, |samples, offset| {
+        offsets.push(offset);
+        for (i, frame) in samples.chunks_exact(CHANNELS).enumerate() {
+            assert!(frame.iter().all(|&sample| sample == input[offset + i]));
+        }
+        samples.len()
+    });
+    assert_eq!(accepted, input.len());
+    assert_eq!(offsets, [0, PACKET_FRAMES]);
+
+    let mut calls = 0;
+    let accepted = push_mono(&input, |_, offset| {
+        calls += 1;
+        assert_eq!(offset, 0);
+        (PACKET_FRAMES - 1) * CHANNELS
+    });
+    assert_eq!(accepted, PACKET_FRAMES - 1);
+    assert_eq!(calls, 1);
 }
 
 fn receive_burst_allowed(active: &ActiveSession) -> bool {

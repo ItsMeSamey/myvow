@@ -57,10 +57,13 @@ fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
     mix.refresh = now + REFRESH;
 
     let stamp = |age| Some(CaptureTiming { time_ns: now_ns - age, uncertainty_ns: 0 });
+    let producer = airbridge_core::CaptureProducer::new();
     let mut history = capture_handoff::CaptureHandoff::default();
-    history.record_sent(&[3; CHANNELS], stamp(10_000_000));
-    history.record_isolated(&[7; 24 * CHANNELS], stamp(5_000_000));
-    assert!(history.timed_suffix(now_ns, |_, _| 0));
+    let sent = sender.begin_capture(&producer).finish(1);
+    history.record_sent(&[3; CHANNELS], stamp(10_000_000), &sent);
+    let isolated = sender.begin_capture(&producer).finish(24);
+    history.record_isolated(&[7; 24 * CHANNELS], stamp(5_000_000), &isolated);
+    assert!(history.timed_suffix(now_ns, |_, _, _| 0));
     mix.adopt(history);
     mix.release(&sender, &signals, None, false, now, now_ns);
     assert!(mix.pending.is_none(), "the prior cohort's suffix was accepted");
@@ -68,7 +71,8 @@ fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
     assert!(mix.mix_clock.is_none());
 
     mix.mixer.add(id);
-    mix.mixer.push(id, &[9; 24 * CHANNELS], stamp(1_000_000), now_ns);
+    let mixed = sender.begin_capture(&producer).finish(24);
+    mix.mixer.push(id, &[9; 24 * CHANNELS], stamp(1_000_000), now_ns, &mixed);
     mix.release(&sender, &signals, None, false, now, now_ns);
     assert!(mix.interval.armed());
     assert!(mix.mix_clock.is_some());
@@ -90,7 +94,8 @@ fn graph_loss_during_a_warm_transfer_sets_a_cut_for_the_recovered_program() {
     let mut programs = Some(mix);
     let mut raw = ActiveCapture::default();
     let already_sent = [700, -700, 900, -900];
-    raw.observe(&already_sent, already_sent.len(), None, false, now);
+    let provenance = airbridge_core::CaptureProvenance::mix(already_sent.len() / CHANNELS, Vec::new());
+    raw.observe(&already_sent, already_sent.len(), None, &provenance, false, now);
     let transfer = raw.transfer(&mut programs).expect("warmed handoff");
     assert_eq!(transfer.history.history_lengths().0, 2);
 

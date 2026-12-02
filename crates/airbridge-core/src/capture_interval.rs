@@ -1,7 +1,7 @@
 //! Capture coordinates count admitted PCM. Codec coordinates also include
 //! elapsed silence inserted at a verified end of input.
 use super::{
-    capture_queue::CaptureQueue, codec, CaptureMixFrame, CapturePacket, CHANNELS, SAMPLE_RATE,
+    capture_queue::{CaptureQueue, CaptureRange}, codec, CaptureMixFrame, CapturePacket, CHANNELS, SAMPLE_RATE,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
@@ -128,6 +128,7 @@ impl Boundary {
 #[derive(Default)]
 pub(super) struct CaptureReader {
     ends: VecDeque<Boundary>,
+    provenance: Vec<CaptureRange>,
 }
 
 impl CaptureReader {
@@ -157,7 +158,21 @@ impl CaptureReader {
 
     pub fn clear(&mut self, queue: &CaptureQueue) {
         self.ends.clear();
+        self.provenance.clear();
         queue.set_interval_pending(false);
+    }
+
+    /// Coverage belongs only to the last completed input unit. Its offsets are
+    /// codec-input stereo scalars, including explicitly generated padding.
+    pub fn take_provenance(&mut self) -> Vec<CaptureRange> {
+        std::mem::take(&mut self.provenance)
+    }
+
+    fn pop_captured(&mut self, queue: &CaptureQueue, pcm: &mut [i16], output_offset: usize) {
+        let (count, mut ranges) = queue.pop_with_provenance(pcm);
+        debug_assert_eq!(count, pcm.len());
+        for range in &mut ranges { range.shift(output_offset); }
+        self.provenance.extend(ranges);
     }
 
     pub fn available(&self, queue: &CaptureQueue) -> usize {
@@ -175,9 +190,10 @@ impl CaptureReader {
         last_primary: Option<Instant>,
         now: impl FnOnce() -> Instant,
     ) -> CapturePacket {
+        self.provenance.clear();
         if self.ends.is_empty() {
             return if queue.len() >= packet.len() {
-                queue.pop(packet);
+                self.pop_captured(queue, packet, 0);
                 CapturePacket::Ready
             } else {
                 CapturePacket::Pending
@@ -282,12 +298,13 @@ impl CaptureReader {
         let mut output = 0;
         for &(at, count) in &gaps {
             let next = output + at - input;
-            queue.pop(&mut packet[output..next]);
+            self.pop_captured(queue, &mut packet[output..next], output);
             packet[next..next + count].fill(0);
+            self.provenance.push(CaptureRange::Generated { scalars: next..next + count });
             output = next + count;
             input = at;
         }
-        queue.pop(&mut packet[output..]);
+        self.pop_captured(queue, &mut packet[output..], output);
         if gaps.is_empty() {
             CapturePacket::Ready
         } else {

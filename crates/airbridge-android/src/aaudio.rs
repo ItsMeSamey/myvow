@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use airbridge_core::{
-    monotonic_ns, DeviceFrameTime, PlaybackOwner, PlaybackPreroll, PlaybackTiming, Session,
-    CHANNELS, SAMPLE_RATE,
+    monotonic_ns, CaptureProducer, DeviceFrameTime, PlaybackOwner, PlaybackPreroll, PlaybackTiming,
+    SendGrant, Session, CHANNELS, SAMPLE_RATE,
 };
 
 use crate::aaudio_device::{
@@ -313,6 +313,8 @@ impl Drop for Builder {
 
 struct CallbackState {
     session: Weak<Session>,
+    capture_producer: CaptureProducer,
+    capture_grant: OnceLock<SendGrant>,
     state: Arc<StreamState>,
     closing: AtomicBool,
     error: AtomicI32,
@@ -582,6 +584,8 @@ impl Stream {
         };
         let callback = Arc::new(CallbackState {
             session: Arc::downgrade(session),
+            capture_producer: CaptureProducer::new(),
+            capture_grant: OnceLock::new(),
             state: Arc::clone(state),
             closing: AtomicBool::new(false),
             error: AtomicI32::new(AAUDIO_OK),
@@ -687,7 +691,17 @@ impl Stream {
             if is_input && session.is_outgoing_paused() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            check_result("AAudio start failed", AAudioStream_requestStart(raw))?;
+            let start = || AAudioStream_requestStart(raw);
+            let result = if is_input {
+                crate::start_with_capture_grant(
+                    &callback.capture_grant,
+                    session.capture_grant(),
+                    start,
+                )
+            } else {
+                start()
+            };
+            check_result("AAudio start failed", result)?;
             wait_for_started(stream.raw, &callback, start_waits)?;
             state.buffer_frames.store(
                 AAudioStream_getBufferSizeInFrames(raw).max(0),
@@ -1211,6 +1225,11 @@ unsafe extern "C" fn record<const INPUT_CHANNELS: usize>(
     let Some(session) = callback.active_session() else {
         return AAUDIO_CALLBACK_RESULT_STOP;
     };
+    let provenance = callback.capture_grant.get().map(|&grant| {
+        session
+            .begin_capture_with_grant(&callback.capture_producer, grant)
+            .finish(frames as usize)
+    });
     // Input callbacks on a stream are serial. This sender tick was observed
     // by the previous callback, so it cannot be later than this PCM's arrival.
     let route = callback.route_id;
@@ -1219,7 +1238,13 @@ unsafe extern "C" fn record<const INPUT_CHANNELS: usize>(
         Ordering::Relaxed,
     );
     if INPUT_CHANNELS == 1 {
-        session.push_mono_capture_witnessed(input, route, before_ns);
+        if let Some(provenance) = provenance.as_ref() {
+            session.push_mono_capture_witnessed_with_provenance(input, route, before_ns, provenance);
+        } else {
+            session.push_mono_capture_witnessed(input, route, before_ns);
+        }
+    } else if let Some(provenance) = provenance.as_ref() {
+        session.push_capture_witnessed_with_provenance(input, route, before_ns, provenance);
     } else {
         session.push_capture_witnessed(input, route, before_ns);
     }

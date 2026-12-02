@@ -56,6 +56,8 @@ pub use render_probe::{
     PollObservation, PollScalars, RenderEvidence, RenderObservation, RenderScalars, SourceClaim,
 };
 mod ring;
+mod capture_grant;
+pub use capture_grant::{CaptureAcquisition, CaptureProducer, CaptureProvenance, ProducerTicket, SendGrant};
 mod capture_queue;
 mod capture_interval;
 #[cfg(all(test, feature = "audio-latency"))]
@@ -479,6 +481,7 @@ struct Shared {
     capture_writing: Mutex<CaptureWriteState>,
     capture_reader: Mutex<CaptureReader>,
     capture_source: AtomicU64,
+    capture_authority: capture_grant::Authority,
     capture_expired: AtomicBool,
     playback_reading: AtomicBool,
     // Session lifetime, independent of peer/device reset and native write success.
@@ -809,6 +812,7 @@ impl Session {
 
         let addr = socket.local_addr()?;
         let wire = Wire::new(&config.key, matches!(config.mode, Mode::Host))?;
+        let capture_authority = capture_grant::Authority::new(wire.epoch);
         let start = Instant::now();
         let inner = Arc::new(Shared {
             socket,
@@ -851,6 +855,7 @@ impl Session {
             capture_writing: Mutex::new(CaptureWriteState::default()),
             capture_reader: Mutex::new(CaptureReader::default()),
             capture_source: AtomicU64::new(0),
+            capture_authority,
             capture_expired: AtomicBool::new(false),
             playback_reading: AtomicBool::new(false),
             playback_source_claimed: AtomicBool::new(false),
@@ -944,6 +949,9 @@ impl Session {
     /// Fence the outgoing source before a platform stop or replacement can block.
     pub fn revoke_capture_handoff(&self) {
         let s = &self.inner;
+        // Retire provenance before platform shutdown can block. Only completed
+        // source/peer publication can expose a successor authority.
+        let _ = s.capture_authority.retire();
         s.return_path
             .revoke_source(s.capture_source.load(Ordering::Acquire));
         s.wake_sender();
@@ -1029,6 +1037,9 @@ impl Session {
         {
             let mut reader = s.capture_reader.lock().unwrap();
             let mut writer = s.capture_writing.lock().unwrap();
+            // A separate transition inside the owner lock prevents an earlier
+            // revoke completion from reopening a newer concurrent retirement.
+            let authority = s.capture_authority.retire();
             *writer = CaptureWriteState::default();
             reader.clear(&s.capture);
             s.capture.discard(usize::MAX);
@@ -1036,6 +1047,9 @@ impl Session {
             #[cfg(feature = "audio-latency")]
             self.reset_capture_timing();
             s.capture_source.fetch_add(1, Ordering::Release);
+            if let Some(authority) = authority {
+                s.capture_authority.publish(authority);
+            }
         }
         s.wake_sender();
     }
@@ -1044,6 +1058,43 @@ impl Session {
     /// Capture before authentication is discarded, with no pre-connection recording.
     pub fn push_capture(&self, samples: &[i16]) -> usize {
         self.push_capture_with::<CHANNELS>(samples, Instant::now, |_, _| {})
+    }
+
+    /// Snapshot destination authority before acquiring a native buffer. A retired
+    /// snapshot stays retired; later publication cannot adopt a successor grant.
+    pub fn capture_grant(&self) -> SendGrant {
+        let s = &self.inner;
+        let grant = s.capture_authority.grant();
+        let source = s.capture_source.load(Ordering::Acquire);
+        let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let ready = !s.stopped.load(Ordering::Acquire)
+            && s.connected.load(Ordering::Acquire)
+            && s.return_path.permits_capture(s.return_scope(generation, source), return_probe::now);
+        grant.restrict(ready
+            && s.capture_authority.status(grant) == capture_grant::GrantStatus::Current)
+    }
+
+    pub fn begin_capture(&self, producer: &CaptureProducer) -> CaptureAcquisition {
+        self.begin_capture_with_grant(producer, self.capture_grant())
+    }
+
+    /// Native callbacks use the grant installed before their stream started.
+    /// These atomic observations neither grant permission nor measure driver age.
+    pub fn begin_capture_with_grant(&self, producer: &CaptureProducer, grant: SendGrant) -> CaptureAcquisition {
+        let s = &self.inner;
+        let before = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let acquired = CaptureAcquisition::new(producer, grant, (before != 0).then_some(before));
+        if s.audio_evidence.link_generation.load(Ordering::Acquire) != before {
+            acquired.withhold_binding()
+        } else {
+            acquired
+        }
+    }
+
+    pub fn push_capture_with_provenance(&self, samples: &[i16], provenance: &CaptureProvenance) -> usize {
+        self.push_capture_with_start_and_provenance::<CHANNELS>(
+            samples, None, None, Some(provenance), Instant::now, |_, _| {},
+        )
     }
 
     /// A pull-based source can leave its next fragment with the provider while the
@@ -1059,6 +1110,13 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn push_capture_timed(&self, samples: &[i16], timing: CaptureTiming) -> usize {
         self.push_capture_marked::<CHANNELS>(samples, self.capture_origin(timing))
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_timed_with_provenance(&self, samples: &[i16], timing: CaptureTiming, provenance: &CaptureProvenance) -> usize {
+        self.push_capture_marked_with_provenance::<CHANNELS>(
+            samples, self.capture_origin(timing), None, Some(provenance), |_, _| {},
+        )
     }
 
     #[cfg(feature = "audio-latency")]
@@ -1078,6 +1136,11 @@ impl Session {
         self.admit_capture_interval(samples, timing, None)
     }
 
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_interval_with_provenance(&self, samples: &[i16], timing: Option<CaptureTiming>, provenance: &CaptureProvenance) -> (usize, Option<CaptureInterval>) {
+        self.admit_capture_interval_with_provenance(samples, timing, None, Some(provenance))
+    }
+
     /// Admit a selected program mix with its original positions on the sink
     /// clock. The optional capture stamp independently describes timing error.
     #[cfg(feature = "audio-latency")]
@@ -1091,16 +1154,32 @@ impl Session {
     }
 
     #[cfg(feature = "audio-latency")]
+    pub fn push_capture_mix_interval_with_provenance(&self, samples: &[i16], timing: Option<CaptureTiming>, position: CaptureMixFrame, provenance: &CaptureProvenance) -> (usize, Option<CaptureInterval>) {
+        self.admit_capture_interval_with_provenance(samples, timing, Some(position), Some(provenance))
+    }
+
+    #[cfg(feature = "audio-latency")]
     fn admit_capture_interval(
         &self,
         samples: &[i16],
         timing: Option<CaptureTiming>,
         position: Option<CaptureMixFrame>,
     ) -> (usize, Option<CaptureInterval>) {
+        self.admit_capture_interval_with_provenance(samples, timing, position, None)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn admit_capture_interval_with_provenance(
+        &self,
+        samples: &[i16],
+        timing: Option<CaptureTiming>,
+        position: Option<CaptureMixFrame>,
+        provenance: Option<&CaptureProvenance>,
+    ) -> (usize, Option<CaptureInterval>) {
         let s = &self.inner;
         let origin = timing.and_then(|timing| self.capture_origin(timing));
         let mut receipt = None;
-        let accepted = self.push_capture_marked_with::<CHANNELS>(samples, origin, position, |_, written| {
+        let accepted = self.push_capture_marked_with_provenance::<CHANNELS>(samples, origin, position, provenance, |_, written| {
             if written != 0 {
                 receipt = Some(CaptureInterval {
                     session: s.timing_session,
@@ -1200,6 +1279,13 @@ impl Session {
         self.push_capture_marked::<CHANNELS>(samples, self.capture_witness(route, before_ns))
     }
 
+    #[cfg(feature = "audio-latency")]
+    pub fn push_capture_witnessed_with_provenance(&self, samples: &[i16], route: u64, before_ns: u64, provenance: &CaptureProvenance) -> usize {
+        self.push_capture_marked_with_provenance::<CHANNELS>(
+            samples, self.capture_witness(route, before_ns), None, Some(provenance), |_, _| {},
+        )
+    }
+
     /// Admit one native mono callback and return the number of frames queued.
     /// Both output lanes are written together so the rejected tail is counted once.
     #[cfg(feature = "audio-latency")]
@@ -1210,6 +1296,13 @@ impl Session {
         before_ns: u64,
     ) -> usize {
         self.push_capture_marked::<1>(samples, self.capture_witness(route, before_ns)) / CHANNELS
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub fn push_mono_capture_witnessed_with_provenance(&self, samples: &[i16], route: u64, before_ns: u64, provenance: &CaptureProvenance) -> usize {
+        self.push_capture_marked_with_provenance::<1>(
+            samples, self.capture_witness(route, before_ns), None, Some(provenance), |_, _| {},
+        ) / CHANNELS
     }
 
     #[cfg(feature = "audio-latency")]
@@ -1241,8 +1334,20 @@ impl Session {
         position: Option<CaptureMixFrame>,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
+        self.push_capture_marked_with_provenance::<INPUT_CHANNELS>(samples, origin, position, None, publish)
+    }
+
+    #[cfg(feature = "audio-latency")]
+    fn push_capture_marked_with_provenance<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        origin: Option<latency::CaptureOrigin>,
+        position: Option<CaptureMixFrame>,
+        provenance: Option<&CaptureProvenance>,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
         let Some(origin) = origin else {
-            return self.push_capture_with_start::<INPUT_CHANNELS>(samples, None, position, Instant::now, publish);
+            return self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(samples, None, position, provenance, Instant::now, publish);
         };
         let s = &self.inner;
         let epoch = s.latency.epoch.load(Ordering::Acquire);
@@ -1250,7 +1355,7 @@ impl Session {
             latency::CaptureOrigin::Timed(stamp) => Some((s.timing_origin + stamp.time_ns).saturating_sub(stamp.uncertainty_ns)),
             _ => None,
         };
-        self.push_capture_with_start::<INPUT_CHANNELS>(samples, earliest_ns, position, Instant::now, |cursor, written| {
+        self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(samples, earliest_ns, position, provenance, Instant::now, |cursor, written| {
             publish(cursor, written);
             let cutoff = s.latency.capture_after.load(Ordering::Acquire);
             let mark = latency::CaptureMark {
@@ -1295,6 +1400,20 @@ impl Session {
         now: impl FnOnce() -> Instant,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
+        self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(
+            samples, earliest_start_ns, position, None, now, publish,
+        )
+    }
+
+    fn push_capture_with_start_and_provenance<const INPUT_CHANNELS: usize>(
+        &self,
+        samples: &[i16],
+        earliest_start_ns: Option<u64>,
+        position: Option<CaptureMixFrame>,
+        provenance: Option<&CaptureProvenance>,
+        now: impl FnOnce() -> Instant,
+        publish: impl FnOnce(usize, usize),
+    ) -> usize {
         let s = &self.inner;
         let source = s.capture_source.load(Ordering::Acquire);
         let current = || {
@@ -1326,7 +1445,7 @@ impl Session {
         } else {
             let accepted = s
                 .capture
-                .push_interleaved_with::<INPUT_CHANNELS>(samples, |cursor, written| {
+                .push_interleaved_with_provenance::<INPUT_CHANNELS>(samples, provenance, |cursor, written| {
                     if written != 0 {
                         if let Some(end) = writer.end.take() {
                             end.resume(earliest_start_ns, position);
@@ -2117,6 +2236,7 @@ impl Session {
         let Some([tx, rx]) = workers.take() else {
             return;
         };
+        let _ = self.inner.capture_authority.retire();
         self.inner.stopped.store(true, Ordering::Release);
         self.close_media_event_observers();
         self.inner.wake_sender();
@@ -2519,6 +2639,9 @@ impl Shared {
             } else {
                 false
             };
+            // Peer equality includes address and authenticated peer epoch.
+            // Same-peer proof renewal does not replace capture authority.
+            let capture_authority = different.then(|| self.capture_authority.retire()).flatten();
             // Only unread PCM still owned by the live incumbent can cross
             // this commit. The old sender's already dequeued unit still has
             // to pass its existing generation check.
@@ -2599,6 +2722,13 @@ impl Shared {
             // the host's Established handoff, and stale readers cannot consume it.
             announce();
             self.bound_peer_present.store(peer.is_some(), Ordering::Release);
+            // Peer, source, binding and readiness are now visible. No peer leaves
+            // this authority retired; stale completions cannot reopen it.
+            if peer.is_some() && !self.stopped.load(Ordering::Acquire) {
+                if let Some(authority) = capture_authority {
+                    self.capture_authority.publish(authority);
+                }
+            }
         }
         if reset_after_publication {
             self.reset_playback();
@@ -5188,6 +5318,87 @@ fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod capture_grant_admission_tests {
+    use super::*;
+
+    fn owned_session() -> (Session, Peer) {
+        let session = Session::start(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::Host,
+            key: PairingKey::generate().unwrap(),
+        }).unwrap();
+        session.shutdown();
+        assert!(session.workers.lock().unwrap().is_none());
+        // As in the existing workerless fixture: restore only private test
+        // state after joining workers; public shutdown remains terminal.
+        session.inner.stopped.store(false, Ordering::Release);
+        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
+        session.inner.set_peer(Some(peer));
+        (session, peer)
+    }
+
+    #[test]
+    fn real_unknown_timing_backlog_and_grant_survive_same_peer_renewal() {
+        let (session, peer) = owned_session();
+        let producer = CaptureProducer::new();
+        let grant = session.capture_grant();
+        assert_eq!(session.inner.capture_authority.status(grant), capture_grant::GrantStatus::Current);
+        let provenance = session.begin_capture_with_grant(&producer, grant).finish(480);
+        let source = std::array::from_fn::<_, { 480 * CHANNELS }, _>(|n| (n % 97) as i16 - 48);
+        assert_eq!(session.push_capture_with_provenance(&source, &provenance), source.len());
+        let binding = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
+        session.inner.set_peer(Some(peer));
+        assert_ne!(session.inner.audio_evidence.link_generation.load(Ordering::Acquire), binding);
+        assert_eq!(session.capture_grant(), grant);
+        assert_eq!(session.inner.capture.len(), source.len());
+        let mut output = [0; 480 * CHANNELS];
+        let (read, ranges) = session.inner.capture.pop_with_provenance(&mut output);
+        assert_eq!(read, source.len());
+        assert_eq!(output, source);
+        let mut captured = 0;
+        for range in ranges {
+            match range {
+                capture_queue::CaptureRange::Captured { scalars, provenance: Some(proof) } => {
+                    assert_eq!(proof.frames(), scalars.len() / CHANNELS);
+                    captured += scalars.len();
+                }
+                _ => panic!("ordinary captured input lost its acquisition coverage"),
+            }
+        }
+        assert_eq!(captured, source.len());
+    }
+
+    #[test]
+    fn acquisition_before_source_revoke_never_adopts_the_reenabled_grant() {
+        let (session, _) = owned_session();
+        let producer = CaptureProducer::new();
+        let original = session.capture_grant();
+        let in_flight = session.begin_capture_with_grant(&producer, original);
+        session.revoke_capture_handoff();
+        let revoked = session.capture_grant();
+        assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
+        assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
+        // Models the original blocked read completing during platform quiescence.
+        let source = [321; 120 * CHANNELS];
+        let late = in_flight.finish(120);
+        assert_eq!(session.push_capture_with_provenance(&source, &late), 0);
+        session.retire_capture_source();
+        let replacement = session.capture_grant();
+        assert_ne!(replacement, original);
+        assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
+        assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
+        assert_eq!(session.inner.capture_authority.status(replacement), capture_grant::GrantStatus::Current);
+        let new_producer = CaptureProducer::new();
+        let current = session.begin_capture_with_grant(&new_producer, replacement).finish(120);
+        assert_eq!(session.push_capture_with_provenance(&source, &current), source.len());
+        let mut output = [0; 120 * CHANNELS];
+        let (read, _) = session.inner.capture.pop_with_provenance(&mut output);
+        assert_eq!(read, source.len());
+        assert_eq!(output, source);
+    }
+}
 
 // Read the consumer cursor first: a concurrent read then only increases free
 // space. The producer write cursor and reset floor are stable under publication.

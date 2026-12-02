@@ -7,8 +7,14 @@ mod stationary;
 mod align;
 #[path = "capture_handoff/exact.rs"]
 mod exact;
-use airbridge_core::{CaptureTiming, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{CaptureProvenance, CaptureTiming, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
 use std::collections::VecDeque;
+
+#[cfg(test)]
+fn fixture_provenance(samples: &[i16]) -> CaptureProvenance {
+    // DSP fixtures carry shape only, never an authenticated destination grant.
+    CaptureProvenance::mix(samples.len() / CHANNELS, Vec::new())
+}
 
 // A full history covers the native monitor and program tap clock uncertainty.
 // Limit metadata independently when a provider delivers many tiny fragments.
@@ -39,6 +45,7 @@ struct Block {
     start: u64,
     end: u64,
     stamp: Option<CaptureTiming>,
+    provenance: CaptureProvenance,
     observed_ns: u64,
 }
 
@@ -139,7 +146,7 @@ impl History {
         }
     }
 
-    fn push(&mut self, pcm: &[i16], stamp: Option<CaptureTiming>) {
+    fn push(&mut self, pcm: &[i16], stamp: Option<CaptureTiming>, provenance: &CaptureProvenance) {
         let count = pcm.len() / CHANNELS;
         if count == 0 {
             return;
@@ -171,6 +178,7 @@ impl History {
             start,
             end: self.received,
             stamp,
+            provenance: provenance.clone(),
             observed_ns: airbridge_core::monotonic_ns(),
         });
         let retained = &pcm[(count - keep) * CHANNELS..count * CHANNELS];
@@ -207,17 +215,27 @@ impl CaptureHandoff {
         (self.sent.len(), self.isolated.len())
     }
 
-    pub(super) fn record_sent(&mut self, samples: &[i16], stamp: Option<CaptureTiming>) {
+    pub(super) fn record_sent(
+        &mut self,
+        samples: &[i16],
+        stamp: Option<CaptureTiming>,
+        provenance: &CaptureProvenance,
+    ) {
         if !self.committed {
             self.pending_direct = None;
             self.challenge = None;
-            self.sent.push(samples, stamp);
+            self.sent.push(samples, stamp, provenance);
         }
     }
-    pub(super) fn record_isolated(&mut self, samples: &[i16], stamp: Option<CaptureTiming>) {
+    pub(super) fn record_isolated(
+        &mut self,
+        samples: &[i16],
+        stamp: Option<CaptureTiming>,
+        provenance: &CaptureProvenance,
+    ) {
         if !self.committed {
             self.pending_direct = None;
-            self.isolated.push(samples, stamp);
+            self.isolated.push(samples, stamp, provenance);
         }
     }
     // The handoff cut is relative to the last PCM accepted by the encoder.
@@ -239,7 +257,7 @@ impl CaptureHandoff {
     pub(super) fn take_suffix(
         &mut self,
         now_ns: u64,
-        emit: impl FnMut(&[i16], Option<CaptureTiming>) -> usize,
+        emit: impl FnMut(&[i16], Option<CaptureTiming>, &CaptureProvenance) -> usize,
     ) -> bool {
         if self.committed {
             return true;
@@ -319,7 +337,7 @@ impl CaptureHandoff {
     pub(super) fn timed_suffix(
         &mut self,
         now_ns: u64,
-        emit: impl FnMut(&[i16], Option<CaptureTiming>) -> usize,
+        emit: impl FnMut(&[i16], Option<CaptureTiming>, &CaptureProvenance) -> usize,
     ) -> bool {
         if self.committed {
             return true;
@@ -347,7 +365,7 @@ impl CaptureHandoff {
     fn commit(
         &mut self,
         cut: usize,
-        emit: impl FnMut(&[i16], Option<CaptureTiming>) -> usize,
+        emit: impl FnMut(&[i16], Option<CaptureTiming>, &CaptureProvenance) -> usize,
     ) -> bool {
         self.isolated.discard(cut);
         self.sent.clear();
@@ -357,7 +375,7 @@ impl CaptureHandoff {
     }
     pub(super) fn flush_pending(
         &mut self,
-        mut emit: impl FnMut(&[i16], Option<CaptureTiming>) -> usize,
+        mut emit: impl FnMut(&[i16], Option<CaptureTiming>, &CaptureProvenance) -> usize,
     ) -> bool {
         if !self.committed {
             return false;
@@ -369,13 +387,23 @@ impl CaptureHandoff {
             };
             let frames = end.min(PACKET_FRAMES);
             let count = frames * CHANNELS;
+            // A trim changes the selected range, never the acquisition or grant
+            // attached to that original native block.
+            let block = &self.isolated.blocks[0];
+            let provenance = self
+                .isolated
+                .base_frame()
+                .checked_sub(block.start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| block.provenance.slice_frames(offset, frames))
+                .unwrap_or_else(|| block.provenance.unqualified_frames(frames));
             for (out, sample) in pcm[..count]
                 .chunks_exact_mut(CHANNELS)
                 .zip(&self.isolated.samples)
             {
                 out.copy_from_slice(sample);
             }
-            let accepted = (emit(&pcm[..count], stamp).min(count) / CHANNELS) * CHANNELS;
+            let accepted = (emit(&pcm[..count], stamp, &provenance).min(count) / CHANNELS) * CHANNELS;
             self.isolated.discard(accepted / CHANNELS);
             if accepted < count {
                 break;
@@ -514,6 +542,7 @@ fn compare(a: &History, ai: usize, b: &History, bi: usize, n: usize, step: usize
 
 #[cfg(test)]
 mod tests {
+    use super::fixture_provenance as proof;
     use super::*;
     const ORIGIN: u64 = 1_000_000_000;
     fn ts(frame: usize, unc: u64) -> Option<CaptureTiming> {
@@ -540,27 +569,35 @@ mod tests {
             history.push(
                 &data[begin * CHANNELS..end * CHANNELS],
                 ts(begin, uncertainty),
+                &proof(&data[begin * CHANNELS..end * CHANNELS]),
             );
         }
-        history.push(&data[last * CHANNELS..], ts(last, uncertainty));
+        history.push(
+            &data[last * CHANNELS..],
+            ts(last, uncertainty),
+            &proof(&data[last * CHANNELS..]),
+        );
     }
     #[test]
     fn exact_novel_stereo_suffix_survives_partial_and_zero_encoder_admission() {
         let src = signal(1800);
         let direct: Vec<_> = src.iter().map(|s| s / 2).collect();
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..2400], ts(0, 2_000_000));
-        h.record_isolated(&direct[74..1618], ts(37, 2_000_000));
-        h.record_isolated(&direct[1618..3000], ts(809, 2_000_000));
+        h.record_sent(&src[..2400], ts(0, 2_000_000), &proof(&src[..2400]));
+        h.record_isolated(&direct[74..1618], ts(37, 2_000_000), &proof(&direct[74..1618]));
+        h.record_isolated(&direct[1618..3000], ts(809, 2_000_000), &proof(&direct[1618..3000]));
         let mut writes = 0;
-        assert!(h.take_suffix(ORIGIN + frame_ns(1500), |_, _| {
+        assert!(h.take_suffix(ORIGIN + frame_ns(1500), |_, _, _| {
             writes += 1;
             0
         }));
         assert_eq!(writes, 1);
         let mut novel = Vec::new();
         let mut expected = 1200;
-        while !h.flush_pending(|pcm, stamp| {
+        while !h.flush_pending(|pcm, stamp, provenance| {
+            let frames = pcm.len() / CHANNELS;
+            assert!(provenance.slice_frames(0, frames).is_some());
+            assert!(provenance.slice_frames(frames, 1).is_none());
             let count = pcm.len().min(34);
             assert!(
                 stamp
@@ -574,7 +611,7 @@ mod tests {
             count
         }) {}
         assert_eq!(novel, direct[2400..3000]);
-        assert!(h.flush_pending(|_, _| panic!("duplicate write")));
+        assert!(h.flush_pending(|_, _, _| panic!("duplicate write")));
     }
     #[test]
     fn ambiguous_periodic_audio_requires_a_distinguishing_clock() {
@@ -583,11 +620,11 @@ mod tests {
             .collect();
         for precise in [false, true] {
             let mut h = CaptureHandoff::default();
-            h.record_sent(&src[..2400], precise.then(|| ts(0, 0).unwrap()));
-            h.record_isolated(&src, precise.then(|| ts(0, 0).unwrap()));
+            h.record_sent(&src[..2400], precise.then(|| ts(0, 0).unwrap()), &proof(&src[..2400]));
+            h.record_isolated(&src, precise.then(|| ts(0, 0).unwrap()), &proof(&src));
             let mut novel = Vec::new();
             assert_eq!(
-                h.take_suffix(ORIGIN + frame_ns(1600), |pcm, _| {
+                h.take_suffix(ORIGIN + frame_ns(1600), |pcm, _, _| {
                     novel.extend_from_slice(pcm);
                     pcm.len()
                 }),
@@ -606,9 +643,9 @@ mod tests {
             .map(|i| ((i / 2 % 80) as i16 - 40) * 300)
             .collect();
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src, ts(0, 4_000_000));
-        h.record_isolated(&src, ts(0, 4_000_000));
-        assert!(!h.take_suffix(ORIGIN + frame_ns(WINDOW), |_, _| panic!("ambiguous cut")));
+        h.record_sent(&src, ts(0, 4_000_000), &proof(&src));
+        h.record_isolated(&src, ts(0, 4_000_000), &proof(&src));
+        assert!(!h.take_suffix(ORIGIN + frame_ns(WINDOW), |_, _, _| panic!("ambiguous cut")));
     }
 
     #[test]
@@ -644,13 +681,18 @@ mod tests {
             };
             for stamp in [None, Some(30_000_000)] {
                 let mut h = CaptureHandoff::default();
-                h.record_sent(&sample[..raw_end * 2], stamp.and_then(|u| ts(0, u)));
+                h.record_sent(
+                    &sample[..raw_end * 2],
+                    stamp.and_then(|u| ts(0, u)),
+                    &proof(&sample[..raw_end * 2]),
+                );
                 h.record_isolated(
                     &sample[2 * tap_start..2 * tap_end],
                     stamp.and_then(|u| ts(tap_start, u)),
+                    &proof(&sample[2 * tap_start..2 * tap_end]),
                 );
                 assert!(
-                    !h.take_suffix(ORIGIN + frame_ns(3000), |_, _| 0),
+                    !h.take_suffix(ORIGIN + frame_ns(3000), |_, _, _| 0),
                     "period {period}, uncertainty {stamp:?}"
                 );
             }
@@ -661,9 +703,9 @@ mod tests {
     fn a_quiet_tap_twenty_milliseconds_behind_cannot_own_the_output_yet() {
         let mut h = CaptureHandoff::default();
         let pcm = [0; 1920 * CHANNELS];
-        h.record_sent(&pcm, ts(960, 0));
-        h.record_isolated(&pcm, ts(0, 0));
-        assert!(!h.take_suffix(ORIGIN + frame_ns(3000), |_, _| 0));
+        h.record_sent(&pcm, ts(960, 0), &proof(&pcm));
+        h.record_isolated(&pcm, ts(0, 0), &proof(&pcm));
+        assert!(!h.take_suffix(ORIGIN + frame_ns(3000), |_, _, _| 0));
     }
 
     #[test]
@@ -678,7 +720,7 @@ mod tests {
             native_blocks(&mut h.sent, &src[..3000], 2_000_000);
             native_blocks(&mut h.isolated, &candidate, 2_000_000);
             assert_eq!(
-                h.take_suffix(ORIGIN + frame_ns(1800), |pcm, _| {
+                h.take_suffix(ORIGIN + frame_ns(1800), |pcm, _, _| {
                     assert!(pcm.iter().all(|s| *s == 0));
                     pcm.len()
                 }),
@@ -697,9 +739,9 @@ mod tests {
                 }
             }
             let mut h = CaptureHandoff::default();
-            h.record_sent(&src[..2400], ts(0, 0));
-            h.record_isolated(&may, ts(if mismatch { 0 } else { 2400 }, 0));
-            assert!(!h.take_suffix(ORIGIN + frame_ns(4000), |_, _| panic!("unsafe splice")));
+            h.record_sent(&src[..2400], ts(0, 0), &proof(&src[..2400]));
+            h.record_isolated(&may, ts(if mismatch { 0 } else { 2400 }, 0), &proof(&may));
+            assert!(!h.take_suffix(ORIGIN + frame_ns(4000), |_, _, _| panic!("unsafe splice")));
         }
     }
     #[test]
@@ -708,14 +750,22 @@ mod tests {
         let mut h = CaptureHandoff::default();
         for start in (0..1000).step_by(PACKET_FRAMES) {
             let end = (start + PACKET_FRAMES).min(1000);
-            h.record_sent(&src[2 * start..2 * end], ts(start, frame_ns(10)));
+            h.record_sent(
+                &src[2 * start..2 * end],
+                ts(start, frame_ns(10)),
+                &proof(&src[2 * start..2 * end]),
+            );
         }
         for start in (0..2000).step_by(PACKET_FRAMES) {
             let end = (start + PACKET_FRAMES).min(2000);
-            h.record_isolated(&src[2 * start..2 * end], ts(start, frame_ns(20)));
+            h.record_isolated(
+                &src[2 * start..2 * end],
+                ts(start, frame_ns(20)),
+                &proof(&src[2 * start..2 * end]),
+            );
         }
         let mut first = None;
-        assert!(h.timed_suffix(ORIGIN + frame_ns(2000), |pcm, when| {
+        assert!(h.timed_suffix(ORIGIN + frame_ns(2000), |pcm, when, _| {
             if first.is_none() {
                 first = Some((pcm[0], when.unwrap()));
             }
@@ -729,9 +779,9 @@ mod tests {
         assert_eq!(s, src[2 * first_n]);
         assert_eq!(at.time_ns, ts(first_n, 0).unwrap().time_ns);
         let mut no = CaptureHandoff::default();
-        no.record_sent(&src[..2000], None);
-        no.record_isolated(&src, ts(0, 0));
-        assert!(!no.timed_suffix(ORIGIN + frame_ns(2000), |_, _| panic!(
+        no.record_sent(&src[..2000], None, &proof(&src[..2000]));
+        no.record_isolated(&src, ts(0, 0), &proof(&src));
+        assert!(!no.timed_suffix(ORIGIN + frame_ns(2000), |_, _, _| panic!(
             "missing raw upper bound"
         )));
     }
@@ -739,17 +789,17 @@ mod tests {
     fn projected_samples_do_not_move_a_native_blocks_lower_time_bound() {
         let src = signal(600);
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..240], ts(200, 50_000));
-        h.record_isolated(&src[..240], ts(320, 50_000));
+        h.record_sent(&src[..240], ts(200, 50_000), &proof(&src[..240]));
+        h.record_isolated(&src[..240], ts(320, 50_000), &proof(&src[..240]));
         let now = ORIGIN + frame_ns(550);
         let upper = h.sent_upper(now).unwrap();
         assert!(upper > ORIGIN + frame_ns(437));
-        assert!(!h.timed_suffix(now, |_, _| panic!(
+        assert!(!h.timed_suffix(now, |_, _, _| panic!(
             "tap block has insufficient time evidence"
         )));
-        h.record_isolated(&src[240..480], ts(450, 50_000));
+        h.record_isolated(&src[240..480], ts(450, 50_000), &proof(&src[240..480]));
         let mut out = Vec::new();
-        assert!(h.timed_suffix(now, |s, _| {
+        assert!(h.timed_suffix(now, |s, _, _| {
             out.extend_from_slice(s);
             s.len()
         }));
@@ -763,11 +813,11 @@ mod tests {
         for i in 0..7 {
             let stamp = ts(i * PACKET_FRAMES, 50_000);
             if i < 6 {
-                h.record_sent(&pcm, stamp);
+                h.record_sent(&pcm, stamp, &proof(&pcm));
             }
-            h.record_isolated(&pcm, stamp);
+            h.record_isolated(&pcm, stamp, &proof(&pcm));
         }
-        assert!(!h.take_suffix(ORIGIN + frame_ns(900), |_, _| panic!(
+        assert!(!h.take_suffix(ORIGIN + frame_ns(900), |_, _, _| panic!(
             "unproven quiet cutoff"
         )));
     }
@@ -779,7 +829,7 @@ mod tests {
             time_ns: now,
             uncertainty_ns: 1_000_000,
         });
-        h.record_sent(&[42, 42], stamp);
+        h.record_sent(&[42, 42], stamp, &proof(&[42, 42]));
         h.sent.blocks.back_mut().unwrap().observed_ns = now;
         h.record_isolated(
             &[42, 42],
@@ -787,10 +837,11 @@ mod tests {
                 time_ns: now,
                 uncertainty_ns: 0,
             }),
+            &proof(&[42, 42]),
         );
         assert_eq!(h.sent_upper(now), Some(now + 1));
         assert_eq!(h.sent_upper(now + 80_000_000), Some(now + 1));
-        assert!(!h.timed_suffix(now, |_, _| panic!("replayed boundary sample")));
+        assert!(!h.timed_suffix(now, |_, _, _| panic!("replayed boundary sample")));
     }
 
     #[test]
@@ -804,6 +855,7 @@ mod tests {
                     time_ns: t,
                     uncertainty_ns: 9_000_000,
                 }),
+                provenance: CaptureProvenance::mix(6000, Vec::new()),
                 observed_ns: now,
             };
             assert_eq!(b.capture_bounds(5760, now), None);
@@ -820,23 +872,23 @@ mod tests {
             *right = -16000;
         }
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..2400], ts(0, 0));
-        h.record_isolated(&tap, ts(0, 0));
-        assert!(!h.take_suffix(ORIGIN + frame_ns(1800), |_, _| panic!("opposite plateau")));
+        h.record_sent(&src[..2400], ts(0, 0), &proof(&src[..2400]));
+        h.record_isolated(&tap, ts(0, 0), &proof(&tap));
+        assert!(!h.take_suffix(ORIGIN + frame_ns(1800), |_, _, _| panic!("opposite plateau")));
     }
     #[test]
     fn alignment_needs_an_unbroken_observed_history_and_fresh_clocks() {
         let pcm = signal(1800);
         let mut h = CaptureHandoff::default();
-        h.record_sent(&pcm[..2400], ts(0, 0));
-        h.record_isolated(&pcm[..1200], ts(0, 0));
-        h.record_isolated(&pcm[1200..1220], None);
-        h.record_isolated(&pcm[1220..], ts(610, 0));
-        assert!(!h.take_suffix(ORIGIN + frame_ns(1800), |_, _| panic!(
+        h.record_sent(&pcm[..2400], ts(0, 0), &proof(&pcm[..2400]));
+        h.record_isolated(&pcm[..1200], ts(0, 0), &proof(&pcm[..1200]));
+        h.record_isolated(&pcm[1200..1220], None, &proof(&pcm[1200..1220]));
+        h.record_isolated(&pcm[1220..], ts(610, 0), &proof(&pcm[1220..]));
+        assert!(!h.take_suffix(ORIGIN + frame_ns(1800), |_, _, _| panic!(
             "unobserved interior"
         )));
         for now in [ORIGIN - 1_000_000, ORIGIN + 500_000_000] {
-            assert!(!h.timed_suffix(now, |_, _| panic!("stale or future observation")));
+            assert!(!h.timed_suffix(now, |_, _, _| panic!("stale or future observation")));
         }
     }
     #[test]
@@ -848,7 +900,7 @@ mod tests {
         native_blocks(&mut h.sent, &sent, 0);
         native_blocks(&mut h.isolated, &tap, 0);
         let mut novel = Vec::new();
-        assert!(h.take_suffix(ORIGIN + frame_ns(1600), |pcm, _| {
+        assert!(h.take_suffix(ORIGIN + frame_ns(1600), |pcm, _, _| {
             novel.extend_from_slice(pcm);
             pcm.len()
         }));
@@ -858,16 +910,16 @@ mod tests {
     fn interrupted_raw_admission_revokes_both_histories_and_the_pending_cut() {
         let mut h = CaptureHandoff::default();
         let pcm = signal(1500);
-        h.record_sent(&pcm, ts(0, 0));
-        h.record_isolated(&pcm, ts(0, 0));
+        h.record_sent(&pcm, ts(0, 0), &proof(&pcm));
+        h.record_isolated(&pcm, ts(0, 0), &proof(&pcm));
         h.pending_direct = Some(20);
         h.reset_capture();
         assert_eq!(h.history_lengths(), (0, 0));
         assert_eq!(h.pending_direct_frames(), None);
         assert!(h.sent_upper(ORIGIN + frame_ns(2000)).is_none());
-        assert!(!h.take_suffix(ORIGIN + frame_ns(2000), |_, _| panic!("stale cut")));
-        h.record_sent(&pcm[..20], ts(2000, 0));
-        h.record_isolated(&pcm[..20], ts(2000, 0));
+        assert!(!h.take_suffix(ORIGIN + frame_ns(2000), |_, _, _| panic!("stale cut")));
+        h.record_sent(&pcm[..20], ts(2000, 0), &proof(&pcm[..20]));
+        h.record_isolated(&pcm[..20], ts(2000, 0), &proof(&pcm[..20]));
         assert_eq!(h.history_lengths(), (10, 10));
     }
 
@@ -875,12 +927,12 @@ mod tests {
     fn staging_is_bounded_and_reset_drops_replaced_programs() {
         let src = signal(10000);
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src, None);
-        h.record_isolated(&src, None);
+        h.record_sent(&src, None, &proof(&src));
+        h.record_isolated(&src, None, &proof(&src));
         assert_eq!(h.sent.len(), HISTORY);
         assert_eq!(h.isolated.len(), HISTORY);
         h.reset_isolated();
-        assert!(!h.take_suffix(ORIGIN, |_, _| panic!("removed program")));
+        assert!(!h.take_suffix(ORIGIN, |_, _, _| panic!("removed program")));
         assert_eq!(h.sent.len(), HISTORY);
     }
     #[test]
@@ -888,8 +940,12 @@ mod tests {
         let pcm = signal(HISTORY * 2);
         let mut history = History::default();
         let large = HISTORY + 19;
-        history.push(&pcm[..large * CHANNELS], ts(0, 123));
-        history.push(&pcm[large * CHANNELS..(large + 33) * CHANNELS], None);
+        history.push(&pcm[..large * CHANNELS], ts(0, 123), &proof(&pcm[..large * CHANNELS]));
+        history.push(
+            &pcm[large * CHANNELS..(large + 33) * CHANNELS],
+            None,
+            &proof(&pcm[large * CHANNELS..(large + 33) * CHANNELS]),
+        );
         assert_eq!(history.base_frame(), 52);
         assert_eq!(history.received, (HISTORY + 52) as u64);
         assert_eq!(history.sample(0), pcm[52 * CHANNELS..53 * CHANNELS]);
@@ -923,8 +979,12 @@ mod tests {
         assert_eq!(history.len(), 0);
         assert!(history.epoch > original_epoch);
         let prior_frames = history.received;
-        history.push(&pcm[..32 * CHANNELS], ts(0, 0));
-        history.push(&pcm[..4 * CHANNELS], ts(SAMPLE_RATE as usize, 0));
+        history.push(&pcm[..32 * CHANNELS], ts(0, 0), &proof(&pcm[..32 * CHANNELS]));
+        history.push(
+            &pcm[..4 * CHANNELS],
+            ts(SAMPLE_RATE as usize, 0),
+            &proof(&pcm[..4 * CHANNELS]),
+        );
         assert_eq!(history.len(), 4);
         assert_eq!(history.base_frame(), prior_frames + 32);
         assert_eq!(history.epoch, original_epoch + 2);
@@ -935,7 +995,7 @@ mod tests {
         let mut history = History::default();
         assert_eq!(history.samples.capacity(), 0);
         assert_eq!(history.blocks.capacity(), 0);
-        history.push(&[0; CHANNELS], None);
+        history.push(&[0; CHANNELS], None, &proof(&[0; CHANNELS]));
         let samples_capacity = history.samples.capacity();
         let blocks_capacity = history.blocks.capacity();
         let bytes = samples_capacity * std::mem::size_of::<[i16; CHANNELS]>()
@@ -945,6 +1005,7 @@ mod tests {
             history.push(
                 &[n as i16; CHANNELS],
                 (n % 2 == 0).then(|| ts(n, 0).unwrap()),
+                &proof(&[n as i16; CHANNELS]),
             );
         }
         assert_eq!(history.base_frame(), MAX_BLOCKS as u64);
@@ -955,7 +1016,7 @@ mod tests {
         // Returning to normal capture cadence restores the entire audio window.
         let pcm = [14; PACKET_FRAMES * CHANNELS];
         for _ in 0..HISTORY / PACKET_FRAMES {
-            history.push(&pcm, None);
+            history.push(&pcm, None, &proof(&pcm));
         }
         assert_eq!(history.len(), HISTORY);
         assert_eq!(history.blocks.len(), HISTORY / PACKET_FRAMES);
