@@ -868,7 +868,8 @@ fn obsolete_busy_callback_cannot_invalidate_successor_device_or_conflict_counter
     std::thread::scope(|scope| {
         let session = &session;
         let late = scope.spawn(move || {
-            crate::tests::primary_return_blackout::on_before_playback_conflict(move |_| {
+            use crate::tests::primary_return_blackout::{on_playback_conflict, ConflictStage};
+            on_playback_conflict(ConflictStage::Busy, move |_| {
                 entered.send(()).unwrap();
                 leave.recv_timeout(timeout).unwrap();
             });
@@ -888,4 +889,28 @@ fn obsolete_busy_callback_cannot_invalidate_successor_device_or_conflict_counter
         assert_eq!(s.playout.device_generation(), device);
         assert_eq!(s.audio_evidence.render_callback_conflict_frames.load(Ordering::Acquire), conflicts);
     });
+}
+
+#[test]
+fn live_busy_callback_holds_the_transition_fence_through_its_mutations() {
+    use crate::tests::primary_return_blackout::{on_playback_conflict, ConflictStage};
+
+    let (session, _remote, _rx, _peer, _base) = bound();
+    session.enable_same_socket_continuation();
+    let s = &session.inner;
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    let _incumbent = crate::CallbackGuard::acquire_playback(s).unwrap();
+    let witnessed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let callback = witnessed.clone();
+    on_playback_conflict(ConflictStage::Scoped, move |s| {
+        assert!(s.playback_owner.try_conflict().is_none());
+        callback.set(true);
+    });
+    let generation = s.playout.device_generation();
+    let before = s.audio_evidence.render_callback_conflict_frames.load(Ordering::Acquire);
+    assert_eq!(session.pull_playback(&mut [1; 192 * CHANNELS]), 0);
+    assert!(witnessed.get(), "same-route conflict must reach its guarded mutation");
+    assert_ne!(s.playout.device_generation(), generation);
+    assert_eq!(s.audio_evidence.render_callback_conflict_frames.load(Ordering::Acquire) - before, 192);
 }

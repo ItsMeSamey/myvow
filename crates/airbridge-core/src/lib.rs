@@ -1764,7 +1764,9 @@ impl Session {
             Err(blocked) => {
                 samples.fill(0);
                 #[cfg(test)]
-                tests::primary_return_blackout::before_playback_conflict(s);
+                tests::primary_return_blackout::playback_conflict(
+                    tests::primary_return_blackout::ConflictStage::Busy, s,
+                );
                 // A rejected callback never takes a blocking lock. Only a
                 // conflicting callback and an output reset share this fence.
                 let _conflict = if owned {
@@ -1779,6 +1781,10 @@ impl Session {
                 {
                     return None;
                 }
+                #[cfg(test)]
+                tests::primary_return_blackout::playback_conflict(
+                    tests::primary_return_blackout::ConflictStage::Scoped, s,
+                );
                 let live = s.playback_live();
                 if samples.len() >= CHANNELS {
                     s.invalidate_standby();

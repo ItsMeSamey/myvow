@@ -60,17 +60,27 @@ pub(crate) fn with_evidence_time<T>(evidence: EvidenceTime, f: impl FnOnce() -> 
     f()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ConflictStage {
+    Busy,
+    Scoped,
+}
+
 thread_local! {
-    static BEFORE_PLAYBACK_CONFLICT: RefCell<Option<Box<dyn FnOnce(&Shared)>>> = const { RefCell::new(None) };
+    static PLAYBACK_CONFLICT: RefCell<Option<(ConflictStage, Box<dyn FnOnce(&Shared)>)>> =
+        const { RefCell::new(None) };
 }
 
-pub(crate) fn on_before_playback_conflict(f: impl FnOnce(&Shared) + 'static) {
-    BEFORE_PLAYBACK_CONFLICT.with(|slot| assert!(slot.borrow_mut().replace(Box::new(f)).is_none()));
+pub(crate) fn on_playback_conflict(stage: ConflictStage, f: impl FnOnce(&Shared) + 'static) {
+    PLAYBACK_CONFLICT.with(|slot| assert!(slot.borrow_mut().replace((stage, Box::new(f))).is_none()));
 }
 
-pub(crate) fn before_playback_conflict(s: &Shared) {
-    let hook = BEFORE_PLAYBACK_CONFLICT.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook { hook(s); }
+pub(crate) fn playback_conflict(stage: ConflictStage, s: &Shared) {
+    let hook = PLAYBACK_CONFLICT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.take_if(|(expected, _)| *expected == stage)
+    });
+    if let Some((_, hook)) = hook { hook(s); }
 }
 
 pub(crate) fn control_time() -> Option<Instant> {
