@@ -1762,6 +1762,10 @@ impl Playout {
                 .all(|channel| sustained_endpoint(&real[real.len() - ENDPOINT_HISTORY..], channel));
         let fade_tail =
             underflow && !hold_endpoint && !output[..delivered].ends_with(&[0; 2 * CHANNELS]);
+        #[cfg(test)]
+        crate::tests::primary_return_blackout::observed_playback_smoothing(
+            usize::from(blend_head)..(delivered / CHANNELS).saturating_sub(usize::from(fade_tail)),
+        );
         if fade_tail {
             for (index, frame) in output[delivered - smoothing..delivered]
                 .as_chunks_mut::<CHANNELS>()

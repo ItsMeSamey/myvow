@@ -105,6 +105,7 @@ struct WatchedRead {
     extra_loads: std::collections::BTreeSet<usize>,
     cached_loads: std::collections::BTreeSet<usize>,
     path: PlaybackReadPath,
+    source_frames: std::ops::Range<usize>,
 }
 
 thread_local! {
@@ -115,6 +116,14 @@ pub(crate) fn observed_playback_path(path: PlaybackReadPath) {
     WATCHED_READ.with(|slot| {
         if let Some(read) = slot.borrow_mut().as_mut() {
             read.path = path;
+        }
+    });
+}
+
+pub(crate) fn observed_playback_smoothing(source_frames: std::ops::Range<usize>) {
+    WATCHED_READ.with(|slot| {
+        if let Some(read) = slot.borrow_mut().as_mut() {
+            read.source_frames = source_frames;
         }
     });
 }
@@ -149,7 +158,7 @@ fn watch_playback<T>(
         assert!(slot.borrow_mut().replace(WatchedRead {
             ring, ranges, nominal_end: ring.nominal_write_cursor(),
             nominal_loads: Default::default(), overlay_loads: Default::default(), extra_loads: Default::default(), cached_loads: Default::default(),
-            path: PlaybackReadPath::NoRender,
+            path: PlaybackReadPath::NoRender, source_frames: 0..0,
         }).is_none());
     });
     let output = f();
@@ -893,32 +902,36 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 let route = r.playout.recovery_epoch();
                 let binding = r.audio_evidence.link_generation.load(Ordering::Acquire);
                 let mut tentative = Vec::new();
-                let mut pull = || rx.consume_playback_supported::<true, _>(
+                let pull = || rx.consume_playback_supported::<true, _>(
                     &mut pcm, true, entry,
                     |start, written, frame, _| tentative.push((frame, start..start + written)),
                     |rendered, observed| (rendered.samples, rendered.dropped_frames, observed),
                 ).unwrap_or_default();
                 let ranges = custody.borrow().watched_ranges.clone();
-                let ((supplied, dropped, callback_accepted), watched) = if ranges.is_empty() {
-                    (pull(), None)
-                } else {
-                    let (result, watched) = watch_playback(&r.playback, ranges, pull);
-                    (result, Some(watched))
-                };
+                let ((supplied, dropped, callback_accepted), observed) =
+                    watch_playback(&r.playback, ranges, pull);
                 let callback_accepted = callback_accepted
                     && r.playout.recovery_epoch() == route
                     && r.audio_evidence.link_generation.load(Ordering::Acquire) == binding;
                 let mut custody = custody.borrow_mut();
                 let exact_support = if callback_accepted {
-                    tentative.into_iter().filter_map(|(frame, range)| {
-                        let count = supplied.saturating_sub(frame * CHANNELS).min(range.len());
-                        (count != 0).then(|| range.start..range.start + count)
+                    let surviving = observed.source_frames.start * CHANNELS
+                        ..(observed.source_frames.end * CHANNELS).min(supplied);
+                    tentative.into_iter().filter_map(|(frame, source)| {
+                        // The unity-rate hook maps a whole direct-copy span;
+                        // fractional taps map just one output frame each.
+                        let output_start = frame * CHANNELS;
+                        let start = output_start.max(surviving.start);
+                        let end = (output_start + source.len()).min(surviving.end);
+                        (start < end).then(|| {
+                            source.start + (start - output_start)..source.start + (end - output_start)
+                        })
                     }).collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
                 custody.rendered.extend(exact_support.iter().cloned().map(|range| (tick, range)));
-                if let Some(observed) = watched {
+                if !observed.ranges.is_empty() {
                     custody.watched_reads.push(WatchedCallback {
                         at: tick, read_before, read_after: r.playback.read_cursor(),
                         write_before, floor, route, binding, supplied, dropped, exact_support,
@@ -1157,10 +1170,10 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                         continue;
                     }
                     eprintln!(
-                        "retained callback read at_ms={} rx_generation={} route={} read={}..{} write={} floor={} supplied_scalars={} trim_frames={} callback_accepted={} path={:?} exact_supported_scalars={} nominal_loads={} overlay_loads={} extra_loads={} cached_loads={}",
+                        "retained callback read at_ms={} rx_generation={} route={} read={}..{} write={} floor={} supplied_scalars={} trim_frames={} callback_accepted={} path={:?} source_frames={:?} exact_supported_scalars={} nominal_loads={} overlay_loads={} extra_loads={} cached_loads={}",
                         callback.at, callback.binding, callback.route, callback.read_before,
                         callback.read_after, callback.write_before, callback.floor, callback.supplied,
-                        callback.dropped, callback.callback_accepted, observed.path, exact_support,
+                        callback.dropped, callback.callback_accepted, observed.path, observed.source_frames, exact_support,
                         nominal_loads, overlay_loads, extra_loads, cached_loads,
                     );
                 }
