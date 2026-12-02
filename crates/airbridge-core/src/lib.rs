@@ -2366,20 +2366,36 @@ impl Shared {
             // try_lock and retains uninterrupted admission on a same-peer rebind.
             let different = address.current != peer;
             let mut writer = (different || recovering).then(|| self.capture_writing.lock().unwrap());
-            if continuation.is_some_and(|episode| {
-                episode.expired(return_probe::now()) || self.stopped.load(Ordering::Acquire)
-                    || self.return_scope(episode.scope.generation, self.capture_source.load(Ordering::Acquire)) != episode.scope
-            }) {
-                return false;
+            let preserve_capture = if let Some(episode) = continuation {
+                let now = return_probe::now();
+                let scope = self.return_scope(
+                    episode.scope.generation,
+                    self.capture_source.load(Ordering::Acquire),
+                );
+                if episode.expired(now) || self.stopped.load(Ordering::Acquire) || scope != episode.scope {
+                    return false;
+                }
+                !different && recovering && scope == episode.original_scope
+                    && !self.capture_expired.load(Ordering::Acquire)
+                    && self.return_path.permits_capture(scope, || now)
+            } else {
+                false
+            };
+            // Only unread PCM still owned by the live incumbent can cross
+            // this commit. The old sender's already dequeued unit still has
+            // to pass its existing generation check.
+            if !preserve_capture {
+                reader.clear(&self.capture);
             }
-            reader.clear(&self.capture);
             if let Some(state) = writer.as_mut() {
                 self.connected.store(false, Ordering::Release);
-                let retired = self.capture.len();
-                self.capture.discard(usize::MAX);
-                **state = CaptureWriteState::default();
-                self.capture_expired.store(false, Ordering::Release);
-                self.dropped_capture.fetch_add((retired / CHANNELS) as u64, Ordering::Relaxed);
+                if !preserve_capture {
+                    let retired = self.capture.len();
+                    self.capture.discard(usize::MAX);
+                    **state = CaptureWriteState::default();
+                    self.capture_expired.store(false, Ordering::Release);
+                    self.dropped_capture.fetch_add((retired / CHANNELS) as u64, Ordering::Relaxed);
+                }
                 if different {
                     self.capture_source.fetch_add(1, Ordering::Release);
                 }
@@ -3264,6 +3280,10 @@ fn transmit_with_clock_guarded(
                     )
                 });
                 if sent {
+                    #[cfg(test)]
+                    tests::primary_return_blackout::custody_primary_handoff(
+                        id.sequence, start, captured, !flushing && layout.is_none(),
+                    );
                     let sent_at = clock();
                     last_primary = Some(sent_at);
                     let sent_encoding = Some(SentEncoding {
@@ -4053,6 +4073,8 @@ impl Receiver {
                     route_epoch, pcm, recovery, state, |_start, _written| {
                         #[cfg(feature = "receive-burst-diagnostics")]
                         publish_source(route_epoch, _start, _written, pcm.len(), _source);
+                        #[cfg(all(test, feature = "receive-burst-diagnostics"))]
+                        tests::primary_return_blackout::custody_publish(s, _start, _written, _source);
                     },
                 );
                 (written == pcm.len()).then_some(route_epoch)
@@ -4083,6 +4105,8 @@ impl Receiver {
                     |cursor, written| {
                         #[cfg(feature = "receive-burst-diagnostics")]
                         publish_source(route_epoch, cursor, written, pcm.len(), _source);
+                        #[cfg(all(test, feature = "receive-burst-diagnostics"))]
+                        tests::primary_return_blackout::custody_publish(s, cursor, written, _source);
                         let _accepted = s.latency.playback.store_decoded(
                             cursor,
                             written,

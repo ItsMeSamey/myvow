@@ -402,6 +402,54 @@ fn same_socket_proof_cannot_publish_on_a_replaced_scope_or_at_the_commit_limit()
 }
 
 #[test]
+fn same_socket_commit_retires_queued_pcm_on_revocation_or_queue_expiry() {
+    for revoked in [true, false] {
+        let (session, _remote, mut rx, peer, base) = bound();
+        let s = &session.inner;
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let scope = continue_on_socket(&mut rx, &session, base, true);
+        let pcm = [100; codec::FRAME_SAMPLES];
+        with_control_clock(t(4051).active, || assert_eq!(session.push_capture(&pcm), pcm.len()));
+        let dropped = s.dropped_capture.load(Ordering::Acquire);
+        if revoked {
+            session.revoke_capture_handoff();
+        } else {
+            s.capture_expired.store(true, Ordering::Release);
+        }
+        with_control_clock(t(4052).active, || {
+            rx.connect(s, peer, rx.latest_bound_counter + 1, || {});
+        });
+        assert_ne!(rx.returns.generation, scope.generation);
+        assert_eq!(s.capture.read_position(), s.capture.write_position());
+        assert_eq!(s.dropped_capture.load(Ordering::Acquire) - dropped, (pcm.len() / CHANNELS) as u64);
+        if revoked {
+            with_control_clock(t(4053).active, || assert_eq!(session.push_capture(&pcm), 0));
+        }
+    }
+}
+
+#[test]
+fn same_socket_commit_at_the_grant_cutoff_cannot_give_queued_pcm_to_a_new_generation() {
+    let (session, _remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    let scope = continue_on_socket(&mut rx, &session, base, true);
+    s.return_path.primary(scope, t(7349));
+    let pcm = [100; codec::FRAME_SAMPLES];
+    with_control_clock(t(7349).active, || {
+        assert_eq!(session.push_capture(&pcm), pcm.len());
+    });
+    with_control_clock(t(7350).active, || {
+        rx.connect(s, peer, rx.latest_bound_counter + 1, || panic!("expired grant cannot rebind"));
+        assert_eq!(session.push_capture(&pcm), 0);
+    });
+    assert_eq!(rx.returns.generation, scope.generation);
+    rx.return_tick_with(s, t(7350), || t(7350));
+    assert!(session.stats().peer.is_none());
+    assert_eq!(s.capture.read_position(), s.capture.write_position());
+}
+
+#[test]
 fn local_capture_revocation_and_authenticated_goodbye_fence_the_incumbent() {
     for action in ["send off", "permission stop", "source replacement", "goodbye", "disconnect"] {
         let (session, remote, mut rx, peer, base) = bound();

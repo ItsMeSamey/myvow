@@ -21,6 +21,7 @@ struct Hooks {
     endpoints: Vec<Arc<Shared>>,
     sent: Vec<(usize, Kind, Vec<u8>)>,
     wake: bool,
+    custody: Option<std::rc::Rc<RefCell<Custody>>>,
 }
 thread_local! {
     static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
@@ -28,6 +29,93 @@ thread_local! {
 
 pub(crate) fn control_time() -> Option<Instant> {
     HOOKS.with(|slot| slot.borrow().as_ref()?.at)
+}
+
+// The fixture pairs exact synthetic input ranges with authenticated primary
+// nonces, native output publications, and the callback's real FIFO support.
+#[derive(Default)]
+struct Custody {
+    captured: Vec<std::ops::Range<u64>>,
+    sent: Vec<PrimaryCustody>,
+    admitted: Vec<(u64, u64)>,
+    decoded: Vec<(u64, std::ops::Range<usize>)>,
+    rendered: Vec<(u64, std::ops::Range<usize>)>,
+    host: Option<CommitCustody>,
+    join: Option<CommitCustody>,
+    reorder: Option<(u64, u64)>,
+}
+
+struct PrimaryCustody {
+    sequence: u64,
+    nonce: u64,
+    input: std::ops::Range<u64>,
+    generation: u64,
+}
+
+struct CommitCustody {
+    at: u64,
+    nonce: u64,
+    capture: std::ops::Range<u64>,
+    capture_after: u64,
+    dropped_capture: u64,
+    playback: std::ops::Range<usize>,
+    new_floor: usize,
+    old_generation: u64,
+    new_generation: u64,
+}
+
+fn custody() -> Option<std::rc::Rc<RefCell<Custody>>> {
+    HOOKS.with(|slot| slot.borrow().as_ref()?.custody.clone())
+}
+
+pub(crate) fn custody_primary_handoff(sequence: u64, start: usize, captured: usize, whole: bool) {
+    let Some(custody) = custody() else { return; };
+    let custody = custody.borrow();
+    let primary = custody.sent.last().expect("the relay must have witnessed this handoff");
+    assert!(whole, "capture custody requires a full native block without flush or padding");
+    assert_eq!(captured, codec::FRAME_SAMPLES);
+    assert_eq!(primary.sequence, sequence);
+    assert_eq!(primary.input, start as u64..(start + captured) as u64);
+}
+
+#[cfg(feature = "receive-burst-diagnostics")]
+pub(crate) fn custody_observing() -> bool {
+    HOOKS.with(|slot| slot.borrow().as_ref().is_some_and(|hooks| hooks.custody.is_some()))
+}
+
+#[cfg(feature = "receive-burst-diagnostics")]
+pub(crate) fn custody_publish(s: &Shared, cursor: usize, written: usize, source: Option<codec::DecodedSource>) {
+    let Some(source) = source.filter(|source| source.arrival == 1 && source.decision == 1) else {
+        return;
+    };
+    if written != codec::FRAME_SAMPLES {
+        return;
+    }
+    HOOKS.with(|slot| {
+        let slot = slot.borrow();
+        let Some(hooks) = slot.as_ref() else { return; };
+        if hooks.endpoints.get(1).is_some_and(|host| std::ptr::eq(host.as_ref(), s)) {
+            if let Some(custody) = &hooks.custody {
+                custody.borrow_mut().decoded.push((source.sequence, cursor..cursor + written));
+            }
+        }
+    });
+}
+
+fn primary_sequence(kind: Kind, body: &[u8]) -> Option<u64> {
+    let audio = match kind {
+        Kind::Lc3Audio => body,
+        Kind::AfterSilence => silence_run::FollowingAudio::read(body)?.audio,
+        #[cfg(feature = "audio-latency")]
+        Kind::TaggedLc3 => &body[latency::TAG_BYTES..],
+        _ => return None,
+    };
+    let word = u32::from_le_bytes(audio.get(..4)?.try_into().ok()?);
+    Some(u64::from(word & codec::SEQUENCE_MASK))
+}
+
+fn sealed_nonce(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[24..32].try_into().unwrap())
 }
 
 pub(crate) fn reverse_handoff(s: &Shared, kind: Kind, packet: &[u8]) -> Option<io::Result<usize>> {
@@ -220,6 +308,14 @@ enum Network {
     SilentForward,
     ControlOnly,
     SameSocketContinuation,
+    SameSocketReauthentication { reordered: bool },
+    SameSocketPong,
+}
+
+impl Network {
+    fn observes_custody(self) -> bool {
+        matches!(self, Self::SameSocketReauthentication { .. } | Self::SameSocketPong)
+    }
 }
 
 struct Trace {
@@ -238,6 +334,7 @@ struct Trace {
     rtt_exposed: Vec<u64>,
     recovery_hellos: Vec<u64>,
     recovery_primaries: Vec<u64>,
+    custody: Option<Custody>,
 }
 
 fn deliver(
@@ -250,11 +347,21 @@ fn deliver(
     let at = origin + Duration::from_millis(packet.at);
     let frame = s.wire.open(&mut packet.bytes).unwrap();
     assert_eq!(frame.kind, packet.kind);
+    let source = custody().and_then(|_| primary_sequence(frame.kind, frame.payload));
+    let nonce = frame.nonce_sequence;
+    let received = s.received.load(Ordering::Relaxed);
     let echo = matches!(frame.kind, Kind::Ping | Kind::Pong)
         .then(|| frame.payload[..8].try_into().unwrap());
     at_time(at, || {
         receiver.handle_received(s, peer, frame, EvidenceTime::model(at), Some(at))
     });
+    if let Some(sequence) = source {
+        let host = HOOKS.with(|slot| slot.borrow().as_ref().unwrap().endpoints
+            .get(1).is_some_and(|host| std::ptr::eq(host.as_ref(), s)));
+        if host && s.received.load(Ordering::Relaxed) > received {
+            custody().unwrap().borrow_mut().admitted.push((sequence, nonce));
+        }
+    }
     echo
 }
 
@@ -275,6 +382,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     })
     .unwrap();
     tx.shutdown();
+    let custody_trace = network.observes_custody().then(|| std::rc::Rc::new(RefCell::new(Custody::default())));
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -288,6 +396,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
             .borrow_mut()
             .replace(Hooks {
                 endpoints: vec![tx.inner.clone(), rx.inner.clone()],
+                custody: custody_trace.clone(),
                 ..Hooks::default()
             })
             .is_none())
@@ -298,7 +407,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     if legacy {
         s.return_path.legacy();
     }
-    if matches!(network, Network::SameSocketContinuation) {
+    if matches!(network, Network::SameSocketContinuation) || network.observes_custody() {
         tx.enable_same_socket_continuation();
     }
     let origin = Instant::now();
@@ -331,17 +440,26 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         rtt_exposed: Vec::new(),
         recovery_hellos: Vec::new(),
         recovery_primaries: Vec::new(),
+        custody: None,
     };
     let queues = RefCell::new([VecDeque::<Sealed>::new(), VecDeque::<Sealed>::new()]);
     let now = Cell::new(Duration::ZERO);
     let time = |ms| origin + Duration::from_millis(ms);
     let recovery_hellos = RefCell::new(Vec::new());
     let recovery_primaries = RefCell::new(Vec::new());
+    const REAUTH_RELEASE: u64 = 5_500;
+    let held_original = RefCell::new(None::<Sealed>);
+    let held_once = Cell::new(false);
     let admit = |side: usize, at: u64, kind: Kind, bytes| {
         let blackout = at >= GAP_START && (!matches!(network, Network::ReverseGap) || at < GAP_END);
         let terminal_control =
             side == 1 && kind == Kind::MediaAck && matches!(network, Network::ControlOnly);
-        if terminal_control
+        let reauth_control = side == 1 && at >= REAUTH_RELEASE
+            && matches!(network, Network::SameSocketReauthentication { .. })
+            && matches!(kind, Kind::Challenge | Kind::Established);
+        let pong_control = side == 1 && at >= REAUTH_RELEASE
+            && matches!(network, Network::SameSocketPong) && kind == Kind::Pong;
+        if terminal_control || reauth_control || pong_control
             || !(blackout && (side == 1 || matches!(network, Network::BothDirections)))
         {
             queues.borrow_mut()[side].push_back(Sealed {
@@ -364,7 +482,27 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 _ => {}
             }
         }
-        admit(0, elapsed as u64, kind, seal(s, kind, body));
+        let bytes = seal(s, kind, body);
+        if let Some(sequence) = custody_trace.as_ref().and_then(|_| primary_sequence(kind, body)) {
+            let nonce = sealed_nonce(&bytes);
+            let input_end = s.capture.read_position();
+            let mut custody = custody_trace.as_ref().unwrap().borrow_mut();
+            custody.sent.push(PrimaryCustody {
+                sequence,
+                nonce,
+                input: input_end - codec::FRAME_SAMPLES as u64..input_end,
+                generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
+            });
+            if matches!(network, Network::SameSocketReauthentication { reordered: true })
+                && elapsed >= u128::from(REAUTH_RELEASE) && custody.host.is_none()
+                && !held_once.replace(true)
+            {
+                *held_original.borrow_mut() = Some(Sealed { at: elapsed as u64, kind, bytes });
+                custody.reorder = Some((sequence, nonce));
+                return true;
+            }
+        }
+        admit(0, elapsed as u64, kind, bytes);
         true
     };
     let mut stale_pong = None;
@@ -373,7 +511,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     let last_pre_gap_receipt = Cell::new(None::<u64>);
     let final_command_receipt = Cell::new(None::<u64>);
     let mut applied_commands = 0;
-    let end_tick = if matches!(network, Network::ControlOnly | Network::SameSocketContinuation) {
+    let end_tick = if network.observes_custody() || matches!(network, Network::ControlOnly | Network::SameSocketContinuation) {
         8_600
     } else {
         FINISH
@@ -387,6 +525,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
             last_pre_gap_receipt.get().map(|at| at + 4_050)
         }
         Network::SameSocketContinuation => last_pre_gap_receipt.get().map(|at| at + 7_350),
+        Network::SameSocketReauthentication { .. } | Network::SameSocketPong => None,
         Network::ControlOnly => final_command_receipt.get().map(|at| at + 3_000),
     };
     let mut step = |tick| {
@@ -422,6 +561,38 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 if side == 1 && tick < GAP_START && kind == Kind::Pong {
                     stale_pong = Some(packet.bytes.clone());
                 }
+                let commit = custody_trace.as_ref().and_then(|custody| {
+                    let endpoint = match (side, kind) {
+                        (0, Kind::Confirm) => r,
+                        (1, Kind::Established | Kind::Pong)
+                            if tick >= REAUTH_RELEASE && custody.borrow().join.is_none() =>
+                        {
+                            // Make unread program PCM nonvacuous at the Join
+                            // commit. It belongs to the already-active source.
+                            let pcm = capture(tick);
+                            at_time(at, || {
+                                let written = tx.push_capture_with::<CHANNELS>(&pcm, || at, |start, written| {
+                                    custody.borrow_mut().captured.push(start as u64..(start + written) as u64);
+                                });
+                                assert_eq!(written, pcm.len());
+                            });
+                            s
+                        }
+                        _ => return None,
+                    };
+                    let floor = endpoint.playback_floor.load(Ordering::Acquire);
+                    Some((endpoint, CommitCustody {
+                        at: tick,
+                        nonce: sealed_nonce(&packet.bytes),
+                        capture: endpoint.capture.read_position()..endpoint.capture.write_position(),
+                        capture_after: endpoint.capture.read_position(),
+                        dropped_capture: endpoint.dropped_capture.load(Ordering::Acquire),
+                        playback: endpoint.playback.read_cursor().max(floor)..endpoint.playback.write_cursor(),
+                        new_floor: floor,
+                        old_generation: endpoint.audio_evidence.link_generation.load(Ordering::Acquire),
+                        new_generation: 0,
+                    }))
+                });
                 let echoed = if side == 0 {
                     deliver(&mut forward, r, tx.local_addr(), origin, packet)
                 } else {
@@ -436,6 +607,22 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                     }
                     echoed
                 };
+                if let Some((endpoint, mut commit)) = commit {
+                    commit.capture_after = endpoint.capture.read_position();
+                    commit.dropped_capture = endpoint.dropped_capture.load(Ordering::Acquire) - commit.dropped_capture;
+                    commit.new_floor = endpoint.playback_floor.load(Ordering::Acquire);
+                    commit.new_generation = endpoint.audio_evidence.link_generation.load(Ordering::Acquire);
+                    let custody = custody_trace.as_ref().unwrap();
+                    if side == 0 {
+                        assert!(custody.borrow_mut().host.replace(commit).is_none());
+                        if let Some(mut delayed) = held_original.borrow_mut().take() {
+                            delayed.at = tick;
+                            deliver(&mut forward, r, tx.local_addr(), origin, delayed);
+                        }
+                    } else {
+                        assert!(custody.borrow_mut().join.replace(commit).is_none());
+                    }
+                }
                 if let Some(echo) = echoed {
                     if side == 0 && kind == Kind::Ping {
                         trace.pings.push((tick, echo));
@@ -497,7 +684,17 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         }
         if tick % 4 == 1 {
             let mut pcm = [0; CALLBACK_FRAMES * CHANNELS];
-            let supplied = rx.pull_playback(&mut pcm);
+            let observe = (REAUTH_RELEASE - 300..REAUTH_RELEASE + 1_100).contains(&tick);
+            let supplied = if let Some(custody) = custody_trace.as_ref().filter(|_| observe) {
+                let entry = r.playback.demand_callback_entry(CALLBACK_FRAMES);
+                rx.consume_playback_supported::<true, _>(
+                    &mut pcm, true, entry,
+                    |start, written, _, _| custody.borrow_mut().rendered.push((tick, start..start + written)),
+                    |rendered, _| rendered.samples,
+                ).unwrap_or_default()
+            } else {
+                rx.pull_playback(&mut pcm)
+            };
             trace.callbacks.push(Callback {
                 at: tick,
                 supplied,
@@ -523,8 +720,11 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         let same_peer = reverse.peer == peer_at_start && stats.peer == Some(rx.local_addr());
         let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let cutoff = expected_cutoff();
+        let expected_generation = custody_trace.as_ref().and_then(|custody| {
+            custody.borrow().join.as_ref().map(|commit| commit.new_generation)
+        }).unwrap_or(tx_generation);
         if cutoff.is_none_or(|end| tick < end) {
-            assert!(same_peer && generation == tx_generation,
+            assert!(same_peer && generation == expected_generation,
                 "early binding change: codec={codec:?} network={network:?} legacy={legacy} tick={tick} cutoff={cutoff:?} peer={:?} generation={generation}/{tx_generation}",
                 stats.peer);
         } else if cutoff == Some(tick) {
@@ -564,7 +764,11 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         let before_peer = tx.stats().peer;
         let connected = s.connected.load(Ordering::Acquire);
         let accepted = at_time(origin + now.get(), || {
-            tx.push_capture_with::<CHANNELS>(&pcm, || origin + now.get(), |_, _| {})
+            tx.push_capture_with::<CHANNELS>(&pcm, || origin + now.get(), |start, written| {
+                if let Some(custody) = &custody_trace {
+                    custody.borrow_mut().captured.push(start as u64..(start + written) as u64);
+                }
+            })
         });
         let context = || {
             format!(
@@ -638,7 +842,116 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     trace.last_pre_gap_receipt = last_pre_gap_receipt.get();
     trace.recovery_hellos = recovery_hellos.into_inner();
     trace.recovery_primaries = recovery_primaries.into_inner();
+    trace.custody = custody_trace.as_ref().map(|custody| std::mem::take(&mut *custody.borrow_mut()));
     trace
+}
+
+#[cfg(feature = "receive-burst-diagnostics")]
+#[test]
+fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_playout_reset() {
+    use std::collections::BTreeSet;
+
+    for codec in [SendCodec::Lc3, SendCodec::Opus] {
+        for network in [
+            Network::SameSocketPong,
+            Network::SameSocketReauthentication { reordered: false },
+            Network::SameSocketReauthentication { reordered: true },
+        ] {
+            let trace = run(codec, false, network);
+            assert_eq!(trace.actual_codec, Some(codec));
+            let custody = trace.custody.as_ref().unwrap();
+            let join = custody.join.as_ref().unwrap();
+            assert!(join.at < trace.last_pre_gap_receipt.unwrap() + 7_350);
+            assert!(!join.capture.is_empty());
+            assert_eq!(join.capture_after, join.capture.start);
+            assert_eq!(join.dropped_capture, 0);
+            let source_samples = codec::FRAME_SAMPLES as u64;
+            let rendered: BTreeSet<_> = custody.rendered.iter()
+                .flat_map(|(_, range)| range.clone()).collect();
+            let mut input_at = join.capture.start;
+            assert!(custody.captured.iter().any(|range| range.start == join.capture.start));
+            for primary in custody.sent.iter().filter(|primary| join.capture.contains(&primary.input.start)) {
+                assert_eq!(primary.generation, join.new_generation);
+                assert_eq!(primary.input, input_at..input_at + source_samples);
+                assert_eq!(custody.admitted.iter().filter(|entry| **entry == (primary.sequence, primary.nonce)).count(), 1);
+                let output: Vec<_> = custody.decoded.iter()
+                    .filter(|entry| entry.0 == primary.sequence)
+                    .collect();
+                assert_eq!(output.len(), 1, "retained original must have one native publication");
+                assert!(output[0].1.clone().any(|sample| rendered.contains(&sample)),
+                    "retained source did not reach the callback");
+                input_at = primary.input.end;
+            }
+            assert!(input_at >= join.capture.end, "unread capture did not acquire forward custody");
+            // The scope contains actual originals on both sides of the
+            // reauthentication, in addition to the deliberately queued unit.
+            assert!(custody.sent.iter().any(|primary| primary.input.end == join.capture.start));
+            assert!(custody.sent.iter().any(|primary| primary.input.start >= join.capture.end));
+
+            let window = join.capture.start.saturating_sub(8 * source_samples)
+                ..join.capture.end + 8 * source_samples;
+            for input in custody.captured.iter().filter(|input| window.contains(&input.start)) {
+                let primary: Vec<_> = custody.sent.iter().filter(|primary| primary.input == *input).collect();
+                assert!(primary.len() <= 1, "capture range was issued twice");
+                let (sequence, nonce, admitted, decoded, supported) = primary.first().map_or(
+                    (None, None, 0, 0, 0),
+                    |primary| {
+                        let admitted = custody.admitted.iter()
+                            .filter(|entry| **entry == (primary.sequence, primary.nonce)).count();
+                        let publications: Vec<_> = custody.decoded.iter()
+                            .filter(|entry| entry.0 == primary.sequence).collect();
+                        let supported: usize = publications.iter().map(|entry| {
+                            entry.1.clone().filter(|sample| rendered.contains(sample)).count()
+                        }).sum();
+                        (Some(primary.sequence), Some(primary.nonce), admitted, publications.len(), supported)
+                    },
+                );
+                eprintln!(
+                    "same-socket source codec={codec:?} network={network:?} input={input:?} sequence={sequence:?} nonce={nonce:?} admitted={admitted} native_publications={decoded} rendered_source_scalars={supported}"
+                );
+            }
+
+            if let Some(host) = &custody.host {
+                assert_ne!(join.old_generation, join.new_generation);
+                assert_ne!(host.old_generation, host.new_generation);
+                assert!(host.at < join.at);
+                assert!(host.playback.start < host.new_floor);
+                assert_eq!(host.new_floor, host.playback.end);
+                assert!(custody.decoded.iter().any(|(_, range)| {
+                    range.start < host.new_floor && range.end > host.playback.start
+                }), "host reset must cross actual queued native PCM");
+                let retired = host.playback.start..host.new_floor;
+                assert!(custody.rendered.iter().filter(|(at, _)| *at >= host.at)
+                    .all(|(_, range)| range.end <= retired.start || range.start >= retired.end),
+                    "the retired host PCM must not appear in a later callback");
+                if let Some((sequence, nonce)) = custody.reorder {
+                    assert!(nonce < host.nonce);
+                    assert!(!custody.admitted.contains(&(sequence, nonce)));
+                }
+                assert_eq!(custody.reorder.is_some(), matches!(network, Network::SameSocketReauthentication { reordered: true }));
+                let mut missing_output = 0;
+                let mut consecutive_short = 0;
+                let mut longest_short = 0;
+                for callback in trace.callbacks.iter()
+                    .filter(|callback| (host.at..host.at + 150).contains(&callback.at))
+                {
+                    let shortage = CALLBACK_FRAMES - callback.supplied / CHANNELS;
+                    missing_output += shortage;
+                    consecutive_short = if shortage == 0 { 0 } else { consecutive_short + 1 };
+                    longest_short = longest_short.max(consecutive_short);
+                }
+                eprintln!(
+                    "same-socket custody codec={codec:?} network={network:?} confirm_ms={} established_ms={} preserved_capture_frames={} retired_playback_frames={} callback_shortfall_frames={missing_output} longest_short_callback_ms={}",
+                    host.at, join.at, (join.capture.end - join.capture.start) / CHANNELS as u64,
+                    retired.len() / CHANNELS, longest_short * 4,
+                );
+            } else {
+                assert!(matches!(network, Network::SameSocketPong));
+                assert_eq!(join.old_generation, join.new_generation);
+                assert!(trace.rtt_exposed.iter().any(|&at| at == join.at));
+            }
+        }
+    }
 }
 
 #[test]
