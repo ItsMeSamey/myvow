@@ -13,7 +13,22 @@ fn overdue_opus_silence_preserves_a_quiet_tail_and_returns_to_the_native_onset()
         crate::SendChannels::Stereo, crate::OpusSignal::Music,
     );
     for active_channel in 0..CHANNELS {
-        for stalled in [false, true] {
+        for (stalled, first_width) in [(false, 192), (true, 192), (true, 480)] {
+            // Obtain callback evidence through a backed physical-read model.
+            // Both arms then use the same 192-frame resumed FIFO schedule.
+            let playout = crate::playout::Playout::new();
+            let queue = crate::ring::SampleRing::playback(crate::playout::BUFFER_SAMPLES);
+            assert_eq!(queue.push(&[71; 4 * FRAME_SAMPLES]), 4 * FRAME_SAMPLES);
+            let device = playout.device_generation();
+            for width in [first_width, 192, 192] {
+                let mut samples = vec![0; width * CHANNELS];
+                let rendered = playout.render(&queue, &mut samples, crate::PLAYOUT_TARGET_FRAMES);
+                assert_eq!(rendered.samples, samples.len());
+                playout.finish_device_buffer(&mut samples, &rendered, device);
+            }
+            let route = playout.playing_route().unwrap();
+            assert_eq!(playout.device_callback_frames(), first_width);
+            assert_eq!(playout.stable_callback(), Some((device, 192)));
             let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), start);
             let mut reference = PrimaryDecoder::new().unwrap();
             let mut encoder = PrimaryEncoder::new().unwrap();
@@ -59,9 +74,26 @@ fn overdue_opus_silence_preserves_a_quiet_tail_and_returns_to_the_native_onset()
             let depth = Cell::new(3 * FRAMES);
             let capacity = || OutputCapacity {
                 route_frames: depth.get(), writable_frames: 4096 - depth.get(),
-                playing_route: Some(4), callback_frames: 192, stable_callback: Some((10, 192)),
+                playing_route: playout.playing_route(),
+                callback_frames: playout.device_callback_frames(),
+                stable_callback: playout.stable_callback(),
                 staging_advance: 0,
             };
+            if first_width == 480 {
+                let before = capacity();
+                // Both paired bounds (382 and 953 frames) are below the
+                // ordinary 960-frame floor. Every subfloor depth still fails.
+                for depth in [
+                    crate::playout::paired_callback_reserve(192),
+                    crate::playout::paired_callback_reserve(first_width) - 1,
+                    crate::PLAYOUT_TARGET_FRAMES - 1,
+                ] {
+                    assert!(quiet_reserve(Some(OutputCapacity { route_frames: depth, ..before })).is_none());
+                }
+                assert!(quiet_reserve(Some(OutputCapacity {
+                    route_frames: crate::PLAYOUT_TARGET_FRAMES, ..before
+                })).is_some());
+            }
             let mut emitted = Vec::new();
             let mut onset_pcm = None;
             let mut expiry = None;
@@ -78,7 +110,7 @@ fn overdue_opus_silence_preserves_a_quiet_tail_and_returns_to_the_native_onset()
                     assert!(depth.get() >= 192, "short callback at {ms} ms");
                     depth.set(depth.get() - 192);
                 }
-                rx.drain_to_route_budget(now, None, 1, || (4, capacity()),
+                rx.drain_to_route_budget(now, None, 1, || (route, capacity()),
                     |_, _, _| 0, |owner, pcm, concealed, _, _, _| {
                     assert!(!concealed);
                     depth.set(depth.get() + pcm.len() / CHANNELS);
@@ -131,6 +163,10 @@ fn omission_rechecks_the_playing_route_and_current_reserve_after_decode() {
         (OutputCapacity { stable_callback: None, ..backed }, false),
         (OutputCapacity { stable_callback: Some((12, 192)), ..backed }, false),
         (OutputCapacity { stable_callback: Some((10, 96)), callback_frames: 96, ..backed }, false),
+        // Same physical width, different peak between the two snapshots.
+        (OutputCapacity { callback_frames: 480, ..backed }, false),
+        (OutputCapacity { callback_frames: 96, ..backed }, false),
+        (OutputCapacity { callback_frames: 481, ..backed }, false),
         (OutputCapacity { callback_frames: 0, ..backed }, false),
         (OutputCapacity { stable_callback: Some((10, 0)), callback_frames: 0, ..backed }, false),
         (OutputCapacity { staging_advance: 1, ..backed }, false),

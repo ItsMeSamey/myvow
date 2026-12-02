@@ -165,7 +165,10 @@ impl SampleRing {
         }
         let condition = match gate.callback_frames.load(Ordering::Relaxed) {
             0 => crate::codec::DemandCondition::RecoveryDebt,
-            frames if frames == requested => crate::codec::DemandCondition::StableCallback(frames),
+            frames if frames == requested => crate::codec::DemandCondition::StableCallback {
+                device: gate.device.load(Ordering::Relaxed),
+                frames,
+            },
             _ => return None,
         };
         let epoch = gate.output_epoch.load(Ordering::Acquire);
@@ -306,12 +309,13 @@ impl SampleRing {
         {
             return None;
         }
-        gate.start.store(start, Ordering::Relaxed);
         let frames = match condition {
-            crate::codec::DemandCondition::StableCallback(0) => return None,
+            crate::codec::DemandCondition::StableCallback { device: observed, frames }
+                if observed != device || frames == 0 => return None,
             crate::codec::DemandCondition::RecoveryDebt => 0,
-            crate::codec::DemandCondition::StableCallback(frames) => frames,
+            crate::codec::DemandCondition::StableCallback { frames, .. } => frames,
         };
+        gate.start.store(start, Ordering::Relaxed);
         gate.callback_frames.store(frames, Ordering::Relaxed);
         gate.route.store(route, Ordering::Relaxed);
         gate.device.store(device, Ordering::Relaxed);

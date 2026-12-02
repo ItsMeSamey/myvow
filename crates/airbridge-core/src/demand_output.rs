@@ -25,7 +25,7 @@ impl codec::DemandOutput for Shared {
         let registration_epoch = self.playback.demand_registration_epoch();
         let receipt = self.playout.demand_output_receipt()?;
         let eligible = self.playout.demand_route(condition, receipt.device);
-        if let codec::DemandCondition::StableCallback(frames) = condition {
+        if let codec::DemandCondition::StableCallback { frames, .. } = condition {
             let ordinary = self.playback.nominal_len() / crate::CHANNELS;
             if !crate::playout::needs_stable_callback_source(ordinary, frames) {
                 return None;

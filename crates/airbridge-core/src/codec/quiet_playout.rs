@@ -141,18 +141,20 @@ pub(super) enum QuietPoll {
 
 // playback_capacity supplies a stable device generation and size only on the
 // current playing route with no active recovery. Keep both identities.
-fn quiet_reserve(capacity: Option<OutputCapacity>) -> Option<(u64, u64, usize)> {
+fn quiet_reserve(capacity: Option<OutputCapacity>) -> Option<(u64, u64, usize, usize)> {
     let capacity = capacity?;
     let route = capacity.playing_route?;
     let (device, callback) = capacity.stable_callback?;
-    if callback != capacity.callback_frames
-        || !(1..=FRAME_SAMPLES / CHANNELS).contains(&callback)
+    let peak = capacity.callback_frames;
+    if callback == 0 || callback > peak || peak > FRAME_SAMPLES / CHANNELS
         || capacity.staging_advance != 0
     {
         return None;
     }
-    let reserve = crate::PLAYOUT_TARGET_FRAMES.max(crate::playout::paired_callback_reserve(callback));
-    (capacity.route_frames >= reserve).then_some((route, device, callback))
+    // Keep enough PCM for the largest request observed on the active route,
+    // even when two recent full pulls have established a smaller current size.
+    let reserve = crate::PLAYOUT_TARGET_FRAMES.max(crate::playout::paired_callback_reserve(peak));
+    (capacity.route_frames >= reserve).then_some((route, device, callback, peak))
 }
 
 impl Playback {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DemandCondition {
     RecoveryDebt,
-    StableCallback(usize),
+    StableCallback { device: u64, frames: usize },
 }
 
 /// The complete authentic source stays on its original route. Its renderer
@@ -113,7 +113,7 @@ impl Playback {
             return false;
         }
         let (route, condition) = if let Some(route) = capacity.playing_route {
-            let Some((_, frames)) = capacity.stable_callback else { return false };
+            let Some((device, frames)) = capacity.stable_callback else { return false };
             let same_supply = self.schedule.original_frontier.is_some_and(|prior| {
                 Some(prior.next) == self.next
                     && prior.route == route
@@ -127,12 +127,15 @@ impl Playback {
                 || capacity.staging_advance != 0
                 || self.effective_target_extra() != self.applied_extra
                 || self.schedule.deferred_pressure.is_some()
-                || frames != capacity.callback_frames
+                // The peak observed on this route can outlive an earlier
+                // callback size. Only the matching physical request may
+                // claim this parked original at its source deadline.
+                || frames > capacity.callback_frames
                 || !crate::playout::needs_stable_callback_source(capacity.route_frames, frames)
             {
                 return false;
             }
-            (route, DemandCondition::StableCallback(frames))
+            (route, DemandCondition::StableCallback { device, frames })
         } else {
             let Some(route) = sink.active_debt_route() else { return false };
             (route, DemandCondition::RecoveryDebt)

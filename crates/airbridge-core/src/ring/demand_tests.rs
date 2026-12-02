@@ -344,7 +344,7 @@ fn stable_callback_conflict_preserves_only_the_unexpired_original_on_its_output(
     use crate::codec::DemandCondition;
     let due = Instant::now();
     let end = due + Duration::from_millis(20);
-    for condition in [DemandCondition::StableCallback(8), DemandCondition::RecoveryDebt] {
+    for condition in [DemandCondition::StableCallback { device: DEVICE, frames: 8 }, DemandCondition::RecoveryDebt] {
         for (stop, late) in [(false, false), (true, false), (false, true)] {
             let ring = SampleRing::playback(2048);
             let origin = ring.demand_registration_epoch();
@@ -361,7 +361,7 @@ fn stable_callback_conflict_preserves_only_the_unexpired_original_on_its_output(
             if stop { ring.break_demand_continuity(); }
             let at = if late { end + Duration::from_nanos(1) } else { due };
             ring.set_demand_worker_test_time(Some(at));
-            let valid = matches!(condition, DemandCondition::StableCallback(_)) && !stop && !late;
+            let valid = matches!(condition, DemandCondition::StableCallback { .. }) && !stop && !late;
             assert_eq!(ring.publish_demand_with(ROUTE, None, start, || {}), valid);
             if valid {
                 let mut out = [0; FRAME_SAMPLES];
@@ -380,7 +380,7 @@ fn stable_callback_conflict_preserves_only_the_unexpired_original_on_its_output(
         let registration = ring.demand_registration_epoch();
         if stop { ring.break_demand_continuity(); } else { ring.interrupt_demand_callback(); }
         assert!(ring.push_demand_timed_with(
-            ROUTE, DEVICE, registration, DemandCondition::StableCallback(8),
+            ROUTE, DEVICE, registration, DemandCondition::StableCallback { device: DEVICE, frames: 8 },
             due, due, end, &original(), |_,_| panic!("stale registration"),
         ).is_none());
     }
