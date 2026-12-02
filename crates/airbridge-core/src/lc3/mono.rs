@@ -1,6 +1,6 @@
 /// Folds a 48 kHz interleaved stereo block into the constrained mono profile.
 #[derive(Default, PartialEq, Eq)]
-pub(super) struct MonoMix {
+pub(crate) struct MonoMix {
     gains: Option<[i32; 2]>,
     phase_reference: Option<usize>,
 }
@@ -9,7 +9,7 @@ const UNITY: i32 = 32_768;
 const RAMP_FRAMES: i32 = 96; // 2 ms at 48 kHz
 
 impl MonoMix {
-    pub(super) fn mix(&mut self, stereo: &[i16], mono: &mut [i16]) {
+    pub(crate) fn mix(&mut self, stereo: &[i16], mono: &mut [i16]) {
         assert_eq!(stereo.len(), mono.len() * 2);
         let mut power = [0i64; 2];
         let mut peak = [0i32; 2];

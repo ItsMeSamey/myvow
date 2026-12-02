@@ -4,7 +4,7 @@ use std::{ffi::c_void, io, ptr};
 mod mono;
 #[cfg(test)]
 mod tests;
-use mono::MonoMix;
+pub(crate) use mono::MonoMix;
 
 const FRAME_US: i32 = 10_000;
 const PCM_HZ: i32 = 48_000;
