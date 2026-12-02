@@ -1151,6 +1151,7 @@ impl App {
 
     pub fn daemon_status_unavailable(&mut self, message: Option<String>) -> bool {
         let stale = self.attached;
+        let entered_stale = stale && !self.status_stale;
         let changed = self.status_stale != stale;
         self.status_stale = stale;
         let notice = if stale {
@@ -1163,10 +1164,11 @@ impl App {
         };
         let changed = changed | (self.transport_notice != notice);
         self.transport_notice = notice;
-        if stale {
+        if entered_stale {
             self.seek = None;
-            // Retaining presentation must not turn old, unsent player commands
-            // into work to replay after recovery. Keep settings edits and Stop.
+            // Drop commands queued before status was known to be stale. Later
+            // explicit clicks still dispatch once through the action channel.
+            // Keep settings edits and Stop.
             let seeks = &mut self.pending_seeks;
             self.actions.retain(|action| {
                 if !matches!(
@@ -1853,12 +1855,7 @@ impl App {
             self.show_error("Start the VOW daemon to use this control.");
             return false;
         }
-        if self.status_stale
-            && matches!(
-                action.command,
-                DaemonCommand::MediaAction { .. } | DaemonCommand::SeekMedia { .. }
-            )
-        {
+        if self.status_stale && matches!(action.command, DaemonCommand::SeekMedia { .. }) {
             self.show_action_error(
                 action,
                 "VOW status is unavailable. Try this control again when it returns.".into(),
@@ -2695,7 +2692,9 @@ impl App {
             Field::Media(player_id, action) => {
                 if let Some(live) = &self.live {
                     let action = match action {
-                        MediaAction::Play | MediaAction::Pause => MediaAction::PlayPause,
+                        MediaAction::Play | MediaAction::Pause if !self.status_stale => {
+                            MediaAction::PlayPause
+                        }
                         action => action,
                     };
                     self.send(DaemonCommand::MediaAction {
@@ -6049,10 +6048,21 @@ mod tests {
         assert!(app.take_actions().is_empty());
         assert!(app.pending_seeks.is_empty());
         assert!(app.pointer_seek_player().is_none());
-        // A stale relative command must not wait in a queue for reconnection.
+        // A new click may use the independent action channel. Another failed
+        // status poll must neither erase it nor replay it after dispatch.
         app.activate(Field::Media(17, MediaAction::Play));
         app.begin_pointer_seek(17, 4, 5);
         app.finish_pointer_seek();
+        app.daemon_status_unavailable(None);
+        assert_eq!(
+            app.take_commands(),
+            [DaemonCommand::MediaAction {
+                session_id: "first".into(),
+                player_id: 17,
+                action: MediaAction::Play,
+            }]
+        );
+        app.daemon_status_unavailable(None);
         assert!(app.take_actions().is_empty());
         assert!(app.pending_seeks.is_empty());
 
@@ -6244,6 +6254,33 @@ mod tests {
         app.apply_snapshot(snapshot);
         assert_eq!(app.peer_audio_toggle_direction(), Direction::Send);
         assert!(!app.finish_direction_edit(&action));
+    }
+
+    #[test]
+    fn center_media_click_preserves_the_displayed_intent_while_status_is_stale() {
+        for (playback, action) in [
+            (MediaPlayback::Paused, MediaAction::Play),
+            (MediaPlayback::Playing, MediaAction::Pause),
+        ] {
+            let mut snapshot = seek_snapshot("media-link", None);
+            let player = &mut snapshot.live.as_mut().unwrap().media.players[0];
+            player.playback = playback;
+            player.can_play = true;
+            player.can_pause = true;
+            let mut app = App::new();
+            app.apply_snapshot(snapshot);
+            app.daemon_status_unavailable(None);
+            app.activate(Field::Media(17, action));
+            assert_eq!(
+                app.take_commands(),
+                [DaemonCommand::MediaAction {
+                    session_id: "media-link".into(),
+                    player_id: 17,
+                    action,
+                }]
+            );
+            assert!(app.take_actions().is_empty());
+        }
     }
 
     #[test]
@@ -8605,6 +8642,44 @@ mod tests {
         assert_eq!(app.route().1, Some("Confirm headphones for duplex."));
         app.state.headphones = true;
         assert!(app.route().0.capture.as_ref() == Some(&microphone));
+    }
+
+    #[test]
+    fn media_click_during_status_outage_never_retargets_a_replaced_session() {
+        let mut engine = Engine {
+            state: DaemonSnapshot {
+                direction: Direction::Paused,
+                ..Default::default()
+            },
+            ..Engine::default()
+        };
+        start_host(&mut engine, PairingKey::generate().unwrap());
+        let original = engine.live.as_ref().unwrap().view.session_id.clone();
+        let mut snapshot = seek_snapshot(&original, None);
+        snapshot.live.as_mut().unwrap().media.players[0].can_play = true;
+        let mut app = App::new();
+        app.apply_snapshot(snapshot.clone());
+        app.daemon_status_unavailable(None);
+        app.activate(Field::Media(17, MediaAction::Play));
+
+        engine.live.as_mut().unwrap().view.session_id = "replacement".into();
+        snapshot.live.as_mut().unwrap().session_id = "replacement".into();
+        app.apply_status(snapshot, Instant::now());
+        let action = app.take_actions().pop().unwrap();
+        assert_eq!(
+            action.command,
+            DaemonCommand::MediaAction {
+                session_id: original,
+                player_id: 17,
+                action: MediaAction::Play,
+            }
+        );
+        assert_eq!(
+            engine.apply(action.command).unwrap_err().to_string(),
+            "That media session has already ended."
+        );
+        assert_eq!(engine.live.as_ref().unwrap().view.session_id, "replacement");
+        assert!(app.take_actions().is_empty());
     }
 
     #[test]

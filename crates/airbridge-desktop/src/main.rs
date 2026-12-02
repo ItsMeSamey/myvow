@@ -692,7 +692,11 @@ mod tests {
 
                     let recovery = if action_reply {
                         ipc::Update::Action(
-                            app.capture_action(DaemonCommand::RefreshAudio),
+                            app.capture_action(DaemonCommand::MediaAction {
+                                session_id: "session".into(),
+                                player_id: 17,
+                                action: MediaAction::Pause,
+                            }),
                             Ok(snapshot),
                         )
                     } else {
