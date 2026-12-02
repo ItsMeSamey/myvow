@@ -341,8 +341,14 @@ fn run_with_delivery(
                         if let Some(mapping) = source {
                             assert_eq!(mapping.output_for(tag.cursor).unwrap().0, frame);
                         }
-                        for offset in 0..24 {
-                            let f = frame + offset;
+                        let support_window = if matches!(schedule, Schedule::ShortClip) {
+                            // A marker near the callback tail still owns native
+                            // support on both sides; do not demand 24 later frames.
+                            frame.saturating_sub(16)..(frame + 16).min(result.samples / CHANNELS)
+                        } else {
+                            frame..frame + 24
+                        };
+                        for f in support_window {
                             if f * CHANNELS + 1 < result.samples
                                 && samples[f * CHANNELS] != 0
                                 && samples[f * CHANNELS + 1] != 0
