@@ -421,7 +421,9 @@ impl OutputTiming {
                 TimestampPoll::Confirmed(_) => TimingEvent::Confirmed,
                 TimestampPoll::Miss => TimingEvent::Miss,
                 TimestampPoll::BufferInFlight => TimingEvent::InFlight,
-                TimestampPoll::Unavailable => TimingEvent::Unavailable,
+                TimestampPoll::Unavailable | TimestampPoll::MissWithUnknownXruns => {
+                    TimingEvent::Unavailable
+                }
             },
             now_ns,
         );
@@ -463,6 +465,15 @@ impl OutputTiming {
                 self.clock.miss();
                 // Keep queued frames until the device can identify their presentation.
                 self.collect_marker(callback, now_ns);
+                return;
+            }
+            TimestampPoll::MissWithUnknownXruns => {
+                // A missing counter cannot qualify any queued frame. Keep
+                // the last credible anchor solely to detect a discontinuity.
+                callback.output_xruns.store(-1, Ordering::Release);
+                self.clock.miss();
+                self.pending.clear();
+                let _ = callback.output_markers.take();
                 return;
             }
             TimestampPoll::BufferInFlight => {
@@ -751,8 +762,10 @@ impl Stream {
             {
                 // SAFETY: This worker owns the running stream and exclusively calls
                 // getTimestamp. The legacy xrun getter can also acquire a platform lock.
-                let stamp =
-                    unsafe { output_timestamp(self.raw.as_ptr(), callback, &mut timing.access) };
+                let previous_xruns = timing.clock.previous_xruns();
+                let stamp = unsafe {
+                    output_timestamp(self.raw.as_ptr(), callback, &mut timing.access, previous_xruns)
+                };
                 let Some(stamp) = stamp else {
                     // UNIMPLEMENTED is a property of this stream. A replacement
                     // route gets a new access state and resumes normal sampling.
@@ -1146,6 +1159,7 @@ unsafe fn output_timestamp(
     stream: *mut AAudioStream,
     callback: &CallbackState,
     access: &mut TimestampAccess,
+    previous_xruns: i32,
 ) -> Option<TimestampPoll> {
     // SAFETY: The calling worker guarantees a live started stream. All out pointers are valid.
     unsafe {
@@ -1170,7 +1184,7 @@ unsafe fn output_timestamp(
                 let after = callback.output_frames.load(Ordering::Acquire);
                 confirmed_frames(before, written, after)
             },
-            callback.output_xruns.load(Ordering::Relaxed),
+            previous_xruns,
         )
     }
 }

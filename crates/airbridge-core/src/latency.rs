@@ -685,6 +685,7 @@ struct Presented {
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<QualifiedStage>,
     route: u64,
+    evidence_epoch: u64,
     output_witness: Option<u64>,
     local_time: u64,
     latest_device_time: u64,
@@ -920,6 +921,7 @@ impl Clock {
                     bounds,
                 }),
             route: frame.route,
+            evidence_epoch: self.evidence_epoch,
             output_witness: (feedback_route && self.output_witness_live)
                 .then_some(self.output_witness),
             local_time: device.time_ns,
@@ -1351,7 +1353,7 @@ impl Measurement {
     ) -> LatencySnapshot {
         let mut clock = self.clock.lock().unwrap();
         let route = route_epoch();
-        let scope = LatencyScope {
+        let mut scope = LatencyScope {
             session,
             epoch: clock.evidence_epoch,
             // Both counters advance monotonically within this session epoch.
@@ -1365,6 +1367,9 @@ impl Measurement {
                 return None;
             }
             let origin = timing_origin.checked_add(frame.local_time)?;
+            // A provably old event can survive a clock break. Keep the
+            // evidence identity it had when it was qualified.
+            scope.epoch = frame.evidence_epoch;
             Some(LatencyObservation {
                 reading: LatencyReading {
                     bounds: frame.bounds,
@@ -2345,6 +2350,26 @@ mod tests {
         assert_eq!(sample(2, 1501 * MS), None);
         m.record_feedback_timing(2, Timing::Sample(2, receipt(1453, 1403, 49, 51)), 1502 * MS);
         assert_eq!(sample(2, 1502 * MS).unwrap().event.source_time, 1403 * MS);
+    }
+
+    #[test]
+    fn retained_local_history_keeps_its_pre_break_scope_until_original_expiry() {
+        let m = Measurement::default();
+        m.reset_playback_route(4);
+        trip(&m, [1000, 1001, 1002, 1003]);
+        assert!(clock_frame(&m, 1000, 1050).is_some());
+        let snap = |now| m.presentation_snapshot(|| 4, || now * MS, 0, 0);
+        let original = snap(1060);
+        assert_eq!(original.observation.unwrap().reading.expires_at_ns, 2550 * MS);
+
+        trip(&m, [1100, 1101, 1102, 1103]);
+        trip(&m, [1200, 1301, 1302, 1203]);
+        assert_eq!(snap(1210), original);
+        assert_eq!(snap(2549), original);
+        let expired = snap(2550);
+        assert_eq!(expired.observation, None);
+        assert_eq!(expired.scope.route, original.scope.route);
+        assert_ne!(expired.scope.epoch, original.scope.epoch);
     }
 
     #[test]
