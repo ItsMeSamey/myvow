@@ -2287,6 +2287,7 @@ impl Playback {
             // Capture the source's own cadence before admission or output slew.
             let applied_at_due = self.applied_extra;
             let mut cadence = deadline;
+            let mut ordinary_admission = true;
             let mut waited = self.schedule.waiting_for_output;
             if let Some(capacity) = capacity.filter(|_| staged.is_none()) {
                 let age = FRAME_TIME * MAX_REORDER as u32;
@@ -2385,6 +2386,7 @@ impl Playback {
                     // cancel the block's ordinary cadence correction.
                     waited = false;
                 }
+                ordinary_admission = due == deadline && !stage_original;
                 let expansion = self
                     .effective_target_extra()
                     .saturating_sub(self.applied_extra)
@@ -2989,12 +2991,13 @@ impl Playback {
                     self.floor_participated = false;
                 }
                 if let Some(received) = native_receipt.filter(|_| timely_original) {
-                    // A stored source can justify earlier scheduling only on its
-                    // ordinary cadence and with the full publication on this route.
-                    let release_slack = (staged.is_none()
+                    // A retained run can resume ordinary admission while its
+                    // buffered-source flag stays set. Use this source's decision,
+                    // including any early admission, as well as its real receipt.
+                    let release_slack = (ordinary_admission
+                        && staged.is_none()
                         && cue.is_none()
                         && self.schedule.protection.is_none()
-                        && !self.schedule.buffered_source
                         && !waited
                         && cadence == deadline
                         && now >= deadline
