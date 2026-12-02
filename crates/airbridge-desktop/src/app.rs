@@ -1017,6 +1017,7 @@ pub struct App {
     state: DaemonSnapshot,
     pub(crate) displayed_metrics: DisplayedMetrics,
     attached: bool,
+    status_stale: bool,
     pub page: Page,
     dialog_parent: Page,
     saved_audio_peer: Option<String>,
@@ -1053,6 +1054,7 @@ impl Default for App {
             state: DaemonSnapshot::default(),
             displayed_metrics: DisplayedMetrics::default(),
             attached: false,
+            status_stale: false,
             page: Page::Home,
             dialog_parent: Page::Home,
             saved_audio_peer: None,
@@ -1113,6 +1115,7 @@ impl App {
 
     pub(crate) fn apply_snapshot_at(&mut self, state: DaemonSnapshot, now: Instant) -> bool {
         let first = !std::mem::replace(&mut self.attached, true);
+        let was_stale = std::mem::take(&mut self.status_stale);
         let recovered = self.transport_notice.take().is_some();
         let error_was_current = self
             .displayed_metrics
@@ -1128,6 +1131,7 @@ impl App {
                 .is_some_and(|rate| rate <= 1_000);
         self.displayed_metrics.error_until = error_is_current.then_some(error_deadline);
         first
+            | was_stale
             | recovered
             | (error_was_current != error_is_current)
             | self.update_state(state, now)
@@ -1145,11 +1149,60 @@ impl App {
         self.detach_daemon() | changed
     }
 
+    pub fn daemon_status_unavailable(&mut self, message: Option<String>) -> bool {
+        let stale = self.attached;
+        let changed = self.status_stale != stale;
+        self.status_stale = stale;
+        let notice = if stale {
+            Some(Notice::Error(format!(
+                "{} Showing last known status.",
+                message.unwrap_or_else(|| "VOW status is unavailable.".into()),
+            )))
+        } else {
+            message.map(Notice::Error)
+        };
+        let changed = changed | (self.transport_notice != notice);
+        self.transport_notice = notice;
+        if stale {
+            self.seek = None;
+            // Retaining presentation must not turn old, unsent player commands
+            // into work to replay after recovery. Keep settings edits and Stop.
+            let seeks = &mut self.pending_seeks;
+            self.actions.retain(|action| {
+                if !matches!(
+                    action.command,
+                    DaemonCommand::MediaAction { .. } | DaemonCommand::SeekMedia { .. }
+                ) {
+                    return true;
+                }
+                if let DaemonCommand::SeekMedia { player_id, .. } = &action.command {
+                    if seeks
+                        .get(player_id)
+                        .is_some_and(|pending| Some(pending.attempt) == action.seek_attempt)
+                    {
+                        seeks.remove(player_id);
+                    }
+                }
+                false
+            });
+        }
+        changed
+    }
+
+    pub fn status_is_stale(&self) -> bool {
+        self.status_stale
+    }
+
     pub fn visible_notice(&self) -> Option<&Notice> {
-        self.notice.as_ref().or(self.transport_notice.as_ref())
+        if self.status_stale {
+            self.transport_notice.as_ref().or(self.notice.as_ref())
+        } else {
+            self.notice.as_ref().or(self.transport_notice.as_ref())
+        }
     }
 
     fn detach_daemon(&mut self) -> bool {
+        self.status_stale = false;
         if !self.attached {
             return false;
         }
@@ -1798,6 +1851,18 @@ impl App {
     fn queue_action(&mut self, action: QueuedAction) -> bool {
         if !self.attached {
             self.show_error("Start the VOW daemon to use this control.");
+            return false;
+        }
+        if self.status_stale
+            && matches!(
+                action.command,
+                DaemonCommand::MediaAction { .. } | DaemonCommand::SeekMedia { .. }
+            )
+        {
+            self.show_action_error(
+                action,
+                "VOW status is unavailable. Try this control again when it returns.".into(),
+            );
             return false;
         }
         if action.command == DaemonCommand::RefreshPeers && self.listening() {
@@ -2658,7 +2723,7 @@ impl App {
     }
 
     fn live_for_seek(&self) -> Option<&Live> {
-        if self.page != Page::Home || self.overlay.is_some() {
+        if self.status_stale || self.page != Page::Home || self.overlay.is_some() {
             return None;
         }
         self.active_live()
@@ -5930,6 +5995,114 @@ mod tests {
             Field::PeerAudio
         });
         (app, snapshot)
+    }
+
+    #[test]
+    fn status_outage_preserves_settings_edits_and_exposes_staleness_over_other_notices() {
+        let (mut app, snapshot) = direction_fixture(false);
+        app.activate(Field::PeerReceive);
+        assert_eq!(app.direction_edits.len(), 1);
+        assert_eq!(app.peer_audio_toggle_direction(), Direction::Duplex);
+        app.help();
+        app.notice = Some(Notice::Info("Earlier notice".into()));
+        // A busy service controller must not hide stale status on an attached UI.
+        assert!(app.daemon_status_unavailable(None));
+        assert!(app.attached && app.status_stale);
+        assert!(app.overlay.is_some());
+        assert!(app.state == snapshot);
+        assert_eq!(app.direction_edits.len(), 1);
+        assert_eq!(app.peer_audio_toggle_direction(), Direction::Duplex);
+        assert!(matches!(app.visible_notice(), Some(Notice::Error(message))
+            if message.contains("Showing last known status")));
+        let action = app.take_actions().pop().unwrap();
+        assert!(matches!(
+            action.command,
+            DaemonCommand::SetPeerReceive { enabled: true, .. }
+        ));
+        assert!(app.finish_direction_edit(&action));
+        assert!(app.apply_status(snapshot, Instant::now()));
+        assert!(!app.status_stale);
+        assert!(app.overlay.is_some());
+        assert!(
+            matches!(app.visible_notice(), Some(Notice::Info(message)) if message == "Earlier notice")
+        );
+        assert!(app.take_actions().is_empty());
+    }
+
+    #[test]
+    fn retained_status_never_replays_unsent_media_or_seek_and_still_allows_disconnect() {
+        let mut app = App::new();
+        let mut snapshot = seek_snapshot("first", Some(11));
+        snapshot.live.as_mut().unwrap().media.players[0].can_play = true;
+        app.apply_snapshot(snapshot.clone());
+        app.activate(Field::Media(17, MediaAction::Play));
+        app.begin_pointer_seek(17, 2, 5);
+        app.finish_pointer_seek();
+        assert_eq!(app.actions.len(), 2);
+        assert!(app.pending_seeks.contains_key(&17));
+        app.begin_pointer_seek(17, 3, 5);
+        assert!(app.pointer_seek_player().is_some());
+
+        app.daemon_status_unavailable(Some("Could not refresh VOW status.".into()));
+        assert!(app.state == snapshot);
+        assert!(app.fields().contains(&Field::Media(17, MediaAction::Play)));
+        assert!(app.take_actions().is_empty());
+        assert!(app.pending_seeks.is_empty());
+        assert!(app.pointer_seek_player().is_none());
+        // A stale relative command must not wait in a queue for reconnection.
+        app.activate(Field::Media(17, MediaAction::Play));
+        app.begin_pointer_seek(17, 4, 5);
+        app.finish_pointer_seek();
+        assert!(app.take_actions().is_empty());
+        assert!(app.pending_seeks.is_empty());
+
+        app.disconnect();
+        assert_eq!(
+            app.take_commands(),
+            [DaemonCommand::Disconnect {
+                link_id: "seek-link".into()
+            }]
+        );
+        snapshot.live.as_mut().unwrap().session_id = "replacement".into();
+        snapshot.live.as_mut().unwrap().media.players[0].seek_token = Some(12);
+        app.apply_status(snapshot, Instant::now());
+        app.finish_pointer_seek();
+        assert!(app.take_actions().is_empty());
+        app.activate(Field::Media(17, MediaAction::Play));
+        assert_eq!(
+            app.take_commands(),
+            [DaemonCommand::MediaAction {
+                session_id: "replacement".into(),
+                player_id: 17,
+                action: MediaAction::PlayPause,
+            }]
+        );
+    }
+
+    #[test]
+    fn seek_cannot_start_from_stale_status_and_commit_after_same_track_recovers() {
+        let mut app = App::new();
+        let snapshot = seek_snapshot("same-session", Some(11));
+        app.apply_snapshot(snapshot.clone());
+        app.daemon_status_unavailable(None);
+        app.begin_pointer_seek(17, 4, 5);
+        assert!(app.pointer_seek_player().is_none());
+        app.apply_status(snapshot, Instant::now());
+        app.finish_pointer_seek();
+        assert!(app.take_actions().is_empty());
+        assert!(app.pending_seeks.is_empty());
+        // Only a new gesture on the fresh presentation may send a seek.
+        app.begin_pointer_seek(17, 1, 5);
+        app.finish_pointer_seek();
+        assert_eq!(
+            app.take_commands(),
+            [DaemonCommand::SeekMedia {
+                session_id: "same-session".into(),
+                player_id: 17,
+                track_token: 11,
+                position_ms: 20_000,
+            }]
+        );
     }
 
     #[test]

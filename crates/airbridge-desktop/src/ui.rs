@@ -330,6 +330,20 @@ impl View {
         }
         let footer_y = area.bottom() - 1;
         let mut y = area.y + header_height + u16::from(area.height >= 13);
+        if app.status_is_stale()
+            && matches!(app.overlay, Some(Overlay::Picker(_)))
+            && y < footer_y
+        {
+            // Keep stale status visible even when the retained picker scrolls.
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    clip("Last known status", usize::from(width)),
+                    theme.strong,
+                )),
+                Rect::new(x, y, width, 1),
+            );
+            y += 1;
+        }
         let body = Rect::new(x, y, width, footer_y.saturating_sub(y));
         let sheet = match (&app.overlay, app.page) {
             (Some(Overlay::Picker(picker)), _) => Some((picker.title, 72)),
@@ -3897,6 +3911,41 @@ mod tests {
                     action: MediaAction::PlayPause,
                 },
             );
+        }
+    }
+
+    #[test]
+    fn retained_picker_keeps_stale_status_visible_until_refresh() {
+        for (width, height) in [(64, 16), (27, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::default();
+            let snapshot = DaemonSnapshot::default();
+            app.apply_snapshot(snapshot.clone());
+            app.activate(Field::Settings);
+            app.activate(Field::Output);
+            assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
+            app.daemon_status_unavailable(None);
+            let mut view = View::with_motion(false, false);
+            terminal
+                .draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default()))
+                .unwrap();
+            assert!(buffer_contains(
+                terminal.backend().buffer(),
+                "Last known status"
+            ));
+            assert!(view
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::Choice(_))));
+            app.apply_status(snapshot, Instant::now());
+            terminal
+                .draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default()))
+                .unwrap();
+            assert!(!buffer_contains(
+                terminal.backend().buffer(),
+                "Last known status"
+            ));
+            assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
         }
     }
 

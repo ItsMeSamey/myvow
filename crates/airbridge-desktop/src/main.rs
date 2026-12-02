@@ -233,7 +233,7 @@ impl DaemonStatus {
         else {
             return false;
         };
-        app.daemon_unavailable((!busy).then(|| {
+        app.daemon_status_unavailable((!busy).then(|| {
             if failure.error.kind() == io::ErrorKind::InvalidData
                 && failure.error.to_string() == ipc::PROTOCOL_MISMATCH
             {
@@ -494,7 +494,7 @@ mod tests {
         assert!(app.live.is_some());
         let expired = first_miss + DAEMON_STATUS_GRACE;
         assert!(tick(&mut app, None, vec![missed_status()], expired));
-        assert!(app.live.is_none());
+        assert!(app.live.is_some());
         assert!(app.visible_notice().is_some());
         assert!(tick(
             &mut app,
@@ -659,7 +659,57 @@ mod tests {
     }
 
     #[test]
-    fn prolonged_outage_detaches_and_recovery_clears_the_transport_notice() {
+    fn prolonged_status_outage_retains_presentation_until_status_or_action_recovers() {
+        for manager in [None, Some(true)] {
+            for busy in [false, true] {
+                for action_reply in [false, true] {
+                    let now = Instant::now();
+                    let mut app = App::new();
+                    let mut daemon = DaemonStatus::default();
+                    let snapshot = connected_snapshot();
+                    daemon.update(&mut app, ipc::Update::Status(Ok(snapshot.clone())), now);
+                    app.help();
+                    daemon.update(&mut app, missed_status(), now);
+                    daemon.update(&mut app, missed_status(), now + Duration::from_millis(750));
+                    let deadline = now + DAEMON_STATUS_GRACE;
+                    assert!(!daemon.tick(&mut app, manager, busy, vec![], deadline).0);
+                    assert!(app.live.is_some());
+                    assert!(
+                        daemon
+                            .tick(&mut app, manager, busy, vec![missed_status()], deadline)
+                            .0
+                    );
+                    assert_eq!(app.live.as_ref().unwrap().session_id, "session");
+                    assert!(app.overlay.is_some());
+                    assert!(
+                        matches!(app.visible_notice(), Some(Notice::Error(text)) if text.contains("Showing last known status"))
+                    );
+                    assert!(
+                        !daemon
+                            .tick(&mut app, manager, busy, vec![], deadline + UI_POLL_INTERVAL)
+                            .0
+                    );
+
+                    let recovery = if action_reply {
+                        ipc::Update::Action(
+                            app.capture_action(DaemonCommand::RefreshAudio),
+                            Ok(snapshot),
+                        )
+                    } else {
+                        ipc::Update::Status(Ok(snapshot))
+                    };
+                    assert!(daemon.update(&mut app, recovery, deadline + 2 * UI_POLL_INTERVAL));
+                    assert!(app.live.is_some());
+                    assert!(app.overlay.is_some());
+                    assert!(app.visible_notice().is_none());
+                    assert!(app.take_actions().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_stopped_daemon_clears_retained_status_before_any_queued_reply() {
         let now = Instant::now();
         let mut app = App::new();
         let mut daemon = DaemonStatus::default();
@@ -667,33 +717,26 @@ mod tests {
         daemon.update(&mut app, ipc::Update::Status(Ok(snapshot.clone())), now);
         app.help();
         daemon.update(&mut app, missed_status(), now);
-        daemon.update(&mut app, missed_status(), now + Duration::from_millis(750));
-        let deadline = now + DAEMON_STATUS_GRACE;
-        assert!(!daemon.tick(&mut app, None, false, vec![], deadline).0);
-        assert!(app.live.is_some());
-        assert!(
-            daemon
-                .tick(&mut app, None, false, vec![missed_status()], deadline)
-                .0
-        );
-        assert!(app.live.is_none());
-        assert!(app.overlay.is_none());
-        assert!(
-            matches!(app.visible_notice(), Some(Notice::Error(text)) if text.contains("VOW daemon"))
-        );
-        assert!(
-            !daemon
-                .tick(&mut app, None, false, vec![], deadline + UI_POLL_INTERVAL)
-                .0
-        );
-
-        assert!(daemon.update(
+        daemon.tick(
             &mut app,
-            ipc::Update::Status(Ok(snapshot)),
-            deadline + 2 * UI_POLL_INTERVAL,
-        ));
-        assert!(app.live.is_some());
+            Some(true),
+            false,
+            vec![missed_status()],
+            now + DAEMON_STATUS_GRACE,
+        );
+        assert!(app.live.is_some() && app.overlay.is_some());
+        let (redraw, poll) = daemon.tick(
+            &mut app,
+            Some(false),
+            false,
+            vec![ipc::Update::Status(Ok(snapshot))],
+            now + DAEMON_STATUS_GRACE + UI_POLL_INTERVAL,
+        );
+        assert!(redraw);
+        assert!(!poll);
+        assert!(app.live.is_none() && app.overlay.is_none());
         assert!(app.visible_notice().is_none());
+        assert!(app.take_actions().is_empty());
     }
 
     #[test]
