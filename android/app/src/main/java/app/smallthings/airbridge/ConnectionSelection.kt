@@ -13,13 +13,14 @@ internal class ConnectionSelection(private val store: ConnectionSelectionStore, 
     var restoreWarning: String? = null
         private set
 
-    fun select(link: DesiredLink) {
+    fun select(link: DesiredLink, captureReviewSource: AudioSource?) {
         val previous = recordedOwner
         if (previous != null && previous.device.id != link.device.id) retire(previous.device.id)
         restored = true
         recordedOwner = null
         nextSave = 0L
         BridgeRuntime.desiredLink = link
+        if (captureReviewSource != null) requireCaptureReview(link, captureReviewSource)
     }
 
     fun serviceEnded() {
