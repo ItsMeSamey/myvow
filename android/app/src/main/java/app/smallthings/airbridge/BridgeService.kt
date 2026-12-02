@@ -64,10 +64,11 @@ class BridgeService : Service() {
             diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
             val changed = systemMedia.update(state)
             diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
-            if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
+            changed
         },
         discard = { systemMedia.discardPresentation() },
         reportFailure = { Log.w(TAG, "Could not update Android system media controls.") },
+        refreshNotification = { if (foregroundType != 0) notifyDetail(lastNotificationDetail) },
     )
     private val coverPost = MediaCardDiagnostic()
     private var lastNotificationDetail = ""
@@ -623,9 +624,12 @@ class BridgeService : Service() {
 
     private fun setForeground(detail: String, types: Int) {
         if (foregroundType == types) return
-        val note = notification(detail)
-        startForeground(NOTIFICATION_ID, note, types)
-        recordCardPost(note, true)
+        systemMediaPublication.postNotification {
+            val (note, complete) = notification(detail)
+            startForeground(NOTIFICATION_ID, note, types)
+            recordCardPost(note, true)
+            complete
+        }
         foregroundType = types
     }
 
@@ -2433,15 +2437,17 @@ class BridgeService : Service() {
 
     private fun notifyDetail(detail: String): Boolean {
         return try {
-            lastNotificationDetail = detail
-            val note = notification(detail)
-            try {
-                notifications.notify(NOTIFICATION_ID, note)
-            } catch (error: RuntimeException) {
-                recordCardPost(note, false)
-                throw error
+            systemMediaPublication.postNotification {
+                val (note, complete) = notification(detail)
+                try {
+                    notifications.notify(NOTIFICATION_ID, note)
+                } catch (error: RuntimeException) {
+                    recordCardPost(note, false)
+                    throw error
+                }
+                recordCardPost(note, true)
+                complete
             }
-            recordCardPost(note, true)
             reportedNotificationFailure = false
             true
         } catch (error: RuntimeException) {
@@ -2460,13 +2466,13 @@ class BridgeService : Service() {
         if (event != null) diagnostics.artworkEvent(event, diagnosticSession)
     }
 
-    private fun notification(detail: String): Notification {
+    private fun notification(detail: String): MediaNotification<Notification> {
         lastNotificationDetail = detail
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val builder = systemMediaPublication.notificationBuilder(
+        val (builder, complete) = systemMediaPublication.notificationBuilder(
             base = {
                 Notification.Builder(this, CHANNEL_ID)
                     .setContentTitle(getString(R.string.app_name))
@@ -2479,7 +2485,7 @@ class BridgeService : Service() {
             },
             decorate = { systemMedia.decorate(it, open) },
         )
-        return builder.build()
+        return MediaNotification(builder.build(), complete)
     }
 
     companion object {

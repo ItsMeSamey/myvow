@@ -1,7 +1,9 @@
 package app.smallthings.airbridge
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SystemMediaPublicationTest {
@@ -20,6 +22,7 @@ class SystemMediaPublicationTest {
             update = {
                 attempts.add(it)
                 if (fail) throw IllegalStateException("platform media update")
+                false
             },
             discard = {
                 discards++
@@ -73,6 +76,7 @@ class SystemMediaPublicationTest {
                     throw IllegalStateException("late failure on old presentation")
                 }
                 installed = replacement
+                false
             },
             discard = { installed = null },
             reportFailure = {},
@@ -116,7 +120,7 @@ class SystemMediaPublicationTest {
         var installed: Any? = media
         var reports = 0
         val publication = SystemMediaPublication(
-            update = {},
+            update = { false },
             discard = { installed = null },
             reportFailure = { reports++ },
             now = { 0L },
@@ -128,22 +132,24 @@ class SystemMediaPublicationTest {
         }
         assertEquals(2, builders.size)
         assertEquals(listOf("foreground", "partial artwork"), builders[0])
-        assertSame(builders[1], fallback)
-        assertEquals(listOf("foreground"), fallback)
+        assertSame(builders[1], fallback.value)
+        assertEquals(listOf("foreground"), fallback.value)
+        assertFalse(fallback.complete)
         assertSame(media, installed)
         assertEquals(1, reports)
 
         val decorated = publication.notificationBuilder(base) { it.add("ready media") }
         assertEquals(3, builders.size)
-        assertSame(builders[2], decorated)
-        assertEquals(listOf("foreground", "ready media"), decorated)
+        assertSame(builders[2], decorated.value)
+        assertEquals(listOf("foreground", "ready media"), decorated.value)
+        assertTrue(decorated.complete)
         assertEquals(1, reports)
     }
 
     @Test(expected = SecurityException::class)
     fun mandatoryBaseFailureStillEscapes() {
         val publication = SystemMediaPublication(
-            update = {},
+            update = { false },
             discard = { error("no media session was touched") },
             reportFailure = { error("base failure is not a media decoration failure") },
             now = { 0L },
@@ -152,6 +158,154 @@ class SystemMediaPublicationTest {
             base = { throw SecurityException("foreground base rejected") },
             decorate = { error("there was no base to decorate") },
         )
+    }
+
+    @Test
+    fun failedNotificationPostRetriesOnTheSameSnapshotThenStops() {
+        val snapshot = BridgeSnapshot(phase = Phase.CONNECTED)
+        var applied: BridgeSnapshot? = null
+        var now = 0L
+        var posts = 0
+        lateinit var publication: SystemMediaPublication
+        publication = SystemMediaPublication(
+            update = {
+                val changed = applied !== it
+                applied = it
+                changed
+            },
+            discard = { error("a notification failure must keep the media session") },
+            reportFailure = { error("the service handles the platform post failure") },
+            now = { now },
+            refreshNotification = {
+                try {
+                    publication.postNotification {
+                        if (++posts == 1) throw IllegalStateException("platform notification post")
+                        true
+                    }
+                } catch (_: IllegalStateException) {
+                    // The real BridgeService also handles a rejected notification post.
+                }
+            },
+        )
+        publication.publish(snapshot)
+        assertEquals(1, posts)
+        now = 999
+        publication.publish(snapshot)
+        assertEquals(1, posts)
+        now = 1_000
+        publication.publish(snapshot)
+        assertEquals(2, posts)
+        now = 2_000
+        publication.publish(snapshot)
+        assertEquals(2, posts)
+        assertSame(snapshot, applied)
+    }
+
+    @Test
+    fun postedPlainFallbackRetriesTheSameSnapshotWithMedia() {
+        val snapshot = BridgeSnapshot(phase = Phase.CONNECTED)
+        var applied: BridgeSnapshot? = null
+        var now = 0L
+        val posted = mutableListOf<String>()
+        lateinit var publication: SystemMediaPublication
+        publication = SystemMediaPublication(
+            update = {
+                val changed = applied !== it
+                applied = it
+                changed
+            },
+            discard = { error("plain fallback must keep the media session") },
+            reportFailure = {},
+            now = { now },
+            refreshNotification = {
+                publication.postNotification {
+                    val card = publication.notificationBuilder(base = { StringBuilder("plain") }) {
+                        it.append("+artwork")
+                        if (posted.isEmpty()) throw IllegalStateException("media decoration")
+                    }
+                    posted.add(card.value.toString())
+                    card.complete
+                }
+            },
+        )
+        publication.publish(snapshot)
+        assertEquals(listOf("plain"), posted)
+        now = 1_000
+        publication.publish(snapshot)
+        now = 2_000
+        publication.publish(snapshot)
+        assertEquals(listOf("plain", "plain+artwork"), posted)
+    }
+
+    @Test
+    fun olderSuccessfulPostCannotAcknowledgeNewerMedia() {
+        val first = BridgeSnapshot(phase = Phase.CONNECTED)
+        val latest = first.copy(phase = Phase.WAITING)
+        var applied: BridgeSnapshot? = null
+        var now = 0L
+        val attempts = mutableListOf<BridgeSnapshot?>()
+        lateinit var publication: SystemMediaPublication
+        publication = SystemMediaPublication(
+            update = {
+                val changed = applied !== it
+                applied = it
+                changed
+            },
+            discard = { error("posting must not discard the current presentation") },
+            reportFailure = {},
+            now = { now },
+            refreshNotification = {
+                publication.postNotification {
+                    attempts.add(applied)
+                    when (attempts.size) {
+                        1 -> {
+                            publication.publish(latest)
+                            true // The earlier complete post returns after the newer plain post.
+                        }
+                        2 -> false
+                        else -> true
+                    }
+                }
+            },
+        )
+        publication.publish(first)
+        assertEquals(listOf(first, latest), attempts)
+        now = 1_000
+        publication.publish(latest)
+        now = 2_000
+        publication.publish(latest)
+        assertEquals(listOf(first, latest, latest), attempts)
+    }
+
+    @Test
+    fun discardedMediaStillPublishesWithdrawalOnAnUnchangedSnapshot() {
+        val snapshot = BridgeSnapshot()
+        var fail = true
+        var discards = 0
+        var posts = 0
+        lateinit var publication: SystemMediaPublication
+        publication = SystemMediaPublication(
+            update = {
+                if (fail) throw IllegalStateException("media withdrawal")
+                false
+            },
+            discard = { discards++ },
+            reportFailure = {},
+            now = { 0L },
+            refreshNotification = {
+                publication.postNotification {
+                    posts++
+                    true
+                }
+            },
+        )
+        publication.publish(snapshot)
+        assertEquals(1, discards)
+        assertEquals(0, posts)
+        fail = false
+        publication.publish(snapshot)
+        publication.publish(snapshot)
+        assertEquals(1, posts)
     }
 
     @Test(expected = AssertionError::class)
