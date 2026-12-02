@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
         val incomingCodecEnabled: Boolean,
         val incomingCodecStatus: String?,
         val incomingCodecHint: String?,
+        val capturePaused: Boolean,
     )
 
     private lateinit var form: Form
@@ -521,6 +522,7 @@ class MainActivity : ComponentActivity() {
         screen?.showDeviceSettings(
             device, controls.preference, controls.displayPlan, controls.enabled, controls.receiveEnabled, controls.codecStatus,
             controls.incomingCodecEnabled, controls.incomingCodecStatus, controls.incomingCodecHint,
+            capturePaused = controls.capturePaused,
         )
         bindSetup()
     }
@@ -552,6 +554,7 @@ class MainActivity : ComponentActivity() {
         screen.bindSetup(
             controls.preference, controls.displayPlan, controls.enabled, controls.receiveEnabled, controls.codecStatus,
             controls.incomingCodecEnabled, controls.incomingCodecStatus, controls.incomingCodecHint,
+            capturePaused = controls.capturePaused,
         )
     }
 
@@ -621,6 +624,7 @@ class MainActivity : ComponentActivity() {
             ), displayPlan, enabled,
             enabled || canCancelOpeningPlayback(deviceId, snapshot), codecStatus,
             incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,
+            capturePaused = snapshot.capturePausedFor(deviceId, selected?.device?.id),
         )
     }
 
@@ -803,7 +807,7 @@ class MainActivity : ComponentActivity() {
     private fun changeSend(deviceId: String, enabled: Boolean) {
         val state = BridgeRuntime.snapshot
         if (!ownsForeground || !audioControlsEnabled(deviceId, state)) return
-        if (enabled && state.stats?.receiveOnly == true && activePlan(deviceId, state) != null) return
+        if (enabled && state.capturePausedFor(deviceId, BridgeRuntime.desiredLink?.device?.id)) return
         val preference = peerAudio.read(deviceId)
         val plan = activePlan(deviceId, state)
         if (plan == null) {
