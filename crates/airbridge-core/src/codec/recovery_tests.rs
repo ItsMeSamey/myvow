@@ -894,6 +894,9 @@ fn retained_mode_allows_current_native_slack_to_return_earned_hold() {
                 |token, pcm, concealed, recovery, tag, state| {
                     assert_eq!(token, route);
                     assert!(!concealed);
+                    if ms >= CLUSTER_END_MS {
+                        assert!(state.buffered, "native publication left retained mode at {ms} ms");
+                    }
                     let accepted = shared.enqueue_decoded_playback(
                         token,
                         pcm,
@@ -915,6 +918,9 @@ fn retained_mode_allows_current_native_slack_to_return_earned_hold() {
                     Some(token)
                 },
             );
+            if ms >= CLUSTER_END_MS {
+                assert!(rx.schedule.buffered_source, "receiver left retained mode at {ms} ms");
+            }
             if rx.feedback_due(now) {
                 let before = rx.effective_target_extra();
                 let applied = rx.applied_extra;
