@@ -35,6 +35,7 @@ impl FeedbackRelay {
             replay: ReplayWindow::default(),
             first_counter: 0,
             latest_bound_counter: 0,
+            returns: Default::default(),
             expired_peer: None,
             feedback_counter: 0,
             opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), start),

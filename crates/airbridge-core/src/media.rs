@@ -376,7 +376,7 @@ impl Session {
         }
         self.inner
             .media
-            .request(player_id, action, Instant::now())?;
+            .request(player_id, action, crate::return_probe::control_now())?;
         self.inner.wake_sender();
         Ok(())
     }
@@ -387,7 +387,7 @@ impl Session {
             player_id,
             MediaAction::SeekTo,
             Some(seek),
-            Instant::now(),
+            crate::return_probe::control_now(),
         )?;
         self.inner.wake_sender();
         Ok(())
@@ -395,14 +395,14 @@ impl Session {
 
     /// Claim a peer control once. Complete it with the platform result.
     pub fn take_media_controls(&self) -> Vec<MediaControl> {
-        self.inner.media.take(Instant::now()).into_iter().collect()
+        self.inner.media.take(crate::return_probe::control_now()).into_iter().collect()
     }
 
     /// Leave a control unclaimed while its player is still reporting an earlier action.
     pub fn take_media_controls_excluding(&self, player_ids: &[u32]) -> Vec<MediaControl> {
         self.inner
             .media
-            .take_excluding(Instant::now(), player_ids)
+            .take_excluding(crate::return_probe::control_now(), player_ids)
             .into_iter()
             .collect()
     }
@@ -760,7 +760,7 @@ impl MediaState {
         data.snapshot_id = data.snapshot_id.saturating_add(1);
         data.snapshots.refresh();
         let revision = data.snapshot_id;
-        data.artwork.peer_reauthenticated(revision, Instant::now());
+        data.artwork.peer_reauthenticated(revision, crate::return_probe::control_now());
     }
 
     pub(crate) fn bind_peer(&self, epoch: Option<[u8; 16]>) {
@@ -788,8 +788,8 @@ impl MediaState {
         let local_items = std::mem::take(&mut data.snapshots.local_items);
         data.snapshots = SnapshotDelivery::default();
         data.snapshots.local_items = local_items;
-        data.artwork.bound(Instant::now());
-        data.latest_probe = epoch.map(|_| Instant::now());
+        data.artwork.bound(crate::return_probe::control_now());
+        data.latest_probe = epoch.map(|_| crate::return_probe::control_now());
         data.timing = None;
         self.control_ready.notify_all();
     }
@@ -980,7 +980,7 @@ impl MediaState {
     }
 
     pub(crate) fn receive(&self, kind: Kind, payload: &[u8]) -> bool {
-        self.receive_at(kind, payload, Instant::now())
+        self.receive_at(kind, payload, crate::return_probe::control_now())
     }
 
     fn receive_at(&self, kind: Kind, payload: &[u8], now: Instant) -> bool {

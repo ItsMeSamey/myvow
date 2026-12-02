@@ -584,6 +584,9 @@ fn packet(id: u64, route: AudioRoute, value: u8) -> [u8; MESSAGE_BYTES] {
 }
 
 #[cfg(test)]
+mod return_ack_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread};

@@ -1,3 +1,5 @@
+mod return_probe_edges;
+pub(crate) mod primary_return_blackout;
 mod send_codec;
 mod audio_accounting;
 mod audio_repair_flow;
@@ -266,6 +268,7 @@ fn only_a_bound_peers_own_ping_advertises_its_decoder() {
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 0,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
@@ -379,7 +382,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
     };
     let probe = |checkpoint, fail_combined| {
         let mut sent = Vec::new();
-        s.send_heartbeat(bind(), checkpoint, None, || true, |_, kind, bytes| {
+        s.send_heartbeat(bind(), checkpoint, false, None, || true, |_, kind, bytes| {
             sent.push((kind, bytes.to_vec()));
             !(fail_combined && bytes.len() == silence_run::TIMED_PING_SPAN_BYTES)
         }, s.audio_evidence.link_generation.load(Ordering::Acquire));
@@ -418,7 +421,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
     check_split(&failed[1..], true); // local send failure falls back immediately
     let current = std::cell::Cell::new(true);
     let mut retired = Vec::new();
-    s.send_heartbeat(bind(), Some(span), None, || current.get(), |_, kind, bytes| {
+    s.send_heartbeat(bind(), Some(span), false, None, || current.get(), |_, kind, bytes| {
         retired.push((kind, bytes.to_vec()));
         !current.replace(false)
     }, s.audio_evidence.link_generation.load(Ordering::Acquire));
@@ -1331,6 +1334,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 0,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
@@ -1440,6 +1444,7 @@ fn snapshot_receipt_only_completes_the_current_binding_and_reauthentication_repu
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 0,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
@@ -1487,29 +1492,36 @@ fn snapshot_receipt_only_completes_the_current_binding_and_reauthentication_repu
 fn liveness_queue_rechecks_duplicates_without_extending_a_stale_link() {
     // Stop both workers before injecting decoded state. No datagrams are sent:
     // Audio, Pong, Goodbye and ignored Established input are handled in memory.
-    let session = Session::start(Config {
-        bind: bind(),
-        mode: Mode::Host,
-        key: PairingKey::generate().unwrap(),
-    })
-    .unwrap();
-    session.shutdown();
+    fn parked_fixture() -> (Session, Receiver, Instant) {
+        let session = Session::start(Config {
+            bind: bind(),
+            mode: Mode::Host,
+            key: PairingKey::generate().unwrap(),
+        })
+        .unwrap();
+        session.shutdown();
+        let shared = &session.inner;
+        shared.stopped.store(false, Ordering::Release);
+        let now = Instant::now();
+        let receiver = Receiver {
+            activity: ReceiveActivity::default(),
+            peer: None,
+            pending: None,
+            last_seen: now,
+            replay: ReplayWindow::default(),
+            first_counter: 0,
+            latest_bound_counter: 0,
+            returns: Default::default(),
+            expired_peer: None,
+            feedback_counter: 0,
+            opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
+            quality: quality::QualitySample::default(),
+        };
+        (session, receiver, now)
+    }
+
+    let (session, mut receiver, now) = parked_fixture();
     let shared = &session.inner;
-    shared.stopped.store(false, Ordering::Release);
-    let now = Instant::now();
-    let mut receiver = Receiver {
-        activity: ReceiveActivity::default(),
-        peer: None,
-        pending: None,
-        last_seen: now,
-        replay: ReplayWindow::default(),
-        first_counter: 0,
-        latest_bound_counter: 0,
-        expired_peer: None,
-        feedback_counter: 0,
-        opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
-        quality: quality::QualitySample::default(),
-    };
     let peer = Peer {
         addr: "127.0.0.1:49760".parse().unwrap(),
         epoch: [1; 16],
@@ -1703,9 +1715,18 @@ fn liveness_queue_rechecks_duplicates_without_extending_a_stale_link() {
     assert!(receiver.expired_peer.is_none());
     assert_eq!(generation(), before_close + 1);
 
-    shared.stopped.store(false, Ordering::Release);
+    // Goodbye is terminal for its Session. Start the independent drain cases
+    // with a fresh binding and prime its replay floor through connect.
+    let (session, mut receiver, now) = parked_fixture();
+    let shared = &session.inner;
+    assert!(!shared.remote_disconnected.load(Ordering::Acquire));
     receiver.connect(shared, peer, 40, || {});
+    assert_eq!(shared.current_peer(), Some(peer));
+    receiver.handle_liveness_read(shared, frame(Kind::Pong, 41));
+    assert_eq!(receiver.latest_bound_counter, 41);
+    let generation = || shared.audio_evidence.link_generation.load(Ordering::Acquire);
     let before_time_cap = generation();
+    let aged_seen = now - LINK_TIMEOUT;
     receiver.last_seen = aged_seen;
     let elapsed = std::cell::Cell::new(Duration::ZERO);
     reads = 0;
@@ -1715,7 +1736,7 @@ fn liveness_queue_rechecks_duplicates_without_extending_a_stale_link() {
         |receiver| {
             reads += 1;
             elapsed.set(elapsed.get() + Duration::from_millis(2));
-            receiver.handle_liveness_read(shared, frame(Kind::Pong, 40))
+            receiver.handle_liveness_read(shared, frame(Kind::Pong, 41))
         },
         || now + elapsed.get(),
     );
@@ -2003,6 +2024,7 @@ fn authenticated_route_intents_reject_conflicts_and_stale_frames() {
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 0,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
@@ -2353,6 +2375,7 @@ fn only_the_expired_peers_fresh_pending_recovery_can_preserve_its_socket() {
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 20,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
@@ -3082,6 +3105,7 @@ fn combined_floor_first_authenticated_silence_uses_latest_committed_preference()
         replay: ReplayWindow::default(),
         first_counter: 0,
         latest_bound_counter: 0,
+        returns: Default::default(),
         expired_peer: None,
         feedback_counter: 0,
         opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now)

@@ -394,6 +394,7 @@ fn run_with(
             replay,
             first_counter,
             latest_bound_counter: first_counter,
+            returns: Default::default(),
             expired_peer: None,
             feedback_counter: first_counter,
             opus: playback(start),

@@ -1,4 +1,4 @@
-//! Local RTT qualification only: wire parsing, liveness and probe cadence are unchanged.
+//! Local evidence for existing heartbeat echoes and repair feedback.
 //! Admission to feedback retains the existing <=750 ms RTT gate. After admission,
 //! repair's original report (500/750 ms) and capacity (5 s) receipts govern its
 //! allowances; this does not add a second RTT expiry policy to each packet.
@@ -19,12 +19,37 @@ pub(crate) struct Sample {
     pub(crate) rtt_us: u64,
     pub(crate) received_at: Stamp,
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum Echo { Basic, Timed(u64) }
+impl Echo {
+    pub(crate) fn expected(ping:&[u8])->Option<Self> {
+        match ping.len(){
+            8 | crate::silence_run::PING_SPAN_BYTES=>Some(Self::Basic),
+            crate::silence_run::TIMED_PING_SPAN_BYTES=>Some(Self::Timed(u64::from_le_bytes(ping[crate::silence_run::PING_SPAN_BYTES..].try_into().ok()?))),
+            _=>None,
+        }
+    }
+    fn accepts(self, returned:Self)->bool {
+        // A peer without the clock extension echoes only the opaque cookie
+        // on every Ping. A returned clock extension must match the one sent.
+        match returned { Self::Basic=>true, Self::Timed(_)=>self==returned }
+    }
+    pub(crate) fn observed(pong:&[u8],cookie:u64)->Option<Self>{
+        let stamp=u64::from_le_bytes(pong.get(..8)?.try_into().ok()?);
+        if stamp!=(cookie|crate::PING_OPUS_DECODER|crate::PING_CODEC_PROFILES) {return None;}
+        match pong.len() {
+            8=>Some(Self::Basic),
+            32=>Some(Self::Timed(u64::from_le_bytes(pong[8..16].try_into().ok()?))),
+            _=>None,
+        }
+    }
+}
 #[derive(Clone, Copy)]
-struct Pong { at: Time, rtt_us: u64 }
+struct Pong { at:Time,rtt_us:u64,echo:Option<Echo> }
 #[derive(Clone, Copy)]
 struct Probe {
-    token: u64, generation: u64, cookie: u64, sent: Time,
-    accepted: bool, pong: Option<Pong>, consumed: bool,
+    token:u64,generation:u64,cookie:u64,sent:Time,expected:Option<Echo>,
+    accepted:bool,pong:Option<Pong>,consumed:bool,
 }
 #[derive(Default)]
 struct State { probes: [Option<Probe>; SLOTS], next: u64, latest: Option<Sample>, latest_token: u64 }
@@ -45,12 +70,16 @@ fn qualify(probe: Probe, pong: Pong) -> Option<Sample> {
 }
 impl Evidence {
     // No lock is held over a send; contention loses an observation, never blocks audio.
+    #[cfg(test)]
     pub(crate) fn begin(&self, generation: u64, cookie: u64, sent: Time) -> Option<u64> {
+        self.begin_wire(generation, cookie, sent, Some(Echo::Basic))
+    }
+    pub(crate) fn begin_wire(&self, generation: u64, cookie: u64, sent: Time, expected:Option<Echo>) -> Option<u64> {
         let mut state = self.0.try_lock().ok()?;
         state.next = state.next.checked_add(1)?;
         let token = state.next;
         state.probes[token as usize % SLOTS] = Some(Probe {
-            token, generation, cookie, sent, accepted: false, pong: None, consumed: false,
+            token, generation, cookie, sent, expected, accepted: false, pong: None, consumed: false,
         });
         Some(token)
     }
@@ -67,7 +96,11 @@ impl Evidence {
         }
         state.probes[slot] = Some(probe);
     }
+    #[cfg(test)]
     pub(crate) fn pong(&self, generation: u64, cookie: u64, at: Time, rtt_us: u64) {
+        self.pong_with_echo(generation, cookie, at, rtt_us, Some(Echo::Basic));
+    }
+    pub(crate) fn pong_with_echo(&self, generation: u64, cookie: u64, at: Time, rtt_us: u64, echo:Option<Echo>) {
         let Ok(mut state) = self.0.try_lock() else { return; };
         let Some((slot, _)) = state.probes.iter().enumerate()
             .filter_map(|(index, p)| p.filter(|p| p.generation == generation
@@ -75,7 +108,7 @@ impl Evidence {
             .max_by_key(|(_, token)| *token)
         else { return; };
         let mut probe = state.probes[slot].unwrap();
-        let pong = Pong { at, rtt_us };
+        let pong = Pong { at, rtt_us, echo };
         probe.pong = Some(pong);
         if probe.accepted {
             probe.consumed = true;
@@ -90,6 +123,31 @@ impl Evidence {
             state.latest_token = token;
             state.latest = Some(sample);
         }
+    }
+    pub(crate) fn fence(&self) -> Option<u64> {
+        Some(self.0.try_lock().ok()?.next)
+    }
+
+    pub(crate) fn confirmed_after(
+        &self,
+        generation: u64,
+        fence: u64,
+        entered: Stamp,
+        now: Time,
+    ) -> Option<(Time, u64)> {
+        let state = self.0.try_lock().ok()?;
+        if state.latest_token<=fence {return None;}
+        state.probes.iter().flatten().filter_map(|&probe|{
+            let pong=probe.pong?;
+            let expected=probe.expected?;
+            if probe.token<=fence || probe.generation!=generation || !probe.accepted || !probe.consumed
+                || !expected.accepts(pong.echo?) || probe.sent.age?<entered || now.active<pong.at.active
+                || now.age_since(pong.at.age?)?>Duration::from_millis(750)
+                || state.probes.iter().flatten().any(|p|p.token!=probe.token && p.generation==generation && p.cookie==probe.cookie)
+            {return None;}
+            qualify(probe,pong)?;
+            Some((probe.token,pong))
+        }).max_by_key(|(token,_)|*token).map(|(_,pong)|(pong.at,pong.rtt_us))
     }
     pub(crate) fn fresh(&self, generation: u64, now: Time) -> Option<Sample> {
         self.0.try_lock().ok()?.latest.filter(|sample|
@@ -166,4 +224,38 @@ mod tests {
         assert!(evidence.fresh(1, point(base, 18, 18)).is_none());
         drop(held);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_quiet_echo_shapes_match_the_sent_cookie_and_any_returned_clock() {
+    use crate::{PING_CODEC_PROFILES,PING_OPUS_DECODER,silence_run};
+    use std::time::Instant;
+    let base=Instant::now();
+    let sent=Time::model(base);
+    let received=Time::model(base+Duration::from_millis(10));
+    let mut ping=[0;silence_run::TIMED_PING_SPAN_BYTES];
+    let cookie=123u64;
+    ping[..8].copy_from_slice(&(cookie|PING_CODEC_PROFILES|PING_OPUS_DECODER).to_le_bytes());
+    ping[silence_run::PING_SPAN_BYTES..].copy_from_slice(&77u64.to_le_bytes());
+    let mut pong=[0;32];
+    pong[..8].copy_from_slice(&ping[..8]);
+    pong[8..16].copy_from_slice(&77u64.to_le_bytes());
+    let check=|ping:&[u8],pong:&[u8]|{
+        let ledger=Evidence::default();
+        let token=ledger.begin_wire(3,cookie,sent,Echo::expected(ping));
+        ledger.complete(token,true);
+        ledger.pong_with_echo(3,cookie,received,10000,Echo::observed(pong,cookie));
+        ledger.confirmed_after(3,0,sent.age.unwrap(),received).is_some()
+    };
+    assert!(check(&ping[..8],&pong[..8]));
+    assert!(check(&ping[..silence_run::PING_SPAN_BYTES],&pong[..8]));
+    assert!(check(&ping,&pong));
+    // A receiver without clock exchange support returns the exact basic echo.
+    assert!(check(&ping,&pong[..8]));
+    assert!(!check(&ping[..8],&pong));
+    pong[8]^=1;
+    assert!(!check(&ping,&pong));
+    pong[7]^=0x80;
+    assert!(!check(&ping,&pong[..8]));
 }
