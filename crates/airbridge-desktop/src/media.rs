@@ -329,6 +329,40 @@ struct ArtworkPublication {
     decode: Decode,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ArtworkUpdate {
+    Keep,
+    Acquire,
+    Replace,
+}
+
+impl ArtworkPublication {
+    fn update(
+        &self,
+        track: Option<&Arc<ArtworkTrack>>,
+        item: ArtworkItem,
+        source: Option<&LocalArtworkKey>,
+        now: Instant,
+    ) -> ArtworkUpdate {
+        if track != Some(&self.track) || item != self.item {
+            return ArtworkUpdate::Replace;
+        }
+        // A failed local open is not an authoritative source removal. Keep the
+        // published cover and retry acquisition on the next ordinary scan.
+        let Some(source) = source else {
+            return ArtworkUpdate::Keep;
+        };
+        if source != &self.source {
+            return ArtworkUpdate::Replace;
+        }
+        if self.retry_after.is_some_and(|retry| now >= retry) {
+            ArtworkUpdate::Acquire
+        } else {
+            ArtworkUpdate::Keep
+        }
+    }
+}
+
 impl Players {
     fn publish(&mut self, link: &Session, stopped: &AtomicBool) {
         self.artwork
@@ -344,22 +378,23 @@ impl Players {
             let source = acquisition.source(track.map(|track| track.uri.as_str()));
             let item = player.artwork_item();
             if let Some(previous) = self.artwork.get(&id) {
-                let unchanged = track == Some(&previous.track)
-                    && item == previous.item
-                    && source.as_ref().map(LocalArtwork::key) == Some(&previous.source);
-                if unchanged {
-                    if previous
-                        .retry_after
-                        .is_none_or(|retry| Instant::now() < retry)
-                    {
+                match previous.update(
+                    track,
+                    item,
+                    source.as_ref().map(LocalArtwork::key),
+                    Instant::now(),
+                ) {
+                    ArtworkUpdate::Keep => {
                         acquisition.decoded(previous.decode);
                         continue;
                     }
-                } else {
-                    if link.publish_media_artwork(id, None).is_err() {
-                        continue;
+                    ArtworkUpdate::Acquire => {}
+                    ArtworkUpdate::Replace => {
+                        if link.publish_media_artwork(id, None).is_err() {
+                            continue;
+                        }
+                        self.artwork.remove(&id);
                     }
-                    self.artwork.remove(&id);
                 }
             }
             if let (Some(track), Some(source)) = (track, source) {
@@ -1445,6 +1480,135 @@ mod tests {
             track_list_checked_at: None,
             track,
         }
+    }
+
+    fn artwork_publication_fixture(uri: &str) -> ArtworkPublication {
+        let source = LocalArtwork::from_mpris_uri(uri).unwrap();
+        ArtworkPublication {
+            track: Arc::new(ArtworkTrack {
+                path: Some("/fixture/item".into()),
+                title: Some("Fixture".into()),
+                artists: Value::Null,
+                url: None,
+                uri: uri.into(),
+            }),
+            item: ArtworkItem::Identified(1),
+            source: match source.key() {
+                LocalArtworkKey::File {
+                    path,
+                    device,
+                    inode,
+                    size,
+                    modified,
+                    changed,
+                } => LocalArtworkKey::File {
+                    path: path.clone(),
+                    device: *device,
+                    inode: *inode,
+                    size: *size,
+                    modified: *modified,
+                    changed: *changed,
+                },
+                _ => panic!("file fixture"),
+            },
+            retry_after: None,
+            decode: Decode::Submitted,
+        }
+    }
+
+    #[test]
+    fn artwork_acquisition_failure_preserves_cached_cover_and_recovery() {
+        let fixture = crate::media_art::local_cover_fixture();
+        let source = LocalArtwork::from_mpris_uri(fixture.uri()).unwrap();
+        let LocalArtworkKey::File { path, .. } = source.key() else {
+            panic!("file fixture")
+        };
+        let directory = path.parent().unwrap();
+        let absent = directory.with_extension("temporarily-unavailable");
+        let previous = artwork_publication_fixture(fixture.uri());
+        let now = Instant::now();
+        // Move the containing directory, preserving the image inode and timestamps.
+        std::fs::rename(directory, &absent).unwrap();
+        let unavailable = LocalArtwork::from_mpris_uri(fixture.uri());
+        std::fs::rename(&absent, directory).unwrap();
+        assert!(unavailable.is_none());
+        assert_eq!(
+            previous.update(Some(&previous.track), previous.item, None, now),
+            ArtworkUpdate::Keep
+        );
+        let recovered = LocalArtwork::from_mpris_uri(fixture.uri()).unwrap();
+        assert_eq!(
+            previous.update(
+                Some(&previous.track),
+                previous.item,
+                Some(recovered.key()),
+                now
+            ),
+            ArtworkUpdate::Keep
+        );
+    }
+
+    #[test]
+    fn artwork_authoritative_removal_and_changed_source_replace_cached_cover() {
+        let fixture = crate::media_art::local_cover_fixture();
+        let replacement = crate::media_art::local_cover_fixture();
+        let previous = artwork_publication_fixture(fixture.uri());
+        let next = LocalArtwork::from_mpris_uri(replacement.uri()).unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            previous.update(None, previous.item, None, now),
+            ArtworkUpdate::Replace
+        );
+        assert_eq!(
+            previous.update(Some(&previous.track), ArtworkItem::Identified(2), None, now),
+            ArtworkUpdate::Replace
+        );
+        assert_eq!(
+            previous.update(Some(&previous.track), previous.item, Some(next.key()), now),
+            ArtworkUpdate::Replace
+        );
+        let changed_track = Arc::new(ArtworkTrack {
+            uri: replacement.uri().into(),
+            path: previous.track.path.clone(),
+            title: previous.track.title.clone(),
+            artists: Value::Null,
+            url: None,
+        });
+        assert_eq!(
+            previous.update(Some(&changed_track), previous.item, None, now),
+            ArtworkUpdate::Replace
+        );
+    }
+
+    #[test]
+    fn artwork_failed_publication_retries_after_source_recovers() {
+        let fixture = crate::media_art::local_cover_fixture();
+        let mut previous = artwork_publication_fixture(fixture.uri());
+        let now = Instant::now();
+        previous.decode = Decode::Failed;
+        previous.retry_after = Some(now + RESCAN);
+        assert_eq!(
+            previous.update(
+                Some(&previous.track),
+                previous.item,
+                Some(&previous.source),
+                now
+            ),
+            ArtworkUpdate::Keep
+        );
+        assert_eq!(
+            previous.update(Some(&previous.track), previous.item, None, now + RESCAN),
+            ArtworkUpdate::Keep
+        );
+        assert_eq!(
+            previous.update(
+                Some(&previous.track),
+                previous.item,
+                Some(&previous.source),
+                now + RESCAN
+            ),
+            ArtworkUpdate::Acquire
+        );
     }
 
     #[test]
