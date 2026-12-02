@@ -100,6 +100,7 @@ mod async_route_ack_tests {
             _media: None,
             remote_players: Default::default(),
             media_presentation: Default::default(),
+            media_peer_revision: None,
             session: Arc::clone(desktop),
             connection_deadline: Instant::now(),
             has_connected: true,

@@ -781,6 +781,292 @@ fn lc3_hold_release_cannot_spend_originals_from_a_retired_output_route() {
     assert_eq!(playback.target_extra, 14 * FRAMES_PER_MS);
 }
 
+#[cfg(feature = "audio-latency")]
+#[test]
+fn retained_mode_allows_current_native_slack_to_return_earned_hold() {
+    use crate::latency::CaptureTiming;
+    use crate::playback_preroll::startup_test_session;
+    use std::sync::atomic::Ordering;
+
+    const HORIZON_MS: u64 = 20_000;
+    const CALLBACK: usize = 192;
+    const NATIVE: usize = FRAME_SAMPLES / CHANNELS;
+    const EXTRA: usize = 2 * FRAMES_PER_MS;
+    const CLUSTER_END_MS: u64 = 820;
+    const MARKER_FRAME: usize = 240 + crate::lc3::DELAY_FRAMES;
+
+    #[derive(Debug)]
+    struct Witness {
+        pre_return: (usize, usize, usize),
+        returned_steps: Vec<(u64, usize)>,
+        buffered_at_end: bool,
+        hold_at_end: usize,
+        written: usize,
+        read: usize,
+        queued: usize,
+        output_frames: usize,
+        learned: ([usize; 3], usize),
+        progressive: usize,
+        tail: Vec<(u64, u64)>,
+    }
+
+    let origin = Instant::now();
+    let inputs = encoded_units(1, (HORIZON_MS / 10 + 1) as usize);
+    let run = |retain_old_veto: bool| {
+        let session = startup_test_session();
+        let shared = session.inner.as_ref();
+        let q = &shared.playback;
+        let p = &shared.playout;
+        let route = p.recovery_epoch();
+        let mut rx =
+            Playback::new(PrimaryDecoder::new().unwrap(), origin).with_protection_floor(100);
+        let floor = rx.floor_frames();
+        assert_eq!(floor, 28 * FRAMES_PER_MS);
+        let mut first_source = None;
+        let mut entered = None;
+        let mut accepted = 0usize;
+        let mut written = 0usize;
+        let mut read = 0usize;
+        let mut output_frames = 0usize;
+        let mut pre_return = None;
+        let mut returned_steps = Vec::new();
+        let mut tail = Vec::new();
+
+        for ms in 0..=HORIZON_MS {
+            let now = origin + Duration::from_millis(ms);
+            q.set_demand_worker_test_time(Some(now));
+            if ms == 300 {
+                // Start both arms with the same previously corroborated hold.
+                // Seed only the prior observation, not PCM, cursor, mode or debt.
+                // Production growth must add those 96 frames to this live route.
+                assert_eq!(rx.measured_hold.route, Some(route));
+                let missed = |received: Instant| MissedOriginal {
+                    route,
+                    deadline: received - Duration::from_millis(2),
+                    applied: floor,
+                };
+                let first = origin + Duration::from_millis(10);
+                let second = origin + Duration::from_millis(270);
+                assert!(!rx.measured_hold.observe(1, first, missed(first)));
+                rx.measured_hold
+                    .timely(2, origin + Duration::from_millis(140));
+                assert!(rx.measured_hold.observe(3, second, missed(second)));
+                assert_eq!(rx.effective_target_extra(), floor + EXTRA);
+                assert_eq!(rx.applied_extra, floor);
+            }
+            let arrivals: &[u64] = match ms {
+                800 | 810 => &[],
+                CLUSTER_END_MS => &[800, 810, 820],
+                _ if ms.is_multiple_of(10) => std::slice::from_ref(&ms),
+                _ => &[],
+            };
+            for &capture_ms in arrivals {
+                let seq = capture_ms / 10;
+                assert_eq!(seq as usize, accepted);
+                let tag = AudioTag {
+                    frame: MARKER_FRAME,
+                    timing: CaptureTiming {
+                        time_ns: (capture_ms + 5) * 1_000_000,
+                        uncertainty_ns: 0,
+                    },
+                };
+                assert!(matches!(
+                    rx.ingest_record(
+                        &frame(seq as usize, 1, &inputs[seq as usize], None),
+                        now,
+                        Some(tag),
+                        false,
+                        Some(shared.playback_capacity().1),
+                    ),
+                    Arrival::Accepted { .. }
+                ));
+                accepted += 1;
+                if rx.schedule.buffered_source {
+                    entered.get_or_insert(ms);
+                }
+            }
+            rx.drain_to_route_budget(
+                now,
+                Some(shared),
+                4,
+                || shared.playback_capacity(),
+                |&token, frames, step| shared.reuse_playback_reserve(token, frames, step),
+                |token, pcm, concealed, recovery, tag, state| {
+                    assert_eq!(token, route);
+                    assert!(!concealed);
+                    if ms >= CLUSTER_END_MS {
+                        assert!(state.buffered, "native publication left retained mode at {ms} ms");
+                    }
+                    let accepted = shared.enqueue_decoded_playback(
+                        token,
+                        pcm,
+                        recovery,
+                        state,
+                        |cursor, samples| {
+                            shared.latency.playback.store_decoded(
+                                cursor,
+                                samples,
+                                pcm.len(),
+                                tag,
+                                shared.latency.epoch.load(Ordering::Acquire),
+                                token,
+                            );
+                        },
+                    );
+                    assert_eq!(accepted, pcm.len());
+                    written += accepted / CHANNELS;
+                    Some(token)
+                },
+            );
+            if ms >= CLUSTER_END_MS {
+                assert!(rx.schedule.buffered_source, "receiver left retained mode at {ms} ms");
+            }
+            if rx.feedback_due(now) {
+                let before = rx.effective_target_extra();
+                let applied = rx.applied_extra;
+                let evidence = rx.hold_recovery.originals;
+                if retain_old_veto && rx.schedule.buffered_source {
+                    // Model only the old blanket veto. All schedule, decoder,
+                    // admission, timestamps and release math remain shared.
+                    for source in rx.hold_recovery.originals.iter_mut().flatten() {
+                        source.release_slack = None;
+                    }
+                }
+                assert!(rx
+                    .feedback_for_route(now, route)
+                    .is_none_or(|loss| loss == 0));
+                let after = rx.effective_target_extra();
+                if after < before {
+                    assert!(rx.schedule.buffered_source);
+                    let receipts = evidence.iter().flatten().map(|slot| slot.received);
+                    let span = receipts.clone().max().unwrap() - receipts.min().unwrap();
+                    let slack = evidence
+                        .iter()
+                        .flatten()
+                        .map(|slot| {
+                            let (source_hold, slack) = slot.release_slack.unwrap();
+                            assert_eq!(source_hold, applied);
+                            slack
+                        })
+                        .min()
+                        .unwrap();
+                    assert!(span >= Duration::from_millis(50));
+                    assert!(slack >= frame_duration(applied.saturating_sub(after)));
+                    eprintln!("retained hold step at {ms} ms route={route} applied={applied} target={after} span={span:?} minimum_slack={slack:?}");
+                    returned_steps.push((ms, before - after));
+                }
+            }
+            if ms.is_multiple_of(4) {
+                let mut samples = [0; CALLBACK * CHANNELS];
+                let entry = q.demand_callback_entry(CALLBACK);
+                let start = q.read_cursor();
+                let (rendered, timing, observed) =
+                    session.consume_timed_playback(&mut samples, route, entry);
+                assert!(observed);
+                assert_eq!(rendered.dropped_frames, 0);
+                read += q.read_cursor().wrapping_sub(start) / CHANNELS;
+                output_frames += CALLBACK;
+                if timing.samples != 0 {
+                    first_source.get_or_insert(ms);
+                }
+                if first_source.is_some() {
+                    assert_eq!(timing.samples, samples.len());
+                    assert!(!rendered.underrun);
+                }
+                if let Some((frame, tag)) = timing.marker.filter(|_| ms >= HORIZON_MS - 1000) {
+                    assert_eq!(tag.route_epoch, route);
+                    assert_eq!(
+                        rendered.source.unwrap().output_for(tag.cursor).unwrap().0,
+                        frame
+                    );
+                    assert!(frame * CHANNELS + 1 < timing.samples);
+                    let ordinal = tag.timing.time_ns / 10_000_000;
+                    let age_ns = ms * 1_000_000
+                        + frame as u64 * 1_000_000_000 / u64::from(SAMPLE_RATE)
+                        - tag.timing.time_ns;
+                    tail.push((ordinal, age_ns));
+                }
+            }
+            if ms == 4_000 {
+                assert!(rx.schedule.buffered_source);
+                assert_eq!(rx.applied_extra, floor + EXTRA);
+                pre_return = Some((written, read, q.len() / CHANNELS));
+            }
+            assert_eq!(written, read + q.len() / CHANNELS);
+        }
+        assert_eq!(accepted, inputs.len());
+        assert_eq!(entered, Some(CLUSTER_END_MS));
+        assert!(first_source.is_some_and(|ms| ms < 100));
+        assert_eq!(p.recovery_epoch(), route);
+        let evidence = rx.take_decode_evidence();
+        assert_eq!(evidence.plc_frames, 0);
+        assert_eq!(evidence.deadline_misses.slots, 0);
+        assert_eq!(evidence.reorder_discarded_slots, 0);
+        assert_eq!(evidence.retired_silent_frames, 0);
+        assert_eq!(
+            evidence.original_frames as usize,
+            rx.next.unwrap() as usize * NATIVE
+        );
+        Witness {
+            pre_return: pre_return.unwrap(),
+            returned_steps,
+            buffered_at_end: rx.schedule.buffered_source,
+            hold_at_end: rx.applied_extra,
+            written,
+            read,
+            queued: q.len() / CHANNELS,
+            output_frames,
+            learned: p.measured_frame_ledger(),
+            progressive: p.learned_repayment_research_state().2,
+            tail,
+        }
+    };
+
+    let old = run(true);
+    let guarded = run(false);
+    eprintln!("retained hold release old={old:?} guarded={guarded:?}");
+    assert_eq!(old.pre_return, guarded.pre_return);
+    assert!(old.buffered_at_end && guarded.buffered_at_end);
+    assert!(old.returned_steps.is_empty());
+    assert_eq!(guarded.returned_steps.len(), 2);
+    assert_eq!(
+        guarded
+            .returned_steps
+            .iter()
+            .map(|&(_, frames)| frames)
+            .sum::<usize>(),
+        EXTRA
+    );
+    assert_eq!(
+        (old.hold_at_end, guarded.hold_at_end),
+        (30 * FRAMES_PER_MS, 28 * FRAMES_PER_MS)
+    );
+    assert_eq!(old.learned, ([0, 0, 0], 0));
+    let ([issued, splice, native], pending) = guarded.learned;
+    assert_eq!((issued, pending), (EXTRA, 0));
+    assert_eq!(splice + native + guarded.progressive, issued);
+    assert_eq!(old.output_frames, guarded.output_frames);
+    assert_eq!(old.written, guarded.written);
+    assert_eq!(guarded.read, old.read + EXTRA);
+    assert_eq!(old.queued, guarded.queued + EXTRA);
+    let matched = old
+        .tail
+        .iter()
+        .filter_map(|&(ordinal, old_age)| {
+            guarded
+                .tail
+                .iter()
+                .find(|&&(seq, _)| seq == ordinal)
+                .map(|&(_, new_age)| old_age as i64 - new_age as i64)
+        })
+        .collect::<Vec<_>>();
+    assert!(matched.len() >= 50);
+    assert!(
+        matched.iter().all(|&advance| advance >= 1_000_000),
+        "the matched native markers must establish a real output-age decrease: {matched:?}"
+    );
+}
+
 #[test]
 fn lc3_old_receipts_cannot_turn_a_feedback_gap_into_healthy_evidence() {
     let start = Instant::now();
