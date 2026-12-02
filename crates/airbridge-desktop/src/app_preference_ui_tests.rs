@@ -1043,13 +1043,51 @@ fn unset_incoming_codec_uses_current_native_observation_and_keeps_saved_choice()
     let view = snapshot.saved_preferences.get_mut(&peer).unwrap();
     view.desired = view.desired.edited_codec_profile(1, SendCodecPreference::default(), 0).unwrap();
     app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.peer_audio_device().unwrap().id, peer);
     assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+
+    // An unpinned active view follows the live peer. Changing that target
+    // closes its old picker/page; peer1's own observed Opus is legitimate.
+    app.activate(Field::PeerReceiveCodec);
+    assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
     snapshot.saved_preferences.get_mut(&peer).unwrap().desired = AudioPreferences::default();
     snapshot.live.as_mut().unwrap().peer = Some(snapshot.known_peers[1].clone());
     app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.page, Page::Home);
+    assert!(app.overlay.is_none());
+    assert_eq!(app.peer_audio_device().unwrap().id, snapshot.known_peers[1].id);
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Opus);
+
+    // Pin the selected link to peer0 before testing a different live peer's
+    // observation. This is a cross-peer negative, not another retarget.
+    snapshot.selected = Some(SelectedLink {
+        id: "codec-link".into(),
+        peer: snapshot.known_peers[0].clone(),
+        audio_warning: None,
+    });
+    app.apply_snapshot(snapshot.clone());
+    app.activate(Field::PeerAudio);
+    assert_eq!(app.page, Page::PeerAudio);
+    assert_eq!(app.peer_audio_device().unwrap().id, peer);
     assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(!app.peer_incoming_codec_editable());
+
+    // A matching bound peer without an observed encoding retains the unset
+    // wire presentation; no codec is inferred from another stream.
     snapshot.live.as_mut().unwrap().peer = Some(snapshot.known_peers[0].clone());
+    snapshot.live.as_mut().unwrap().stats.rx_audio_encoding = None;
+    app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.peer_audio_device().unwrap().id, peer);
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(app.peer_incoming_codec_editable());
+
+    // Even a remembered Opus observation is unavailable after unbinding.
+    snapshot.live.as_mut().unwrap().stats.rx_audio_encoding = Some(airbridge_core::ReceivedAudioEncoding {
+        codec: SendCodec::Opus, channels: 2, bitrate_bps: None,
+    });
     snapshot.live.as_mut().unwrap().stats.peer = None;
     app.apply_snapshot(snapshot);
+    assert_eq!(app.peer_audio_device().unwrap().id, peer);
     assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(!app.peer_incoming_codec_editable());
 }
