@@ -91,12 +91,14 @@ impl MeasuredHold {
         self.target != previous
     }
 
-    pub(super) fn decay(&mut self, now: Instant) {
+    pub(super) fn target_after_decay(&self, now: Instant) -> usize {
         if self
             .corroborated_at
             .is_some_and(|at| now >= at + LATE_HOLD_WINDOW)
         {
-            self.target = self.target.saturating_sub(FRAMES_PER_MS);
+            self.target.saturating_sub(FRAMES_PER_MS)
+        } else {
+            self.target
         }
     }
 }
@@ -222,8 +224,10 @@ mod tests {
         assert!(!observe(&mut hold, 5, third, 6));
         hold.timely = Some((6, fourth));
         assert!(!observe(&mut hold, 7, fourth, 7));
-        hold.decay(second + LATE_HOLD_WINDOW);
-        assert_eq!(hold.target, CAP - FRAMES_PER_MS);
+        assert_eq!(
+            hold.target_after_decay(second + LATE_HOLD_WINDOW),
+            CAP - FRAMES_PER_MS,
+        );
     }
 
     #[test]
