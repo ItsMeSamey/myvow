@@ -305,13 +305,13 @@ internal class BridgeScreen(
     private var pendingSourceSelection: SourceSelection? = null
     private var settingsDevice: NearbyDevice? = null
     val deviceSettingsId get() = settingsDevice?.id
-    private var sourceEnabled = true
+    private var sendControls = SendControlAvailability(enabled = false, sending = false, capturePaused = false)
     private var receiveCodecEnabled = false
     private val sourceDropdowns = DropdownGroup(
         theme,
         overlayHost = { settingsSourceHost },
         inputAllowed = {
-            (sourceEnabled || receiveCodecEnabled) && settingsDialog?.contentContext?.canAcceptAction?.invoke() == true
+            (sendControls.codecEnabled || receiveCodecEnabled) && settingsDialog?.contentContext?.canAcceptAction?.invoke() == true
         },
         selectionPolicy = DropdownSelectionPolicy.EXPLICIT,
         dismissPolicy = DropdownDismissPolicy.CANCEL,
@@ -331,13 +331,13 @@ internal class BridgeScreen(
         inputRoot = { settingsDialog?.contentContext?.inputRoot },
         onSelected = { source ->
             deviceSettingsId?.let { id ->
-                pendingSourceSelection = SourceSelection(id, { sourceEnabled }) { actions.selectSource(id, source) }
+                pendingSourceSelection = SourceSelection(id, { sendControls.sourceEnabled }) { actions.selectSource(id, source) }
             }
         },
     )
     private val sourceRow = (sourceField.view as NativeDropdown<*>).apply { filterTouchesWhenObscured = true }
     private var savedSendCodec = SendCodecSettings()
-    private var savedReceiveCodec = SendCodecSettings()
+    private var savedReceiveCodec: SendCodecSettings? = null
     private fun <T : Any> codecContent(label: String, selected: T, options: List<T>, display: (T) -> String) =
         DropdownContent(label = label, selected = selected, options = options, optionLabel = display)
 
@@ -349,22 +349,31 @@ internal class BridgeScreen(
         sourceDropdowns.field(activity, content, inputRoot = { settingsDialog?.contentContext?.inputRoot },
             onSelected = { option ->
                 deviceSettingsId?.let { id ->
-                    pendingSourceSelection = if (incoming) SourceSelection(id, { receiveCodecEnabled }) {
-                        actions.receiveCodecChanged(id, update(savedReceiveCodec, option))
-                    } else SourceSelection(id, { sourceEnabled }) {
+                    pendingSourceSelection = if (incoming) SourceSelection(id, { receiveCodecEnabled && savedReceiveCodec != null }) {
+                        savedReceiveCodec?.let { actions.receiveCodecChanged(id, update(it, option)) }
+                    } else SourceSelection(id, { sendControls.codecEnabled }) {
                         actions.sendCodecChanged(id, update(savedSendCodec, option))
                     }
                 }
             })
 
-    private fun codecChoices(settings: SendCodecSettings, incoming: Boolean = false) = codecContent(
-        activity.getString(if (incoming) R.string.device_receive_codec else R.string.device_send_codec),
+    private fun codecChoices(settings: SendCodecSettings) = codecContent(
+        activity.getString(R.string.device_send_codec),
         settings.codec, SendCodec.entries,
     ) { activity.getString(it.label) }
     private val codecField = codecField(codecChoices(savedSendCodec)) { settings, codec -> settings.copy(codec = codec) }
-    private val receiveCodecField = codecField(codecChoices(savedReceiveCodec, incoming = true), incoming = true) { settings, codec ->
-        settings.copy(codec = codec)
-    }
+    private val receiveCodecField = sourceDropdowns.field(
+        activity, incomingCodecChoices(savedReceiveCodec, activity::getString), inputRoot = { settingsDialog?.contentContext?.inputRoot },
+        onSelected = { codec ->
+            val id = deviceSettingsId
+            if (id != null && codec != null) {
+                pendingSourceSelection = SourceSelection(id, { receiveCodecEnabled }) {
+                    val base = savedReceiveCodec ?: SendCodecSettings()
+                    actions.receiveCodecChanged(id, base.copy(codec = codec))
+                }
+            }
+        },
+    )
     private fun bitrateChoices(settings: SendCodecSettings, incoming: Boolean = false) = codecContent(
         activity.getString(if (incoming) R.string.device_receive_quality else R.string.device_send_quality),
         settings.selectedOptions.bitrateKbps, sendBitratesKbps,
@@ -376,7 +385,7 @@ internal class BridgeScreen(
     private val bitrateField = codecField(bitrateChoices(savedSendCodec)) { settings, bitrate ->
         settings.withSelectedOptions(settings.selectedOptions.copy(bitrateKbps = bitrate))
     }
-    private val receiveBitrateField = codecField(bitrateChoices(savedReceiveCodec, incoming = true), incoming = true) { settings, bitrate ->
+    private val receiveBitrateField = codecField(bitrateChoices(SendCodecSettings(), incoming = true), incoming = true) { settings, bitrate ->
         settings.withSelectedOptions(settings.selectedOptions.copy(bitrateKbps = bitrate))
     }
     private fun channelChoices(settings: SendCodecSettings, incoming: Boolean = false) = codecContent(
@@ -389,7 +398,7 @@ internal class BridgeScreen(
     private val channelField = codecField(channelChoices(savedSendCodec)) { settings, channels ->
         settings.withSelectedOptions(settings.selectedOptions.copy(channels = channels))
     }
-    private val receiveChannelField = codecField(channelChoices(savedReceiveCodec, incoming = true), incoming = true) { settings, channels ->
+    private val receiveChannelField = codecField(channelChoices(SendCodecSettings(), incoming = true), incoming = true) { settings, channels ->
         settings.withSelectedOptions(settings.selectedOptions.copy(channels = channels))
     }
     private fun signalChoices(settings: SendCodecSettings, incoming: Boolean = false) = codecContent(
@@ -397,7 +406,7 @@ internal class BridgeScreen(
         settings.opusSignal, OpusSignal.entries,
     ) { activity.getString(it.label) }
     private val signalField = codecField(signalChoices(savedSendCodec)) { settings, signal -> settings.copy(opusSignal = signal) }
-    private val receiveSignalField = codecField(signalChoices(savedReceiveCodec, incoming = true), incoming = true) { settings, signal ->
+    private val receiveSignalField = codecField(signalChoices(SendCodecSettings(), incoming = true), incoming = true) { settings, signal ->
         settings.copy(opusSignal = signal)
     }
     private val actualCodec = text("", TextRole.BODY_SMALL, colors.muted).apply {
@@ -412,7 +421,7 @@ internal class BridgeScreen(
     private val codecRows = listOf(codecField.view, bitrateField.view, channelField.view, signalField.view)
     private val receiveCodecRows = listOf(receiveCodecField.view, receiveBitrateField.view, receiveChannelField.view, receiveSignalField.view)
     private val sendToggle = ToggleRow(activity, sendState(DEFAULT_SEND), theme) { send ->
-        deviceSettingsId?.let { actions.sendChanged(it, send) }
+        if (sendControls.acceptsToggle(send)) deviceSettingsId?.let { actions.sendChanged(it, send) }
     }
     private val receiveToggle = ToggleRow(activity, receiveState(DEFAULT_RECEIVE), theme) { receive ->
         deviceSettingsId?.let { actions.receiveChanged(it, receive) }
@@ -828,9 +837,13 @@ internal class BridgeScreen(
         device: NearbyDevice, preference: PeerAudioSettings, plan: SessionPlan?, enabled: Boolean,
         receiveEnabled: Boolean = enabled, codecStatus: String? = null,
         incomingCodecEnabled: Boolean = false, incomingCodecStatus: String? = null, incomingCodecHint: String? = null,
+        capturePaused: Boolean = false,
     ) {
         if (settingsDialog != null) return
-        bindSetup(preference, plan, enabled, receiveEnabled, codecStatus, incomingCodecEnabled, incomingCodecStatus, incomingCodecHint)
+        bindSetup(
+            preference, plan, enabled, receiveEnabled, codecStatus, incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,
+            capturePaused = capturePaused,
+        )
         openSettingsSheet(device)
     }
 
@@ -1357,11 +1370,14 @@ internal class BridgeScreen(
         preference: PeerAudioSettings, plan: SessionPlan?, enabled: Boolean, receiveEnabled: Boolean = enabled,
         codecStatus: String? = null, incomingCodecEnabled: Boolean = false,
         incomingCodecStatus: String? = null, incomingCodecHint: String? = null,
+        capturePaused: Boolean = false,
     ) {
         val route = plan?.source
         val sending = plan?.let { route != null } ?: preference.send
         val receiving = plan?.receive ?: preference.receive
-        sendToggle.bind(sendState(sending).copy(enabled = enabled), theme)
+        val priorSendControls = sendControls
+        sendControls = SendControlAvailability(enabled, sending, capturePaused)
+        sendToggle.bind(sendState(sending).copy(enabled = sendControls.acceptsToggle(!sending)), theme)
         receiveToggle.bind(receiveState(receiving).copy(enabled = receiveEnabled), theme)
         savedPlaybackBoost = preference.playbackBoost
         playbackBoost.isEnabled = enabled
@@ -1369,15 +1385,15 @@ internal class BridgeScreen(
         playbackBoostHint.visibility = if (receiving) View.GONE else View.VISIBLE
         if (!playbackBoost.isUserInteractionActive) restorePlaybackBoost()
         playbackPriority.bind(preference.protectionValue, enabled)
-        val nextSourceEnabled = enabled && sending
         val nextReceiveCodecEnabled = enabled && receiving && incomingCodecEnabled
-        if ((sourceEnabled && !nextSourceEnabled) || (receiveCodecEnabled && !nextReceiveCodecEnabled) ||
-            savedSendCodec.codec != preference.sendCodec.codec || savedReceiveCodec.codec != preference.receiveCodec.codec
+        if ((priorSendControls.sourceEnabled && !sendControls.sourceEnabled) ||
+            (priorSendControls.codecEnabled && !sendControls.codecEnabled) ||
+            (receiveCodecEnabled && !nextReceiveCodecEnabled) ||
+            savedSendCodec.codec != preference.sendCodec.codec || savedReceiveCodec?.codec != preference.receiveCodec?.codec
         ) {
             cancelSourceSelection()
             sourceDropdowns.dismiss()
         }
-        sourceEnabled = nextSourceEnabled
         receiveCodecEnabled = nextReceiveCodecEnabled
         val sourceWasExpanded = sourceDropdowns.isExpanded
         sourceField.bind(sourceChoices(route ?: preference.source, active = route != null, sending = sending))
@@ -1393,16 +1409,19 @@ internal class BridgeScreen(
         bitrateField.bind(bitrateChoices(savedSendCodec))
         channelField.bind(channelChoices(savedSendCodec))
         signalField.bind(signalChoices(savedSendCodec))
-        receiveCodecField.bind(codecChoices(savedReceiveCodec, incoming = true))
-        receiveBitrateField.bind(bitrateChoices(savedReceiveCodec, incoming = true))
-        receiveChannelField.bind(channelChoices(savedReceiveCodec, incoming = true))
-        receiveSignalField.bind(signalChoices(savedReceiveCodec, incoming = true))
+        receiveCodecField.bind(incomingCodecChoices(savedReceiveCodec, activity::getString))
+        savedReceiveCodec?.let { settings ->
+            receiveBitrateField.bind(bitrateChoices(settings, incoming = true))
+            receiveChannelField.bind(channelChoices(settings, incoming = true))
+            receiveSignalField.bind(signalChoices(settings, incoming = true))
+        }
         if (sourceWasExpanded && !sourceDropdowns.isExpanded) cancelSourceSelection()
         for (row in codecRows + sourceRow + receiveCodecRows) {
             val incoming = row in receiveCodecRows
             if (row !== sourceRow) {
                 val visible = if (incoming) receiving && (incomingCodecEnabled || incomingCodecHint != null) &&
-                    (row !== receiveSignalField.view || savedReceiveCodec.codec == SendCodec.OPUS)
+                    (row === receiveCodecField.view || savedReceiveCodec != null) &&
+                    (row !== receiveSignalField.view || savedReceiveCodec?.codec == SendCodec.OPUS)
                     else sending && (row !== signalField.view || savedSendCodec.codec == SendCodec.OPUS)
                 row.visibility = if (visible) View.VISIBLE else View.GONE
             }
@@ -1413,7 +1432,11 @@ internal class BridgeScreen(
                 environment.textDensity,
                 environment.sharedFontResolver,
             )
-            dropdown.isEnabled = if (incoming) receiveCodecEnabled else sourceEnabled
+            dropdown.isEnabled = when {
+                row === sourceRow -> sendControls.sourceEnabled
+                incoming -> receiveCodecEnabled && (row === receiveCodecField.view || savedReceiveCodec != null)
+                else -> sendControls.codecEnabled
+            }
             dropdown.isFocusable = dropdown.isEnabled
         }
     }
@@ -2278,3 +2301,11 @@ internal class BridgeScreen(
         private const val SECTION_GAP = NativeScreenSpacing.SECTION_VERTICAL_DP
     }
 }
+
+
+internal fun incomingCodecChoices(settings: SendCodecSettings?, text: (Int) -> String) = DropdownContent<SendCodec?>(
+    label = text(R.string.device_receive_codec),
+    selected = settings?.codec,
+    options = SendCodec.entries,
+    optionLabel = { text(it?.label ?: R.string.device_receive_codec_default) },
+)

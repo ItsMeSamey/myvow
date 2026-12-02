@@ -104,6 +104,12 @@ internal class StartRequest(
     val desired: DesiredLink,
 )
 
+internal data class SendControlAvailability(val enabled: Boolean, val sending: Boolean, val capturePaused: Boolean) {
+    fun acceptsToggle(enable: Boolean): Boolean = enabled && (!enable || !capturePaused)
+    val codecEnabled: Boolean get() = enabled && sending
+    val sourceEnabled: Boolean get() = codecEnabled && !capturePaused
+}
+
 internal enum class AudioRoute(val wire: Int) { SEND(0), RECEIVE(1) }
 
 internal enum class AudioRouteIntent(val wire: Int, val enabled: Boolean, val isRemembered: Boolean) {
@@ -351,6 +357,9 @@ internal data class BridgeSnapshot(
         recovering = recovering,
         playbackOpeningVisible = waitingOnSpeaker && controlsPlan?.receive == true,
     )
+
+    fun capturePausedFor(deviceId: String, selectedDeviceId: String?): Boolean =
+        deviceId == selectedDeviceId && running && plan != null && stats?.receiveOnly == true
 
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending &&

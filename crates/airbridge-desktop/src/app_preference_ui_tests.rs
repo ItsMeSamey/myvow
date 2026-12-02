@@ -849,10 +849,7 @@ fn incoming_codec_choices_are_independent_and_replaced_peer_owner_clears_drafts(
     snapshot.saved_preferences.get_mut(&peer).unwrap().owner = 3;
     app.apply_snapshot(snapshot);
     assert!(!app.finish_codec_edit(&newer));
-    assert_eq!(
-        app.peer_codec_preference(true).unwrap(),
-        SendCodecPreference::default()
-    );
+    assert!(app.peer_incoming_codec_unset());
 }
 
 #[test]
@@ -971,7 +968,8 @@ fn incoming_profiles_require_connected_capability_but_not_recent_audio() {
     let peer = snapshot.known_peers[0].id.clone();
     snapshot.saved_audio.entry(peer).or_default().direction = Direction::Duplex;
     app.apply_snapshot(snapshot.clone());
-    assert!(app.peer_codec_labels(true).is_some());
+    assert!(app.peer_incoming_codec_unset());
+    assert!(app.peer_codec_labels(true).is_none());
     assert!(!app.peer_incoming_codec_editable());
     connected_codec_peer(&mut snapshot);
     snapshot.live.as_mut().unwrap().codec_profiles_supported = false;
@@ -1069,25 +1067,63 @@ fn unset_incoming_codec_uses_current_native_observation_and_keeps_saved_choice()
     app.activate(Field::PeerAudio);
     assert_eq!(app.page, Page::PeerAudio);
     assert_eq!(app.peer_audio_device().unwrap().id, peer);
-    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(app.peer_incoming_codec_unset());
     assert!(!app.peer_incoming_codec_editable());
 
-    // A matching bound peer without an observed encoding retains the unset
-    // wire presentation; no codec is inferred from another stream.
+    // A matching bound peer without an observed encoding retains the unresolved
+    // picker; no codec is inferred from another stream.
     snapshot.live.as_mut().unwrap().peer = Some(snapshot.known_peers[0].clone());
     snapshot.live.as_mut().unwrap().stats.rx_audio_encoding = None;
     app.apply_snapshot(snapshot.clone());
     assert_eq!(app.peer_audio_device().unwrap().id, peer);
-    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(app.peer_incoming_codec_unset());
     assert!(app.peer_incoming_codec_editable());
+
+    {
+        use crate::ui::View;
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(90, 50)).unwrap();
+        let mut view = View::new();
+        terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x,y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Peer default"));
+        assert!(!text.contains("Incoming quality"));
+        assert!(!text.contains("Incoming channels"));
+    }
+    assert!(!app.fields().contains(&Field::PeerReceiveBitrate));
+    assert!(!app.fields().contains(&Field::PeerReceiveChannels));
+    app.activate(Field::PeerReceiveBitrate);
+    assert!(app.overlay.is_none());
+    app.activate(Field::PeerReceiveCodec);
+    let Some(Overlay::Picker(picker)) = &app.overlay else { panic!("unresolved picker"); };
+    assert_eq!(picker.original, None);
+    key(&mut app, KeyCode::Esc);
+    assert!(app.take_commands().is_empty());
+    app.activate(Field::PeerReceiveCodec);
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.take_commands().as_slice(),
+        [DaemonCommand::SetPeerCodecProfile { incoming: true, preference, .. }] if preference.codec == SendCodec::Lc3));
+    app.codec_edits.clear();
 
     // Even a remembered Opus observation is unavailable after unbinding.
     snapshot.live.as_mut().unwrap().stats.rx_audio_encoding = Some(airbridge_core::ReceivedAudioEncoding {
         codec: SendCodec::Opus, channels: 2, bitrate_bps: None,
     });
     snapshot.live.as_mut().unwrap().stats.peer = None;
-    app.apply_snapshot(snapshot);
+    app.apply_snapshot(snapshot.clone());
     assert_eq!(app.peer_audio_device().unwrap().id, peer);
-    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    assert!(app.peer_incoming_codec_unset());
+    assert!(!app.peer_incoming_codec_editable());
+    assert!(app.peer_receive_codec_status().is_none());
+
+    let saved = SendCodecPreference { lc3_bitrate_kbps: 96, ..SendCodecPreference::default() };
+    let view = snapshot.saved_preferences.get_mut(&peer).unwrap();
+    view.desired = view.desired.edited_codec_profile(1, saved, 0).unwrap();
+    app.apply_snapshot(snapshot);
+    assert_eq!(app.peer_codec_preference(true), Some(saved));
     assert!(!app.peer_incoming_codec_editable());
 }

@@ -6,6 +6,7 @@ fn receiver(now: Instant) -> Receiver {
         activity: Default::default(),
         peer: None,
         pending: None,
+        established_retry: None,
         last_seen: now,
         replay: Default::default(),
         first_counter: 0,

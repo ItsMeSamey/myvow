@@ -31,6 +31,7 @@ impl FeedbackRelay {
             activity: ReceiveActivity::default(),
             peer: None,
             pending: None,
+            established_retry: None,
             last_seen: start,
             replay: ReplayWindow::default(),
             first_counter: 0,

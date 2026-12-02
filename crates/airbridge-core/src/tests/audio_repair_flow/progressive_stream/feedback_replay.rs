@@ -390,6 +390,7 @@ fn run_with(
             activity: ReceiveActivity::default(),
             peer: Some(peer),
             pending: None,
+            established_retry: None,
             last_seen: start,
             replay,
             first_counter,

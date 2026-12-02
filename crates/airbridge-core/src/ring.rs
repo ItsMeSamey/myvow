@@ -58,6 +58,8 @@ impl RingRead<'_> {
     fn sample(&self, cursor: usize) -> i16 {
         if let Some(overlay) = &self.overlay {
             if let Some(sample) = overlay.sample(cursor) {
+                #[cfg(test)]
+                crate::tests::primary_return_blackout::observed_playback_operand(self.ring, cursor, true, false);
                 return sample;
             }
         }
@@ -122,6 +124,8 @@ impl SampleRing {
 
     #[inline]
     fn raw_sample(&self, cursor: usize) -> i16 {
+        #[cfg(test)]
+        crate::tests::primary_return_blackout::observed_playback_operand(self, cursor, false, false);
         self.samples[cursor & self.mask].load(Ordering::Relaxed)
     }
 
