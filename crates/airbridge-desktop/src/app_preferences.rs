@@ -286,16 +286,17 @@ impl Engine {
         let writer = AudioPreferences::writer_for_pair(&local_id, &peer.id)?;
         let legacy = self.peer_directions.get(&peer.id).send_codec_preference;
         let desired = self.preferences.desired(&peer.id);
-        if let Some(legacy) = legacy
-            && self.state.saved_device(&peer.id).is_some()
-            && desired.codec_profiles[usize::from(writer)].revision == 0
-            && self.preferences.ensure_writable(&peer.id).is_ok()
-        {
-            let migration = desired
-                .edited_codec_profile(writer, legacy, writer)
-                .and_then(|migrated| self.stage_peer_preferences(peer, migrated));
-            if let Err(error) = migration {
-                self.preference_error(Some(peer.clone()), &error);
+        if let Some(legacy) = legacy {
+            if self.state.saved_device(&peer.id).is_some()
+                && desired.codec_profiles[usize::from(writer)].revision == 0
+                && self.preferences.ensure_writable(&peer.id).is_ok()
+            {
+                let migration = desired
+                    .edited_codec_profile(writer, legacy, writer)
+                    .and_then(|migrated| self.stage_peer_preferences(peer, migrated));
+                if let Err(error) = migration {
+                    self.preference_error(Some(peer.clone()), &error);
+                }
             }
         }
         let (accepted, confirmed) = self.accepted_preferences_for_session(peer);
