@@ -260,8 +260,17 @@ fn overlapping_render_keeps_authentic_pcm_for_ordinary_publication() {
         let route = s.playout.playing_route().unwrap();
         s.playback.discard(s.playback.len() - 64 * CHANNELS);
         let due = s.start + Duration::from_secs(1);
+        let device = s.playout.device_generation();
+        let cursors = (s.playback.read_cursor(), s.playback.write_cursor());
+        for (old_route, old_device) in [(route, device.wrapping_add(2)), (route.wrapping_add(1), device)] {
+            assert_eq!(s.park_at(
+                old_route, StableCallback { device: old_device, frames: WIDTH },
+                due, due + Duration::from_millis(30), &original(), Some(tag(200)),
+            ), None);
+            assert_eq!((s.playback.read_cursor(), s.playback.write_cursor()), cursors);
+        }
         let start = s.park_at(
-            route, StableCallback(WIDTH), due, due + Duration::from_millis(30),
+            route, StableCallback { device, frames: WIDTH }, due, due + Duration::from_millis(30),
             &original(), Some(tag(200)),
         ).unwrap();
         if partially_read {

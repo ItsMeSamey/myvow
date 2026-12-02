@@ -9,7 +9,7 @@ fn due_stereo_head_behind_167_frames() {
         early: bool,
         width: usize,
         prefix: usize,
-        warm_width: usize,
+        warmup: &[usize],
     ) -> (usize, Vec<i16>) {
         let ses = Session::start(Config {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -37,10 +37,15 @@ fn due_stereo_head_behind_167_frames() {
             )
         };
         s.enqueue_playback(&[120; 4 * FRAME_SAMPLES]);
-        for _ in 0..3 {
-            let mut warm_output = vec![0; warm_width * CHANNELS];
+        let warm_width = *warmup.last().unwrap();
+        for &frames in warmup {
+            let mut warm_output = vec![0; frames * CHANNELS];
             assert_eq!(ses.pull_playback(&mut warm_output), warm_output.len());
         }
+        let historical_max = *warmup.iter().max().unwrap();
+        assert_eq!(s.playout.device_callback_frames(), historical_max);
+        assert_eq!(s.playout.stable_callback(), Some((s.playout.device_generation(), warm_width)));
+        let settled_smaller = warm_width < historical_max;
         let due2 = rx.deadline.unwrap();
         rx.ingest(
             &frame(2, 1, &units[2], None),
@@ -53,7 +58,7 @@ fn due_stereo_head_behind_167_frames() {
         // through the next pull too. Keep the marker inside the second pull.
         let paired = prefix >= width && warm_width == width;
         let tag = AudioTag {
-            frame: if paired { 11 } else { 160 },
+            frame: if paired || settled_smaller { 11 } else { 160 },
             timing: crate::CaptureTiming {
                 time_ns: 123456789,
                 uncertainty_ns: 4,
@@ -68,6 +73,16 @@ fn due_stereo_head_behind_167_frames() {
                 Some(s.playback_capacity().1),
             );
         }
+        if late && settled_smaller {
+            // The next ordinal was received but cannot supply the missing head.
+            assert_eq!(rx.ingest_record(
+                &frame(4, 1, &units[4], None),
+                due - Duration::from_millis(2),
+                Some(tag),
+                false,
+                Some(s.playback_capacity().1),
+            ), Arrival::Accepted { signal: true });
+        }
         let mut oracle = PrimaryDecoder::new().unwrap();
         assert!(rx.decoder.copy_lc3_state_to(&mut oracle));
         let mut expected = [0; FRAME_SAMPLES];
@@ -76,6 +91,9 @@ fn due_stereo_head_behind_167_frames() {
         assert_eq!(rx.next, Some(3));
         assert_eq!(rx.deadline, Some(due));
         let parked = rx.parked_cue().is_some();
+        if settled_smaller {
+            assert_eq!(parked, !late);
+        }
         if parked {
             assert_eq!(rx.cue_buffer.as_ref().unwrap().pcm, expected);
         }
@@ -116,7 +134,7 @@ fn due_stereo_head_behind_167_frames() {
             }
         } else if !late && !early && width == warm_width && prefix < width {
             assert_eq!(n / 2, width);
-            if timed && width == 480 {
+            if timed && (width == 480 || settled_smaller) {
                 assert_eq!(mark, Some(123456789));
             }
         } else if prefix == 167 && width >= 174 {
@@ -164,27 +182,40 @@ fn due_stereo_head_behind_167_frames() {
         (false, false, 480, 500),
     ] {
         assert_eq!(
-            run(false, late, early, w, p, 480),
-            run(true, late, early, w, p, 480)
+            run(false, late, early, w, p, &[480; 3]),
+            run(true, late, early, w, p, &[480; 3])
         );
     }
     // The full-period callback must hear exactly the nominal waveform even
     // when the next authentic original is already available to the decoder.
-    let available = run(true, false, false, 480, 500, 480);
-    let withheld = run(true, true, false, 480, 500, 480);
+    let available = run(true, false, false, 480, 500, &[480; 3]);
+    let withheld = run(true, true, false, 480, 500, &[480; 3]);
     assert_eq!(available, withheld);
     for width in [96, 192, 240] {
         assert_eq!(
-            run(false, false, false, width, 32, width),
-            run(true, false, false, width, 32, width)
+            run(false, false, false, width, 32, &[width; 3]),
+            run(true, false, false, width, 32, &[width; 3])
         );
     }
     // A 250-frame prefix covers the first 192-frame pull. The second must
     // render the already-received source. 448 frames cover both callbacks.
     for prefix in [192, 250, 315, 448] {
         assert_eq!(
-            run(false, false, false, 192, prefix, 192),
-            run(true, false, false, 192, prefix, 192)
+            run(false, false, false, 192, prefix, &[192; 3]),
+            run(true, false, false, 192, prefix, &[192; 3])
+        );
+    }
+    // On one real route a backed 480-frame callback permanently sets the
+    // high-water mark. Two subsequent full 192-frame pulls establish the
+    // current width. Only that width can use the ready source when due.
+    for (late, early, width) in [
+        (false, false, 192), (false, true, 192), (true, false, 192),
+        (false, false, 480),
+    ] {
+        let history = [480, 192, 192];
+        assert_eq!(
+            run(false, late, early, width, 167, &history),
+            run(true, late, early, width, 167, &history)
         );
     }
 }

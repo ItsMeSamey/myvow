@@ -1558,9 +1558,9 @@ impl Playout {
     pub(crate) fn demand_route(&self, condition: crate::codec::DemandCondition, device: u64) -> Option<u64> {
         match condition {
             crate::codec::DemandCondition::RecoveryDebt => self.active_debt_route(),
-            crate::codec::DemandCondition::StableCallback(frames)
-                if self.stable_callback() == Some((device, frames)) => self.playing_route(),
-            crate::codec::DemandCondition::StableCallback(_) => None,
+            crate::codec::DemandCondition::StableCallback { device: observed, frames }
+                if observed == device && self.stable_callback() == Some((device, frames)) => self.playing_route(),
+            crate::codec::DemandCondition::StableCallback { .. } => None,
         }
     }
 
