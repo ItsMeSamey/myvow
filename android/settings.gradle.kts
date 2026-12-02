@@ -17,7 +17,7 @@ rootProject.name = "VOW"
 include(":app", ":native-ui")
 
 val nativeUiSource = file("../.dependencies/kotlin-ui")
-val nativeUiRevision = "454d46bc8bdc406dd4eafbcae6f0025f21d812f6"
+val nativeUiRevision = "c337da027e385bfa3d42523c822d0a35b3f414a0"
 check(nativeUiSource.resolve(".git").exists()) {
     "SmallThingz/kotlin-ui is missing. See android/README.md for the pinned checkout command."
 }

@@ -47,34 +47,70 @@ internal class SystemMediaActivity {
 
 /** System media is optional and must not interrupt publication to other observers. */
 internal class SystemMediaPublication(
-    private val update: (BridgeSnapshot) -> Unit,
+    private val update: (BridgeSnapshot) -> Boolean,
     private val discard: () -> Unit,
     private val reportFailure: () -> Unit,
     private val now: () -> Long = SystemClock::elapsedRealtime,
+    private val refreshNotification: () -> Unit = {},
 ) {
     private var revision = 0L
     private var lastFailure: Long? = null
+    private var notificationRevision = 0L
+    private var notificationPending = false
+    private var notificationRetryAt: Long? = null
 
     fun publish(snapshot: BridgeSnapshot) {
         val current = ++revision
         try {
-            update(snapshot)
+            val changed = update(snapshot)
+            if (current != revision) return
+            if (changed) requireNotification(current)
+            if (notificationPending && notificationRetryAt?.let { now() < it } != true) {
+                refreshNotification()
+            }
         } catch (_: RuntimeException) {
             // A reentrant publication may already have replaced the failed instance.
-            if (current == revision) ignoreMediaRuntimeFailure(discard)
+            if (current == revision) {
+                requireNotification(current)
+                ignoreMediaRuntimeFailure(discard)
+            }
             reportOptionalFailure()
         }
     }
 
-    fun <Builder : Any> notificationBuilder(base: () -> Builder, decorate: (Builder) -> Unit): Builder {
+    // A mandatory plain notification can post successfully while media decoration
+    // still needs a retry. A late post cannot acknowledge a newer media change.
+    fun postNotification(post: () -> Boolean) {
+        val postingRevision = notificationRevision
+        if (notificationPending) notificationRetryAt = now() + NOTIFICATION_RETRY_MS
+        val complete = post()
+        if (postingRevision != notificationRevision) {
+            // The old notification may have been accepted after the current one.
+            notificationPending = true
+            return
+        }
+        notificationPending = !complete
+        notificationRetryAt = if (complete) null else now() + NOTIFICATION_RETRY_MS
+    }
+
+    private fun requireNotification(current: Long) {
+        notificationRevision = current
+        notificationPending = true
+        notificationRetryAt = null
+    }
+
+    fun <Builder : Any> notificationBuilder(
+        base: () -> Builder,
+        decorate: (Builder) -> Unit,
+    ): MediaNotification<Builder> {
         val decorated = base()
         return try {
             decorate(decorated)
-            decorated
+            MediaNotification(decorated, complete = true)
         } catch (_: RuntimeException) {
             reportOptionalFailure()
             // Media decoration mutates in place. Build the fallback from a new base.
-            base()
+            MediaNotification(base(), complete = false)
         }
     }
 
@@ -85,7 +121,13 @@ internal class SystemMediaPublication(
             ignoreMediaRuntimeFailure(reportFailure)
         }
     }
+
+    private companion object {
+        const val NOTIFICATION_RETRY_MS = 1_000L
+    }
 }
+
+internal data class MediaNotification<out T>(val value: T, val complete: Boolean)
 
 internal class BridgeMediaSession(
     private val context: Context,
