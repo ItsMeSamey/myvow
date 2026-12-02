@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use airbridge_core::{
-    monotonic_ns, AudioDiagnostics, CaptureProducer, CaptureTiming, Config, LatencyOrigin,
+    monotonic_ns, AudioDiagnostics, CaptureAcquisition, CaptureProducer, CaptureProvenance, CaptureTiming, Config, LatencyOrigin,
     LatencySnapshot, Mode, OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope,
     SendChannels, SendCodec, SendCodecPreference, SendGrant, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
 };
@@ -148,6 +148,28 @@ impl RecordCapture {
 
     fn read_is_unqualified(&self, before_read: bool) -> bool {
         self.continuity.read_is_unqualified(before_read)
+    }
+
+    fn begin_read(&self) -> Option<(CaptureAcquisition, bool)> {
+        let target = self.target();
+        let session = target.as_deref()?;
+        let grant = session.capture_grant();
+        let unqualified = self.continuity.observe_grant(grant);
+        Some((session.begin_capture_with_grant(&self.capture_producer, grant), unqualified))
+    }
+
+    fn finish_read(
+        &self,
+        acquisition: CaptureAcquisition,
+        frames: usize,
+        unqualified_before_read: bool,
+    ) -> CaptureProvenance {
+        let provenance = acquisition.finish(frames);
+        if self.read_is_unqualified(unqualified_before_read) {
+            provenance.unqualified_frames(frames)
+        } else {
+            provenance
+        }
     }
 }
 
@@ -448,6 +470,71 @@ fn framework_same_peer_renewal_preserves_grant_but_source_change_quarantines() {
     }
     assert!(continuity.observe_grant(11));
     assert!(continuity.observe_grant(7));
+}
+
+#[test]
+fn bound_framework_capture_uses_real_grants_and_keeps_unqualified_pcm_usable() {
+    fn committed(session: &Session) -> SendGrant {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(grant) = session.capture_activation_grant() {
+                return grant;
+            }
+            assert!(Instant::now() < deadline, "capture authority was not committed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let key = PairingKey::generate().unwrap();
+    let sender = Arc::new(Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap());
+    let peer = Session::start(Config { bind, mode: Mode::Join(sender.local_addr()), key }).unwrap();
+    let original_grant = committed(&sender);
+    committed(&peer);
+
+    // Use the production RecordCapture constructor and read helpers after the
+    // real public Session handshake; no grant or capture binding is fabricated.
+    let capture = RecordCapture::new(Some(Arc::clone(&sender)));
+    let (acquired, unqualified) = capture.begin_read().unwrap();
+    assert!(!unqualified);
+    let original = capture.finish_read(acquired, 8, unqualified);
+    assert!(original.snapshot_single_detail().is_some());
+    let original_summary = original.grant_summary();
+
+    let (in_flight, unqualified_before_read) = capture.begin_read().unwrap();
+    sender.retire_capture_source();
+    assert_ne!(committed(&sender), original_grant);
+    capture.unqualify_continuity();
+    let late = capture.finish_read(in_flight, 8, unqualified_before_read);
+    assert_eq!(late.grant_summary(), original_summary);
+    assert!(late.snapshot_single_detail().is_none());
+    let (acquired, unqualified) = capture.begin_read().unwrap();
+    assert!(unqualified, "the old provider activation must stay quarantined");
+    let continued = capture.finish_read(acquired, 8, unqualified);
+    assert!(continued.snapshot_single_detail().is_none());
+    assert_ne!(continued.grant_summary(), original_summary);
+    assert_eq!(original.grant_summary(), original_summary);
+
+    // The metadata quarantine does not add a PCM admission refusal. A transient
+    // capture-writer collision may retry the same immutable block unchanged.
+    let pcm = [123_i16; 8 * CHANNELS];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let accepted = sender.push_capture_with_provenance(&pcm, &continued);
+        if accepted != 0 {
+            assert_eq!(accepted, pcm.len());
+            break;
+        }
+        assert!(Instant::now() < deadline, "ordinary framework PCM was not admitted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let replacement = RecordCapture::new(Some(Arc::clone(&sender)));
+    let (acquired, unqualified) = replacement.begin_read().unwrap();
+    assert!(!unqualified);
+    assert!(replacement.finish_read(acquired, 8, unqualified).snapshot_single_detail().is_some());
+    capture.target().take();
+    assert!(capture.begin_read().is_none());
 }
 
 #[test]
@@ -1085,17 +1172,8 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
         loop {
             // Keep the grant that existed before Android transfers this block.
             // The activation gate remains free while read may block.
-            let (acquisition, unqualified_before_read) = {
-                let target = capture.target();
-                let Some(session) = target.as_deref() else {
-                    return Ok(JNI_FALSE);
-                };
-                let grant = session.capture_grant();
-                let unqualified = capture.continuity.observe_grant(grant);
-                (
-                    session.begin_capture_with_grant(&capture.capture_producer, grant),
-                    unqualified,
-                )
+            let Some((acquisition, unqualified_before_read)) = capture.begin_read() else {
+                return Ok(JNI_FALSE);
             };
             let read_started_ns = monotonic_ns();
             // SAFETY: read was resolved against record's class with the exact signature above.
@@ -1150,12 +1228,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
             // SAFETY: the direct buffer is aligned, privately owned by this thread, and
             // AudioRecord wrote the validated number of bytes before returning from read.
             let pcm = unsafe { std::slice::from_raw_parts(address, count / size_of::<i16>()) };
-            let provenance = acquisition.finish(count / frame_bytes);
-            let provenance = if capture.read_is_unqualified(unqualified_before_read) {
-                provenance.unqualified_frames(count / frame_bytes)
-            } else {
-                provenance
-            };
+            let provenance = capture.finish_read(acquisition, count / frame_bytes, unqualified_before_read);
             if mono {
                 push_mono(pcm, |samples, offset| {
                     let frames = samples.len() / CHANNELS;
