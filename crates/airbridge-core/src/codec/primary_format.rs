@@ -42,7 +42,7 @@ impl PrimaryFormat {
         }
     }
 
-    pub(super) fn is_lc3(self) -> bool {
+    pub(crate) fn is_lc3(self) -> bool {
         self.channels().is_some()
     }
 
