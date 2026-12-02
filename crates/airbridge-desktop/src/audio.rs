@@ -295,6 +295,7 @@ impl EndpointStatus {
 }
 
 struct RouteControl {
+    capture_revoked: bool,
     route: Route,
     capture: EndpointStatus,
     playback: EndpointStatus,
@@ -304,6 +305,7 @@ struct RouteControl {
 impl RouteControl {
     fn new(route: Route) -> Self {
         Self {
+            capture_revoked: false,
             capture: EndpointStatus::pending(route.capture.as_ref()),
             playback: EndpointStatus::pending(route.playback.as_ref()),
             route,
@@ -382,10 +384,10 @@ impl Signals {
         }
     }
 
-    fn take_route(&self) -> Route {
-        let control = self.control.lock().unwrap();
+    fn take_route(&self) -> (Route, bool) {
+        let mut control = self.control.lock().unwrap();
         self.route_changed.store(false, Release);
-        control.route.clone()
+        (control.route.clone(), std::mem::take(&mut control.capture_revoked))
     }
 
     fn publish(&self, capture: &Endpoint, playback: &Endpoint) {
@@ -524,10 +526,14 @@ impl Worker {
         stages.fresh(airbridge_core::monotonic_ns())
     }
 
-    pub fn set_route(&self, route: Route) {
+    pub fn set_route(&self, route: Route, revoke_capture: impl FnOnce()) {
         let mut control = self.signals.control.lock().unwrap();
         if audio_endpoint(control.route.capture.as_ref()) != audio_endpoint(route.capture.as_ref())
         {
+            if control.route.capture.is_some() {
+                control.capture_revoked = true;
+                revoke_capture();
+            }
             control.capture = EndpointStatus::pending(route.capture.as_ref());
         }
         if audio_endpoint(control.route.playback.as_ref())
@@ -602,7 +608,10 @@ fn run(session: &Session, signals: &Signals) -> io::Result<()> {
         // The same authenticated session can migrate to a new remote address. Its
         // local audio streams only need reopening after an actual loss of the link.
         let cancelled = || signals.stop.load(Relaxed) || !session.has_bound_peer();
-        let route = signals.take_route();
+        let (route, capture_revoked) = signals.take_route();
+        if capture_revoked {
+            session.retire_capture_source();
+        }
         if route.capture.is_none() && route.playback.is_none() {
             signals.phase.store(Phase::Paused as u8, Relaxed);
             while !cancelled() && !signals.route_changed.load(Acquire) {
@@ -760,7 +769,7 @@ fn run_paired(
     while !cancelled() {
         let mut changed = false;
         if route_superseded() {
-            let route = signals.take_route();
+            let (route, capture_revoked) = signals.take_route();
             // Even coalesced edits that end on the existing endpoint must
             // publish its current status for the most recent request.
             changed = true;
@@ -774,15 +783,22 @@ fn run_paired(
                 }
             }
             let capture_changed = capture.select(route.capture, &mut pulse.retiring);
-            if capture_changed {
-                sharing = Default::default();
+            if capture_revoked && !capture_changed {
+                // Off and On can reach the worker together with the same
+                // endpoint name. Drop the previous native stream and its PCM.
+                capture.invalidate(&mut pulse.retiring);
             }
-            if let Some(transfer) =
-                handoff.take_if(|_| playback.device.is_none() || capture_changed)
-            {
-                if !capture_changed {
-                    sharing = transfer.resume_monitor(Instant::now());
+            let capture_replaced = capture_changed || capture_revoked;
+            if capture_replaced {
+                sharing = Default::default();
+                if handoff.take().is_some() {
+                    isolate_monitors = playback.device.is_some();
                 }
+                programs = None;
+                session.retire_capture_source();
+            }
+            if let Some(transfer) = handoff.take_if(|_| playback.device.is_none()) {
+                sharing = transfer.resume_monitor(Instant::now());
                 programs = None;
                 isolate_monitors = playback.device.is_some();
             }
@@ -811,11 +827,7 @@ fn run_paired(
                 capture.invalidate(&mut pulse.retiring);
                 changed = true;
             }
-            if capture_changed {
-                programs = None;
-                session.retire_capture_source();
-            }
-            changed |= capture_changed;
+            changed |= capture_replaced;
             if capture.device.is_none() && playback.device.is_none() {
                 signals.publish(&capture, &playback);
                 return Ok(());
@@ -2187,6 +2199,27 @@ mod tests {
     }
 
     #[test]
+    fn capture_route_revocation_survives_a_coalesced_disable_and_enable() {
+        let input = Device {
+            name: "microphone".into(),
+            label: "Microphone".into(),
+            kind: DeviceKind::Input,
+            is_default: true,
+        };
+        let send = Route { capture: Some(input), playback: None };
+        let signals = Arc::new(Signals::new(Route::default(), None));
+        let worker = Worker { signals: Arc::clone(&signals), thread: None };
+        worker.set_route(send.clone(), || panic!("idle capture has no incumbent"));
+        assert!(signals.take_route() == (send.clone(), false));
+        let mut revoked = false;
+        worker.set_route(Route::default(), || revoked = true);
+        worker.set_route(send.clone(), || panic!("there is only one incumbent"));
+        assert!(revoked);
+        assert!(signals.take_route() == (send, true));
+        assert!(!signals.take_route().1);
+    }
+
+    #[test]
     fn endpoint_wake_follows_only_current_settled_route_edges() {
         use std::io::Read;
 
@@ -2231,12 +2264,12 @@ mod tests {
 
         // The device has the original name again; an observation made before
         // the worker consumed the edit cannot settle the latest request.
-        worker.set_route(Route::default());
-        worker.set_route(route.clone());
+        worker.set_route(Route::default(), || {});
+        worker.set_route(route.clone(), || {});
         signals.publish(&capture, &playback);
         assert!(!worker.route_running(AudioRoute::Receive));
         expect_wake(false);
-        assert!(signals.take_route() == route);
+        assert!(signals.take_route() == (route, false));
         signals.publish(&capture, &playback);
         assert!(worker.route_running(AudioRoute::Receive));
         expect_wake(true);
@@ -3171,7 +3204,7 @@ mod tests {
             worker.set_route(Route {
                 capture: None,
                 playback: Some(output),
-            });
+            }, || host.revoke_capture_handoff());
             let cutoff = Instant::now() + Duration::from_millis(350);
             while host.latest_peer_presentation_latency().is_some() {
                 assert!(

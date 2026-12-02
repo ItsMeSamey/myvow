@@ -162,7 +162,7 @@ fn an_old_probe_cannot_retire_a_verified_rebinding_of_the_same_peer() {
     old.return_tick_with(s, t(4050), || t(4050));
     assert_eq!(s.current_peer(), Some(peer));
     assert!(!s.return_path.unconfirmed());
-    assert!(!s.publish_peer_if(Some((peer, generation)), None, Default::default(), || {}));
+    assert!(!s.publish_peer_if(Some((peer, generation)), None, Default::default(), None, || {}));
     assert_eq!(s.current_peer(), Some(peer));
     let next_scope = s.return_scope(
         fresh.returns.generation,

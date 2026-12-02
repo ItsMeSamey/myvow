@@ -158,6 +158,13 @@ pub(crate) struct RateControl {
 }
 
 impl RateControl {
+    pub(crate) fn unconfirmed_rate(&self) -> Rate {
+        Rate {
+            bitrate: self.rate.bitrate.min(self.start()).min(START_RATE),
+            loss_percent: 0,
+        }
+    }
+
     /// Reserve up to one eighth for repair while targeting the chosen primary rate.
     /// A congested link keeps its lower budget when the requested ceiling rises.
     pub(crate) fn select_bitrate(&mut self, kbps: u16) {

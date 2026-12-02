@@ -219,6 +219,7 @@ enum Network {
     BothDirections,
     SilentForward,
     ControlOnly,
+    SameSocketContinuation,
 }
 
 struct Trace {
@@ -235,6 +236,8 @@ struct Trace {
     command_claims: Vec<(u64, u64)>,
     command_results: Vec<(u64, MediaActionStatus)>,
     rtt_exposed: Vec<u64>,
+    recovery_hellos: Vec<u64>,
+    recovery_primaries: Vec<u64>,
 }
 
 fn deliver(
@@ -295,6 +298,9 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     if legacy {
         s.return_path.legacy();
     }
+    if matches!(network, Network::SameSocketContinuation) {
+        tx.enable_same_socket_continuation();
+    }
     let origin = Instant::now();
     let mut reverse = bound(&rx, &tx, origin);
     let mut forward = bound(&tx, &rx, origin);
@@ -323,10 +329,14 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         command_claims: Vec::new(),
         command_results: Vec::new(),
         rtt_exposed: Vec::new(),
+        recovery_hellos: Vec::new(),
+        recovery_primaries: Vec::new(),
     };
     let queues = RefCell::new([VecDeque::<Sealed>::new(), VecDeque::<Sealed>::new()]);
     let now = Cell::new(Duration::ZERO);
     let time = |ms| origin + Duration::from_millis(ms);
+    let recovery_hellos = RefCell::new(Vec::new());
+    let recovery_primaries = RefCell::new(Vec::new());
     let admit = |side: usize, at: u64, kind: Kind, bytes| {
         let blackout = at >= GAP_START && (!matches!(network, Network::ReverseGap) || at < GAP_END);
         let terminal_control =
@@ -344,6 +354,16 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     let send = |addr, kind, body: &[u8]| {
         assert_eq!(addr, rx.local_addr());
         let elapsed = now.get().as_nanos().div_ceil(1_000_000);
+        if s.return_path.recovering(tx_generation) {
+            match kind {
+                Kind::Hello => recovery_hellos.borrow_mut().push(elapsed as u64),
+                Kind::Lc3Audio | Kind::AfterSilence => recovery_primaries.borrow_mut().push(elapsed as u64),
+                Kind::Lc3Repeat | Kind::AfterSilenceRepeat => {
+                    panic!("unconfirmed same-socket recovery must send primary only")
+                }
+                _ => {}
+            }
+        }
         admit(0, elapsed as u64, kind, seal(s, kind, body));
         true
     };
@@ -353,7 +373,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
     let last_pre_gap_receipt = Cell::new(None::<u64>);
     let final_command_receipt = Cell::new(None::<u64>);
     let mut applied_commands = 0;
-    let end_tick = if matches!(network, Network::ControlOnly) {
+    let end_tick = if matches!(network, Network::ControlOnly | Network::SameSocketContinuation) {
         8_600
     } else {
         FINISH
@@ -366,6 +386,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         Network::SustainedReverse | Network::BothDirections => {
             last_pre_gap_receipt.get().map(|at| at + 4_050)
         }
+        Network::SameSocketContinuation => last_pre_gap_receipt.get().map(|at| at + 7_350),
         Network::ControlOnly => final_command_receipt.get().map(|at| at + 3_000),
     };
     let mut step = |tick| {
@@ -542,7 +563,9 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         let cutoff = expected_cutoff();
         let before_peer = tx.stats().peer;
         let connected = s.connected.load(Ordering::Acquire);
-        let accepted = tx.push_capture_with::<CHANNELS>(&pcm, || origin + now.get(), |_, _| {});
+        let accepted = at_time(origin + now.get(), || {
+            tx.push_capture_with::<CHANNELS>(&pcm, || origin + now.get(), |_, _| {})
+        });
         let context = || {
             format!(
             "codec={codec:?} network={network:?} legacy={legacy} capture_tick_ms={slot} worker={:?} cutoff={cutoff:?} peer={before_peer:?} connected={connected} source={} generation={} started_generation={tx_generation} capture_expired={} capture_queued_scalars={} callback_conflict_frames={}",
@@ -613,7 +636,31 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         true,
     );
     trace.last_pre_gap_receipt = last_pre_gap_receipt.get();
+    trace.recovery_hellos = recovery_hellos.into_inner();
+    trace.recovery_primaries = recovery_primaries.into_inner();
     trace
+}
+
+#[test]
+fn same_socket_continuation_keeps_primary_audio_and_paces_reauthentication_until_the_fixed_cutoff() {
+    for codec in [SendCodec::Lc3, SendCodec::Opus] {
+        let trace = run(codec, false, Network::SameSocketContinuation);
+        let anchor = trace.last_pre_gap_receipt.unwrap();
+        let starts = anchor + 4_050;
+        let ends = anchor + 7_350;
+        assert_eq!(trace.actual_codec, Some(codec));
+        assert!(trace.recovery_primaries.len() >= 300);
+        assert!(trace.recovery_primaries.iter().all(|&at| (starts..=ends).contains(&at)));
+        assert!((21..=22).contains(&trace.recovery_hellos.len()));
+        assert!(trace.recovery_hellos.windows(2).all(|pair| pair[1] - pair[0] >= 150));
+        let mut held = trace.samples.iter().filter(|&&(at, ..)| (starts..ends).contains(&at));
+        let first = held.next().unwrap();
+        let last = held.next_back().unwrap();
+        assert!(first.1 && first.2 && first.5 && last.1 && last.2 && last.5);
+        assert!(last.4 - first.4 >= 280 * 480);
+        assert!(!trace.rtt_exposed.iter().any(|at| (starts..ends).contains(at)));
+        assert!(!trace.samples.iter().find(|&&(at, ..)| at == ends).unwrap().1);
+    }
 }
 
 #[test]

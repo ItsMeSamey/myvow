@@ -909,6 +909,19 @@ impl Session {
         self.inner.addr
     }
 
+    /// Opt a selected, offer-scoped session into bounded same-socket recovery.
+    pub fn enable_same_socket_continuation(&self) {
+        self.inner.return_path.enable();
+    }
+
+    /// Fence the outgoing source before a platform stop or replacement can block.
+    pub fn revoke_capture_handoff(&self) {
+        let s = &self.inner;
+        s.return_path
+            .revoke_source(s.capture_source.load(Ordering::Acquire));
+        s.wake_sender();
+    }
+
     /// Cheap readiness hint. A retained socket still needs a current authenticated peer.
     pub fn has_authenticated_peer(&self) -> bool {
         self.inner.connected.load(Ordering::Acquire) && !self.inner.stopped.load(Ordering::Acquire)
@@ -984,6 +997,7 @@ impl Session {
     /// source owners have quiesced at this point. The short lock only covers
     /// PCM consumption; capture callbacks never acquire it.
     pub fn retire_capture_source(&self) {
+        self.revoke_capture_handoff();
         let s = &self.inner;
         {
             let mut reader = s.capture_reader.lock().unwrap();
@@ -1256,7 +1270,14 @@ impl Session {
     ) -> usize {
         let s = &self.inner;
         let source = s.capture_source.load(Ordering::Acquire);
-        if !s.connected.load(Ordering::Acquire) {
+        let current = || {
+            !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire)
+                && s.return_path.permits_capture(
+                    s.return_scope(s.audio_evidence.link_generation.load(Ordering::Acquire), source),
+                    return_probe::now,
+                )
+        };
+        if !current() {
             return 0;
         }
         let sample_count = samples.len() * (CHANNELS / INPUT_CHANNELS);
@@ -1266,7 +1287,7 @@ impl Session {
                 .fetch_add((sample_count / CHANNELS) as u64, Ordering::Relaxed);
             return 0;
         };
-        if source != s.capture_source.load(Ordering::Acquire) || !s.connected.load(Ordering::Acquire) {
+        if source != s.capture_source.load(Ordering::Acquire) || !current() {
             s.dropped_capture.fetch_add((sample_count / CHANNELS) as u64, Ordering::Relaxed);
             return 0;
         }
@@ -2309,30 +2330,49 @@ impl Shared {
         self.publish_peer(peer, ages, || {});
     }
 
-    fn publish_peer(&self, peer: Option<Peer>, ages: TransitionAges, announce: impl FnOnce()) {
-        self.publish_peer_if(None, peer, ages, announce);
+    fn discard_unconfirmed_capture(&self) {
+        let mut reader = self.capture_reader.lock().unwrap();
+        let mut writer = self.capture_writing.lock().unwrap();
+        reader.clear(&self.capture);
+        let samples = self.capture.discard(usize::MAX);
+        *writer = CaptureWriteState::default();
+        self.capture_expired.store(false, Ordering::Release);
+        self.dropped_capture.fetch_add((samples / CHANNELS) as u64, Ordering::Relaxed);
     }
 
-    fn publish_peer_if(&self, expected: Option<(Peer,u64)>, peer: Option<Peer>, ages: TransitionAges, announce: impl FnOnce()) -> bool {
+    fn publish_peer(&self, peer: Option<Peer>, ages: TransitionAges, announce: impl FnOnce()) {
+        self.publish_peer_if(None, peer, ages, None, announce);
+    }
+
+    fn publish_peer_if(&self, expected: Option<(Peer,u64)>, peer: Option<Peer>, ages: TransitionAges, continuation: Option<return_probe::Episode>, announce: impl FnOnce()) -> bool {
         #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
         let _shortfall_change = self.output_shortfall_fence.change();
         let mut wake_routes = false;
         {
             let mut address = self.peer.lock().unwrap();
-            if (peer.is_some() && address.retired_unbound) || expected.is_some_and(|(old,generation)| {
+            if (peer.is_some() && (address.retired_unbound || (self.return_path.enabled()
+                && self.stopped.load(Ordering::Acquire)))) || expected.is_some_and(|(old,generation)| {
                 address.current!=Some(old) || address.retired_unbound
                     || self.stopped.load(Ordering::Acquire) || self.remote_disconnected.load(Ordering::Acquire)
                     || self.audio_evidence.link_generation.load(Ordering::Acquire)!=generation
             }) {
                 return false;
             }
-            self.return_path.clear();
+            let recovering = self.return_path.recovering(
+                self.audio_evidence.link_generation.load(Ordering::Acquire),
+            );
             let mut reader = self.capture_reader.lock().unwrap();
-            reader.clear(&self.capture);
             // Retire only the old binding's published input. The producer uses
             // try_lock and retains uninterrupted admission on a same-peer rebind.
             let different = address.current != peer;
-            let mut writer = different.then(|| self.capture_writing.lock().unwrap());
+            let mut writer = (different || recovering).then(|| self.capture_writing.lock().unwrap());
+            if continuation.is_some_and(|episode| {
+                episode.expired(return_probe::now()) || self.stopped.load(Ordering::Acquire)
+                    || self.return_scope(episode.scope.generation, self.capture_source.load(Ordering::Acquire)) != episode.scope
+            }) {
+                return false;
+            }
+            reader.clear(&self.capture);
             if let Some(state) = writer.as_mut() {
                 self.connected.store(false, Ordering::Release);
                 let retired = self.capture.len();
@@ -2340,7 +2380,9 @@ impl Shared {
                 **state = CaptureWriteState::default();
                 self.capture_expired.store(false, Ordering::Release);
                 self.dropped_capture.fetch_add((retired / CHANNELS) as u64, Ordering::Relaxed);
-                self.capture_source.fetch_add(1, Ordering::Release);
+                if different {
+                    self.capture_source.fetch_add(1, Ordering::Release);
+                }
             }
             // Discovered connections have an offer-scoped key and their own
             // Session. Also isolate settings if a raw host key is reused.
@@ -2380,6 +2422,7 @@ impl Shared {
             self.peer_quality_report.store(0, Ordering::Relaxed);
             address.bind(peer, ages);
             drop(writer);
+            self.return_path.clear();
             self.connected.store(peer.is_some(), Ordering::Release);
             // New PCM can now be queued. Its generation cannot dequeue until
             // the host's Established handoff, and stale readers cannot consume it.
@@ -2416,6 +2459,25 @@ impl Shared {
             if let Some(sent) = tests::primary_return_blackout::reverse_handoff(self, kind, packet) { return sent; }
             self.socket.send_to(packet, to)
         })
+    }
+
+    fn send_link_control(&self, to: SocketAddr, kind: Kind, payload: &[u8]) -> bool {
+        let generation = self.audio_evidence.link_generation.load(Ordering::Acquire);
+        if self.return_path.recovering(generation) {
+            let allowed = || {
+                !self.stopped.load(Ordering::Acquire)
+                    && self.return_path.recovery_live(generation, return_probe::now())
+            };
+            self.seal_repeat_if_current(kind, payload, Some(&allowed), |packet| {
+                #[cfg(test)]
+                if let Some(sent) = tests::primary_return_blackout::reverse_handoff(self, kind, packet) {
+                    return sent.is_ok_and(|length| length == packet.len());
+                }
+                self.try_send_packet(to, packet)
+            })
+        } else {
+            self.send(to, kind, payload)
+        }
     }
 
     fn send_with_retry(
@@ -2706,6 +2768,7 @@ fn transmit_with_clock_guarded(
         EvidenceTime::live(active)
     };
     let mut heartbeat = clock();
+    let mut recovery_hello = None;
     let mut previous = None;
     let mut measured_generation = 0;
     let mut previous_source = s.capture_source.load(Ordering::Acquire);
@@ -2768,6 +2831,7 @@ fn transmit_with_clock_guarded(
         let mut capture_deadline = None;
         if let Some(peer) = peer {
             let mut now = clock();
+            let recovering = s.return_path.recovering(generation);
             #[cfg(feature = "audio-latency")]
             if s.latency.native_capture_route.load(Ordering::Acquire) != 0
                 && s.latency.peer_support.load(Ordering::Acquire)
@@ -2796,7 +2860,7 @@ fn transmit_with_clock_guarded(
                     repair.feedback(sampled_now, u16::MAX, None);
                     false
                 };
-                if fresh_feedback {
+                if fresh_feedback && !recovering {
                     control.observe(feedback as u16, sampled.zip(fresh_rtt));
                 }
             }
@@ -2824,6 +2888,14 @@ fn transmit_with_clock_guarded(
                 // generation before taking another frame from the ring.
                 if generation != s.audio_evidence.link_generation.load(Ordering::Acquire) {
                     continue 'session;
+                }
+                if recovering != s.return_path.recovering(generation) {
+                    continue 'session;
+                }
+                let capture_scope = s.return_scope(generation, input_source);
+                if !s.return_path.permits_capture(capture_scope, || evidence_time(clock())) {
+                    full_batch = false;
+                    break;
                 }
                 let samples = &mut pcm[..];
                 #[cfg(feature = "audio-latency")]
@@ -2893,7 +2965,7 @@ fn transmit_with_clock_guarded(
                     SendCodec::Opus => (preferences.opus_bitrate_kbps, preferences.opus_channels),
                 };
                 control.select_bitrate(kbps);
-                let rate = control.rate;
+                let rate = if recovering { control.unconfirmed_rate() } else { control.rate };
                 let encoding = codec::PrimaryEncoding::selected(rate, policy.protection.strength(), codec, kbps, channels, preferences.opus_signal);
                 let opus_permit = repeat_settings.filter(|settings| {
                     codec == SendCodec::Opus && settings.preference == preferences
@@ -3049,7 +3121,9 @@ fn transmit_with_clock_guarded(
                         if let Some(entry) = notice {
                             let mut body = [0; silence_run::DOUBLE_SPAN_BYTES];
                             let body = entry.write(&mut body);
-                            let sent = input_source == s.capture_source.load(Ordering::Acquire)
+                            let sent = !recovering && !s.return_path.recovering(generation)
+                                && !s.return_path.source_revoked(input_source)
+                                && input_source == s.capture_source.load(Ordering::Acquire)
                                 && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
                                 && send(peer.addr, Kind::SilenceSpan, body, None);
                             s.record_silence_handoff(sent, peer.addr, body.len());
@@ -3087,7 +3161,7 @@ fn transmit_with_clock_guarded(
                     id,
                     now: evidence_time(clock()),
                     signal,
-                    current_source: continuous,
+                    current_source: continuous && !recovering,
                     overhead: ip_udp + wire::OVERHEAD + codec::HEADER + header + prefix,
                     nominal_codec_bytes: rate.bitrate as usize * usize::from(id.slots) / 800,
                 };
@@ -3149,7 +3223,13 @@ fn transmit_with_clock_guarded(
                             && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
                     };
                     let allowed = |attempt| {
-                        if !same_route() {
+                        if !same_route() || s.stopped.load(Ordering::Acquire)
+                            || recovering != s.return_path.recovering(generation)
+                            || !s.return_path.permits_capture(
+                                s.return_scope(generation, input_source),
+                                || evidence_time(clock()),
+                            )
+                        {
                             return false;
                         }
                         if matches!(attempt, AudioAttempt::First) {
@@ -3204,7 +3284,7 @@ fn transmit_with_clock_guarded(
                     if let Some(at) = primary_started {
                         s.return_path.primary(primary_scope, at);
                     }
-                    if signal && continuous && (id.format.is_lc3() || opus_permit.is_some())
+                    if !recovering && signal && continuous && (id.format.is_lc3() || opus_permit.is_some())
                         && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
                         write_header(&mut body, false);
                         body[offset..offset + len].copy_from_slice(&encoded[..len]);
@@ -3232,6 +3312,21 @@ fn transmit_with_clock_guarded(
             }
             // Each probe can spend a write timeout on a busy socket. Attempt
             // ready audio first, then service probes even if more PCM is queued.
+            let recovering = s.return_path.recovering(generation);
+            let recovery_control = || {
+                !s.stopped.load(Ordering::Acquire)
+                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && s.return_path.recovery_live(generation, evidence_time(clock()))
+            };
+            if recovering && matches!(s.mode, Mode::Join(expected) if expected == peer.addr) {
+                let at = clock();
+                if recovery_hello.is_none_or(|deadline| at >= deadline) {
+                    try_repeat(peer.addr, Kind::Hello, &[], Some(&recovery_control));
+                    recovery_hello = Some(at + HELLO_RETRY);
+                }
+            } else {
+                recovery_hello = None;
+            }
             let heartbeat_scope=s.return_scope(generation, input_source);
             let nudge = s.return_path.take_nudge(heartbeat_scope,|| evidence_time(clock()));
             if heartbeat <= now || nudge {
@@ -3242,26 +3337,43 @@ fn transmit_with_clock_guarded(
                 };
                 s.send_heartbeat(
                     peer.addr,
-                    if nudge {None} else {silence.take_checkpoint()},
-                    nudge,
+                    if nudge || recovering {None} else {silence.take_checkpoint()},
+                    nudge || recovering,
                     #[cfg(test)]
                     virtual_wire_clock.then(&clock),
                     same_source,
-                    |addr, kind, payload| send(addr, kind, payload, None),
+                    |addr, kind, payload| {
+                        if recovering {
+                            try_repeat(addr, kind, payload, Some(&recovery_control))
+                        } else {
+                            send(addr, kind, payload, None)
+                        }
+                    },
                     generation,
                 );
                 heartbeat = now + HEARTBEAT;
             }
             let now = clock();
-            s.routes.transmit(peer.epoch, now, |kind, payload| {
-                send(peer.addr, kind, payload, None)
-            });
-            s.media.transmit(peer.epoch, now, |kind, payload| {
-                send(peer.addr, kind, payload, None)
-            });
-            s.preferences.transmit(peer.epoch, now, |kind, payload| {
-                send(peer.addr, kind, payload, None)
-            });
+            let mut send_control = |kind, payload: &[u8]| {
+                if recovering {
+                    try_repeat(peer.addr, kind, payload, Some(&recovery_control))
+                } else {
+                    send(peer.addr, kind, payload, None)
+                }
+            };
+            s.routes.transmit(peer.epoch, now, &mut send_control);
+            s.media.transmit(peer.epoch, now, &mut send_control);
+            s.preferences.transmit(peer.epoch, now, send_control);
+            if recovering {
+                repair.discard_source(evidence_time(now));
+                if full_batch || (s.capture.len() >= codec::FRAME_SAMPLES
+                    && s.return_path.permits_capture(heartbeat_scope, || evidence_time(clock()))) {
+                    continue;
+                }
+                let wake = heartbeat.min(recovery_hello.unwrap_or(heartbeat));
+                wait(wake.min(capture_deadline.unwrap_or(wake)).saturating_duration_since(clock()));
+                continue;
+            }
             // Yield to fresh audio before any optional repair. A late turn or
             // a different link or capture route retires pending repairs.
             let fresh = full_batch || s.capture.len() >= codec::FRAME_SAMPLES;
@@ -3278,6 +3390,8 @@ fn transmit_with_clock_guarded(
                 let allowed = || {
                     let current = !s.stopped.load(Ordering::Acquire)
                         && s.connected.load(Ordering::Acquire)
+                        && !s.return_path.recovering(generation)
+                        && !s.return_path.source_revoked(input_source)
                         && !s.capture_expired.load(Ordering::Acquire)
                         && input_source == s.capture_source.load(Ordering::Acquire)
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire);
@@ -3295,7 +3409,7 @@ fn transmit_with_clock_guarded(
                             && proof.timely(evidence_time(clock()))
                     })
                 };
-                let guard = proof.is_some().then_some(&allowed as &dyn Fn() -> bool);
+                let guard = (proof.is_some() || s.return_path.enabled()).then_some(&allowed as &dyn Fn() -> bool);
                 let sent = allowed() && try_repeat(peer.addr, kind, body, guard);
                 if sent {
                     s.audio_evidence.record_submit(s.start, clock());
@@ -3318,7 +3432,11 @@ fn transmit_with_clock_guarded(
             }
             // Artwork uses the nonblocking socket path after fresh and repair audio.
             s.media.transmit_artwork(peer.epoch, clock(), |kind, body| {
-                s.capture.len() < codec::FRAME_SAMPLES && try_repeat(peer.addr, kind, body, None)
+                let allowed = || {
+                    !s.return_path.recovering(generation) && s.capture.len() < codec::FRAME_SAMPLES
+                };
+                let guard = s.return_path.enabled().then_some(&allowed as &dyn Fn() -> bool);
+                allowed() && try_repeat(peer.addr, kind, body, guard)
             });
         } else {
             if heartbeat <= clock() {
@@ -3389,34 +3507,39 @@ struct Receiver {
 
 impl Receiver {
     fn connect(&mut self, s: &Shared, peer: Peer, first_counter: u64, announce: impl FnOnce()) {
-        self.activity.reset();
-        self.peer = Some(peer);
-        self.expired_peer = None;
-        self.returns = Default::default();
-        let now = return_probe::now();
-        self.returns.last = Some(now);
-        self.last_seen = now.active;
+        let continuation = self.returns.episode.filter(|episode| episode.continuing);
+        let expected = continuation.map(|episode| (peer, episode.scope.generation));
         let previous_peer = s.last_confirmed_peer();
         let same_epoch = previous_peer.is_some_and(|previous| previous.epoch == peer.epoch);
-        if previous_peer != Some(peer) {
-            self.replay = ReplayWindow::default();
-        }
-        self.replay.accept(first_counter);
-        self.first_counter = first_counter;
-        self.latest_bound_counter = first_counter;
-        self.feedback_counter = if same_epoch {
-            self.feedback_counter.max(first_counter)
-        } else {
-            first_counter
-        };
-        self.opus.reset(now.active);
-        s.audio_evidence.reset_receive_stages();
-        self.quality.reset();
-        let published = s.publish_peer_if(None,Some(peer), TransitionAges::default(), || {
-            self.returns.generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let mut generation = 0;
+        let published = s.publish_peer_if(expected, Some(peer), TransitionAges::default(), continuation, || {
+            generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
             announce();
         });
-        if !published {
+        if published {
+            self.activity.reset();
+            self.peer = Some(peer);
+            self.expired_peer = None;
+            let now = return_probe::now();
+            self.returns = Default::default();
+            self.returns.last = Some(now);
+            self.returns.generation = generation;
+            self.last_seen = now.active;
+            if previous_peer != Some(peer) {
+                self.replay = ReplayWindow::default();
+            }
+            self.replay.accept(first_counter);
+            self.first_counter = first_counter;
+            self.latest_bound_counter = first_counter;
+            self.feedback_counter = if same_epoch {
+                self.feedback_counter.max(first_counter)
+            } else {
+                first_counter
+            };
+            self.opus.reset(now.active);
+            s.audio_evidence.reset_receive_stages();
+            self.quality.reset();
+        } else if continuation.is_none() {
             self.peer = None;
             self.pending = None;
             self.returns = Default::default();
@@ -3491,11 +3614,21 @@ impl Receiver {
                     let Some(address) = s.try_peer_address() else {
                         return;
                     };
-                    let committed=commit();
-                    if live(&address) && !episode.expired(committed)
-                        && committed.active>=echo.active
-                        && echo.age.and_then(|stamp|committed.age_since(stamp)).is_some_and(|age|age<=Duration::from_millis(750))
-                        && (episode.has_recovered() || !episode.expired(echo)) {
+                    let eligible = |committed: EvidenceTime| {
+                        live(&address) && !episode.expired(committed)
+                            && committed.active >= echo.active
+                            && echo.age.and_then(|stamp| committed.age_since(stamp))
+                                .is_some_and(|age| age <= Duration::from_millis(750))
+                            && (episode.has_recovered() || !episode.expired(echo))
+                    };
+                    let committed = commit();
+                    if eligible(committed) {
+                        if episode.continuing && !s.return_path.permits_capture(scope, || committed) {
+                            s.discard_unconfirmed_capture();
+                            if !eligible(commit()) {
+                                return;
+                            }
+                        }
                         self.returns.episode = None;
                         // A newer accepted original can already have restored inbound media.
                         let last = self
@@ -3513,6 +3646,26 @@ impl Receiver {
                     }
                 }
                 return;
+            }
+            if s.return_path.enabled() {
+                if let Some(continuation) = episode.continuation(now) {
+                    let Some(address) = s.try_peer_address() else { return; };
+                    let committed = commit();
+                    if live(&address) && !continuation.expired(committed) {
+                        let grant = (continuation.original_scope == scope
+                            && s.return_path.qualifies(scope, committed)
+                            && !s.return_path.source_revoked(scope.source))
+                            .then_some(scope);
+                        self.returns.episode = Some(continuation);
+                        s.return_path.continue_on_socket(continuation, grant);
+                        if grant.is_none() {
+                            s.discard_unconfirmed_capture();
+                        }
+                        drop(address);
+                        s.wake_sender();
+                        return;
+                    }
+                }
             }
         } else {
             if now.active.saturating_duration_since(self.last_seen) < LINK_TIMEOUT {
@@ -3546,7 +3699,7 @@ impl Receiver {
             }
         }
         let ages = s.transition_at(&self.activity, now.active);
-        if !s.publish_peer_if(Some((peer, scope.generation)), None, ages, || {}) {
+        if !s.publish_peer_if(Some((peer, scope.generation)), None, ages, None, || {}) {
             // A different binding already won the peer lock.
             self.peer = None;
             self.pending = None;
@@ -3561,7 +3714,7 @@ impl Receiver {
             // The other endpoint may retain the same socket for one liveness interval.
             deadline_us: s
                 .elapsed_micros()
-                .saturating_add((LINK_TIMEOUT + 2 * HELLO_RETRY).as_micros() as u64),
+                .saturating_add(return_probe::SAME_SOCKET_RETRY.as_micros() as u64),
             latest_counter: self.latest_bound_counter,
             latest_pending_counter: self.latest_bound_counter,
             first_ping_us: None,
@@ -4034,7 +4187,7 @@ impl Receiver {
         let mut body = [0; 32];
         body[..16].copy_from_slice(&peer.epoch);
         body[16..].copy_from_slice(&pending.challenge);
-        s.send(peer.addr, Kind::Challenge, &body);
+        s.send_link_control(peer.addr, Kind::Challenge, &body);
     }
 
     fn confirm_joiner(&mut self, s: &Shared, peer: Peer, frame: Frame<'_>) {
@@ -4042,7 +4195,8 @@ impl Receiver {
             p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT && p.challenge == frame.payload
         }) {
             let challenge = self.pending.take().unwrap().challenge;
-            self.connect(s, peer, frame.nonce_sequence, || send_established(s, peer, challenge));
+            let recovering = self.returns.episode.is_some_and(|episode| episode.continuing);
+            self.connect(s, peer, frame.nonce_sequence, || send_established(s, peer, challenge, recovering));
         }
     }
 
@@ -4223,7 +4377,7 @@ impl Receiver {
                     } else {
                         stamp
                     };
-                    s.send(addr, Kind::Pong, stamp);
+                    s.send_link_control(addr, Kind::Pong, stamp);
                     if let Some(span) = suffix
                         .get(..silence_run::SPAN_BYTES)
                         .and_then(silence_run::SilenceSpan::read)
@@ -4269,6 +4423,11 @@ impl Receiver {
                 }
                 Kind::Confirm if matches!(s.mode, Mode::Host) => {
                     self.confirm_joiner(s, peer, frame);
+                }
+                Kind::Challenge | Kind::Established
+                    if self.returns.episode.is_some_and(|episode| episode.continuing) =>
+                {
+                    self.join_handshake(s, peer, frame);
                 }
                 Kind::MediaSnapshot
                 | Kind::Artwork
@@ -4317,27 +4476,34 @@ impl Receiver {
             }
             (Mode::Host, Kind::Confirm) => self.confirm_joiner(s, peer, frame),
             (Mode::Host, Kind::Ping) => self.observe_returning_pings(s, peer, frame.nonce_sequence),
-            (Mode::Join(expected), Kind::Challenge)
-                if addr == expected && frame.payload[..16] == s.wire.epoch =>
-            {
+            (Mode::Join(_), Kind::Challenge | Kind::Established) => self.join_handshake(s, peer, frame),
+            _ => {}
+        }
+    }
+
+    fn join_handshake(&mut self, s: &Shared, peer: Peer, frame: Frame<'_>) {
+        if !matches!(s.mode, Mode::Join(expected) if expected == peer.addr)
+            || frame.payload[..16] != s.wire.epoch
+            || s.stopped.load(Ordering::Acquire)
+        {
+            return;
+        }
+        match frame.kind {
+            Kind::Challenge => {
                 let challenge = frame.payload[16..].try_into().unwrap();
                 self.pending = Some(Pending {
                     peer,
                     challenge,
                     issued: Instant::now(),
                 });
-                s.send(addr, Kind::Confirm, &challenge);
+                s.send_link_control(peer.addr, Kind::Confirm, &challenge);
                 self.observe_pending_recovery(s, peer, frame.nonce_sequence);
             }
-            (Mode::Join(expected), Kind::Established)
-                if addr == expected
-                    && frame.payload[..16] == s.wire.epoch
-                    && self.pending.as_ref().is_some_and(|p| {
-                        p.peer == peer
-                            && p.issued.elapsed() < CHALLENGE_TIMEOUT
-                            && p.challenge == frame.payload[16..]
-                    }) =>
-            {
+            Kind::Established if self.pending.as_ref().is_some_and(|pending| {
+                pending.peer == peer
+                    && pending.issued.elapsed() < CHALLENGE_TIMEOUT
+                    && pending.challenge == frame.payload[16..]
+            }) => {
                 self.pending = None;
                 self.connect(s, peer, frame.nonce_sequence, || {});
             }
@@ -4346,11 +4512,17 @@ impl Receiver {
     }
 }
 
-fn send_established(s: &Shared, peer: Peer, challenge: [u8; 16]) {
+fn send_established(s: &Shared, peer: Peer, challenge: [u8; 16], recovering: bool) {
     let mut body = [0; 32];
     body[..16].copy_from_slice(&peer.epoch);
     body[16..].copy_from_slice(&challenge);
-    s.send(peer.addr, Kind::Established, &body);
+    if recovering {
+        s.try_send_audio_repeat_guarded(peer.addr, Kind::Established, &body, Some(&|| {
+            !s.stopped.load(Ordering::Acquire)
+        }));
+    } else {
+        s.send(peer.addr, Kind::Established, &body);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

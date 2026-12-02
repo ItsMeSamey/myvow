@@ -312,3 +312,128 @@ fn explicit_stop_or_retirement_wins_a_pending_timeout_publication() {
         assert!(s.current_peer().is_none());
     }
 }
+
+fn continue_on_socket(rx: &mut Receiver, session: &Session, base: Instant, audible: bool) -> crate::return_probe::Scope {
+    session.enable_same_socket_continuation();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    enter(rx, s, base);
+    let scope = s.return_scope(rx.returns.generation, s.capture_source.load(Ordering::Acquire));
+    if audible {
+        s.return_path.primary(scope, t(4049));
+    }
+    rx.return_tick_with(s, t(4050), || t(4050));
+    assert!(s.return_path.recovering(scope.generation));
+    scope
+}
+
+#[test]
+fn idle_capture_cannot_join_a_control_only_continuation() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    let scope = continue_on_socket(&mut rx, &session, base, false);
+    assert!(s.return_path.recovery_live(scope.generation, t(4050)));
+    assert!(!s.return_path.permits_capture(scope, || t(4051)));
+    with_control_clock(t(4051).active, || {
+        assert_eq!(session.push_capture(&[100; codec::FRAME_SAMPLES]), 0);
+    });
+    assert_eq!(s.capture.len(), 0);
+    receive(&mut rx, s, peer, t(7000), seal(&remote, Kind::MediaAck, &[0; 9]));
+    assert_eq!(rx.last_seen, t(7000).active);
+    assert!(session.stats().return_unconfirmed);
+    rx.return_tick_with(s, t(7349), || t(7349));
+    assert_eq!(session.stats().peer, Some(peer.addr));
+    let deadline = t(7349).with_age(t(7350).age.unwrap());
+    rx.return_tick_with(s, deadline, || deadline);
+    assert!(session.stats().peer.is_none());
+}
+
+#[test]
+fn only_the_late_exact_pong_confirms_the_old_generation_after_the_probe() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    let old_send = (base - Duration::from_millis(1)).max(s.start);
+    let old_cookie = old_send.duration_since(s.start).as_micros() as u64;
+    let old_token = s.rtt_evidence.begin(rx.returns.generation, old_cookie, EvidenceTime::model(old_send));
+    s.rtt_evidence.complete(old_token, true);
+    let replay = seal(&remote, Kind::Pong, &(old_cookie | crate::PING_CAPABILITIES).to_le_bytes());
+    receive(&mut rx, s, peer, t(0), replay.clone());
+    assert!(session.stats().rtt_ms.is_some());
+    let scope = continue_on_socket(&mut rx, &session, base, true);
+    receive(&mut rx, s, peer, t(4500), replay);
+    assert_eq!(rx.last_seen, t(0).active);
+    assert!(session.stats().return_unconfirmed);
+    let sent = t(4500);
+    let cookie = sent.active.duration_since(s.start).as_micros() as u64;
+    let token = s.rtt_evidence.begin(scope.generation, cookie, sent);
+    s.rtt_evidence.complete(token, true);
+    let pong = seal(&remote, Kind::Pong, &(cookie | crate::PING_CAPABILITIES).to_le_bytes());
+    with_control_clock(t(4510).active, || receive(&mut rx, s, peer, t(4510), pong));
+    assert!(!session.stats().return_unconfirmed);
+    assert_eq!(session.stats().rtt_ms, Some(10.0));
+    assert_eq!(session.stats().peer, Some(peer.addr));
+    assert_eq!(rx.returns.generation, scope.generation);
+}
+
+#[test]
+fn same_socket_proof_cannot_publish_on_a_replaced_scope_or_at_the_commit_limit() {
+    for (commit_ms, replace_source) in [(7349, false), (7350, false), (7349, true)] {
+        let (session, _remote, mut rx, peer, base) = bound();
+        let s = &session.inner;
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let scope = continue_on_socket(&mut rx, &session, base, true);
+        if replace_source {
+            session.retire_capture_source();
+        }
+        let mut announced = false;
+        // Handshake dispatch was on time. The peer publication clock is sampled
+        // separately, after taking its ownership and capture locks.
+        assert!(s.return_path.recovery_live(scope.generation, t(7348)));
+        with_control_clock(t(commit_ms).active, || {
+            rx.connect(s, peer, rx.latest_bound_counter + 1, || announced = true);
+        });
+        let valid = commit_ms == 7349 && !replace_source;
+        assert_eq!(announced, valid);
+        assert_eq!(rx.returns.generation != scope.generation, valid);
+        assert_eq!(session.stats().return_unconfirmed, !valid);
+    }
+}
+
+#[test]
+fn local_capture_revocation_and_authenticated_goodbye_fence_the_incumbent() {
+    for action in ["send off", "permission stop", "source replacement", "goodbye", "disconnect"] {
+        let (session, remote, mut rx, peer, base) = bound();
+        let s = &session.inner;
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let scope = continue_on_socket(&mut rx, &session, base, true);
+        with_control_clock(t(4051).active, || {
+            assert_eq!(session.push_capture(&[100; codec::FRAME_SAMPLES]), codec::FRAME_SAMPLES);
+        });
+        match action {
+            "send off" | "permission stop" => session.revoke_capture_handoff(),
+            "source replacement" => session.retire_capture_source(),
+            "goodbye" => {
+                receive(&mut rx, s, peer, t(4052), seal(&remote, Kind::Goodbye, &[]));
+                assert!(session.stats().remote_disconnected);
+            }
+            "disconnect" => s.stopped.store(true, Ordering::Release),
+            _ => unreachable!(),
+        }
+        with_control_clock(t(4053).active, || {
+            assert_eq!(session.push_capture(&[100; codec::FRAME_SAMPLES]), 0, "{action}");
+        });
+        match action {
+            "send off" | "permission stop" => {
+                assert!(!s.return_path.permits_capture(scope, || t(4053)), "{action}");
+            }
+            "source replacement" => {
+                let replacement = s.return_scope(scope.generation, s.capture_source.load(Ordering::Acquire));
+                assert_ne!(replacement, scope);
+                assert!(!s.return_path.permits_capture(replacement, || t(4053)));
+            }
+            _ => assert!(s.stopped.load(Ordering::Acquire)),
+        }
+    }
+}

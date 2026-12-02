@@ -246,7 +246,13 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startDiscover
         let token = String::from(env.get_string(&reservation)?);
         let (config, socket) =
             discovery::take_reservation(&token).ok_or(BridgeError::MissingReservation)?;
-        register_session(Session::start_with_socket(config, socket), playback)
+        register_session(
+            Session::start_with_socket(config, socket).map(|session| {
+                session.enable_same_socket_continuation();
+                session
+            }),
+            playback,
+        )
     })
 }
 
@@ -321,6 +327,7 @@ impl ActiveSession {
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
+        self.session.revoke_capture_handoff();
         self.revoke_record_capture();
         self.begin_output_stop();
         self.session.close_media_event_observers();
@@ -466,6 +473,7 @@ fn stop_microphone(handle: jlong) -> Result<(), BridgeError> {
         let Some(stream) = active.microphone.take() else {
             return Ok(());
         };
+        active.session.revoke_capture_handoff();
         active.input_transition = true;
         active.session.invalidate_receive_burst_scope();
         (Arc::clone(&active.session), stream)
@@ -556,6 +564,9 @@ fn update_record_capture(handle: jlong, enabled: bool) -> Result<(), BridgeError
     if let Some(active) = sessions().active.get_mut(&handle) {
         if active.record_capture.is_some() != enabled {
             active.session.invalidate_receive_burst_scope();
+            if !enabled && active.microphone.is_none() {
+                active.session.revoke_capture_handoff();
+            }
             active.revoke_record_capture();
             if enabled {
                 active.session.reset_capture_timing();
@@ -1309,6 +1320,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_disconnect(
             .active
             .get(&handle)
             .map(|active| {
+                active.session.revoke_capture_handoff();
                 active.begin_output_stop();
                 Arc::clone(&active.session)
             })
@@ -1334,6 +1346,7 @@ fn stop_session(handle: jlong) {
         let mut registry = sessions();
         let mut active = registry.active.remove(&handle);
         if let Some(active) = &mut active {
+            active.session.revoke_capture_handoff();
             active.begin_output_stop();
             active.revoke_record_capture();
         }

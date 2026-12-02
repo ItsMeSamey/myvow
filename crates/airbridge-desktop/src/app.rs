@@ -5574,7 +5574,7 @@ impl Engine {
                 || audio_endpoint(live.route.playback.as_ref())
                     != audio_endpoint(route.playback.as_ref())
             {
-                worker.set_route(route.clone());
+                worker.set_route(route.clone(), || live.session.revoke_capture_handoff());
             }
             live.route = route;
             return;
@@ -5601,6 +5601,7 @@ impl Engine {
         peer: &Peer,
     ) -> io::Result<()> {
         let session = Arc::new(Session::start_with_socket(config, socket)?);
+        session.enable_same_socket_continuation();
         if let Some(wake) = self.control_wake.clone() {
             session.set_audio_route_wake(Arc::new(move || wake.notify()));
         }
@@ -5667,6 +5668,7 @@ impl Engine {
     fn finish_local_disconnect(&mut self) {
         let peer = self.connection_peer().cloned();
         if let Some(mut live) = self.live.take() {
+            live.session.revoke_capture_handoff();
             live.worker = None;
             live._media = None;
             live.session.disconnect();
@@ -8938,6 +8940,33 @@ mod tests {
             panic!("terminal absence cannot publish media")
         }));
         assert!(engine.live.is_none());
+    }
+
+    #[test]
+    fn unconfirmed_return_preserves_the_selected_session_and_current_media() {
+        let now = Instant::now();
+        let mut engine = unsaved_established_link();
+        let session = Arc::clone(&engine.live.as_ref().unwrap().session);
+        let selected = engine.desired.as_ref().unwrap().view.id.clone();
+        let media = seek_snapshot("test-link", None).live.unwrap().media;
+        let live = engine.live.as_mut().unwrap();
+        live.route.capture = Some(sound_device("microphone", DeviceKind::Input, true));
+        live.route.playback = Some(sound_device("speakers", DeviceKind::Output, true));
+        let route = live.route.clone();
+        live.set_media_peer_revision(Some(1));
+        *live.remote_players.helper_retry() = Some(now + Duration::from_secs(60));
+        let bound = Stats { peer: Some(LOOPBACK), rtt_ms: Some(15.0), ..Stats::default() };
+        let no_retirement = |_: &Session| panic!("retained binding must not be retired");
+        engine.poll_sampled_link(now, bound, no_retirement, |_| (Some(1), media.clone()));
+        let recovering = Stats { return_unconfirmed: true, rtt_ms: None, ..bound };
+        engine.poll_sampled_link(now, recovering, no_retirement, |_| (Some(1), media.clone()));
+        let live = engine.live.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&session, &live.session));
+        assert_eq!(engine.desired.as_ref().unwrap().view.id, selected);
+        assert_eq!(live.view.stats, recovering);
+        assert_eq!(live.view.media, media);
+        assert!(live.route == route);
+        assert!(live.soft_recovery_deadline.is_none());
     }
 
     #[test]

@@ -9,10 +9,24 @@
 //! restores the ordinary three-second receive timer, including control and
 //! reordered traffic. This does not restore return confirmation or rearm grace.
 //! The normal bounded receive-queue drain applies at the ordinary deadline.
-use super::{AgeStamp, EvidenceTime, HEARTBEAT, LINK_TIMEOUT};
+//! An opted-in session can keep its exact binding for one same-socket recovery
+//! interval after an unrecovered probe. Only an already active capture can send
+//! during this interval, and its local handoffs never move the deadline.
+//!
+//! | Return state | Deadline | Capture on the incumbent socket |
+//! | --- | --- | --- |
+//! | Ordinary | Three seconds after ordinary ingress | Existing live capture |
+//! | Probe | 4.05 seconds after the original ingress | Existing live capture |
+//! | Ordinary, probe spent | Three seconds after accepted ingress | Existing live capture |
+//! | Same-socket recovery | 7.35 seconds after the original ingress | Previously active, unrevoked source only |
+//! | Expired | Existing unbound recovery rules | Closed |
+//!
+//! Exact Pong or verified same-socket handshake can restore ordinary status.
+//! A verified Goodbye or local disconnect ends the binding in any state.
+use super::{AgeStamp, EvidenceTime, HEARTBEAT, HELLO_RETRY, LINK_TIMEOUT};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -27,6 +41,8 @@ pub(super) fn now() -> EvidenceTime {
 }
 
 const FINAL: Duration = LINK_TIMEOUT.saturating_add(HEARTBEAT.saturating_mul(3));
+pub(super) const SAME_SOCKET_RETRY: Duration = LINK_TIMEOUT.saturating_add(HELLO_RETRY.saturating_mul(2));
+const RECOVERY_END: Duration = FINAL.saturating_add(SAME_SOCKET_RETRY);
 
 pub(super) fn control_now() -> Instant {
     #[cfg(test)]
@@ -44,14 +60,30 @@ pub(super) struct Scope {
 }
 #[derive(Default)]
 pub(super) struct Tx {
+    enabled: AtomicBool,
     primary: Mutex<Option<(Scope, AgeStamp)>>,
     unconfirmed: AtomicU64,
     nudge: AtomicU64,
     nudge_scope: Mutex<Option<Episode>>,
+    recovering: AtomicU64,
+    continuation: Mutex<Option<(Episode, Option<Scope>)>>,
+    revoked_source: AtomicU64,
     #[cfg(test)]
     legacy: std::sync::atomic::AtomicBool,
 }
 impl Tx {
+    pub fn enable(&self) {
+        self.enabled.store(true, Ordering::Release);
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+    pub fn revoke_source(&self, source: u64) {
+        self.revoked_source.fetch_max(source, Ordering::AcqRel);
+    }
+    pub fn source_revoked(&self, source: u64) -> bool {
+        source != 0 && source <= self.revoked_source.load(Ordering::Acquire)
+    }
     #[cfg(test)]
     pub fn legacy(&self) {
         self.legacy.store(true, Ordering::Release);
@@ -78,6 +110,33 @@ impl Tx {
         *pending = Some(episode);
         self.unconfirmed.store(generation, Ordering::Release);
         self.nudge.store(generation, Ordering::Release);
+    }
+    pub fn continue_on_socket(&self, episode: Episode, scope: Option<Scope>) {
+        let mut slot = self.continuation.lock().unwrap();
+        *slot = Some((episode, scope));
+        self.cancel_nudge();
+        self.recovering.store(episode.scope.generation, Ordering::Release);
+    }
+    pub fn recovering(&self, generation: u64) -> bool {
+        generation != 0 && self.recovering.load(Ordering::Acquire) == generation
+    }
+    pub fn recovery_live(&self, generation: u64, now: EvidenceTime) -> bool {
+        self.recovering(generation)
+            && self.continuation.try_lock().ok().and_then(|slot| *slot)
+                .is_some_and(|(episode, _)| !episode.expired(now))
+    }
+    pub fn permits_capture(&self, scope: Scope, clock: impl FnOnce() -> EvidenceTime) -> bool {
+        if self.source_revoked(scope.source) {
+            return false;
+        }
+        if !self.recovering(scope.generation) {
+            return true;
+        }
+        let now = clock();
+        self.continuation.try_lock().ok().and_then(|slot| *slot)
+            .is_some_and(|(episode, grant)| {
+                grant == Some(scope) && !episode.expired(now) && self.qualifies(scope, now)
+            })
     }
     // A nudge can arrive between the heartbeat turn and an optional Opus
     // handoff. Yield the copy on contention, leaving the nudge for the worker.
@@ -116,17 +175,20 @@ impl Tx {
     }
     pub fn clear(&self) {
         self.cancel_nudge();
+        self.recovering.store(0, Ordering::Release);
         self.unconfirmed.store(0, Ordering::Release);
     }
 }
 #[derive(Clone, Copy)]
 pub(super) struct Episode {
     pub scope: Scope,
+    pub original_scope: Scope,
     pub fence: u64,
     pub entered: AgeStamp,
     pub original_entry: EvidenceTime,
     anchor: EvidenceTime,
     recovered: Option<Instant>,
+    pub continuing: bool,
 }
 impl Episode {
     pub fn new(scope: Scope, fence: u64, anchor: EvidenceTime, now: EvidenceTime) -> Option<Self> {
@@ -137,12 +199,21 @@ impl Episode {
         }
         Some(Self {
             scope,
+            original_scope: scope,
             fence,
             entered: now.age?,
             original_entry: now,
             anchor,
             recovered: None,
+            continuing: false,
         })
+    }
+    pub fn continuation(mut self, now: EvidenceTime) -> Option<Self> {
+        if self.continuing || self.has_recovered() || !self.expired(now) {
+            return None;
+        }
+        self.continuing = true;
+        (!self.expired(now)).then_some(self)
     }
     pub fn has_recovered(self) -> bool {
         self.recovered.is_some()
@@ -151,10 +222,11 @@ impl Episode {
         if let Some(last_seen) = self.recovered {
             return now.active.saturating_duration_since(last_seen) >= LINK_TIMEOUT;
         }
+        let limit = if self.continuing { RECOVERY_END } else { FINAL };
         now.active
             .checked_duration_since(self.anchor.active)
-            .is_none_or(|age| age >= FINAL)
-            || self.anchor.age.is_none_or(|stamp| !now.fresh(stamp, FINAL))
+            .is_none_or(|age| age >= limit)
+            || self.anchor.age.is_none_or(|stamp| !now.fresh(stamp, limit))
     }
 }
 #[derive(Default)]
@@ -171,6 +243,10 @@ impl State {
             self.last = Some(handled);
             return true;
         };
+        if episode.continuing {
+            self.last = Some(handled);
+            return true;
+        }
         if let Some(previous) = episode.recovered {
             // Stock receive liveness uses the active handling instant. A missed age
             // bracket or suspend cannot turn an ordinary packet into a timeout.
@@ -196,7 +272,7 @@ impl State {
     }
     pub fn poll_before_drain(&self, now: EvidenceTime) -> bool {
         self.episode
-            .is_some_and(|e| !e.has_recovered() || !e.expired(now))
+            .is_some_and(|e| e.continuing || !e.has_recovered() || !e.expired(now))
     }
     pub fn due(&self, active: Instant) -> Option<bool> {
         self.episode.map(|e| {
@@ -222,6 +298,34 @@ mod tests {
             route: 5,
             cutoff: 6,
         }
+    }
+
+    #[test]
+    fn continuation_cutoff_does_not_move_with_new_primary_handoffs() {
+        let tx = Tx::default();
+        let base = Instant::now();
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let scope = scope();
+        let episode = Episode::new(scope, 0, t(0), t(3000)).unwrap();
+        tx.enter(episode);
+        let extension = episode.continuation(t(4050)).unwrap();
+        tx.continue_on_socket(extension, Some(scope));
+        tx.primary(scope, t(7349));
+        assert!(tx.permits_capture(scope, || t(7349)));
+        assert!(!tx.permits_capture(scope, || t(7350)));
+        assert!(!tx.permits_capture(scope, || t(7349).with_age(t(7350).age.unwrap())));
+        assert!(!tx.recovery_live(scope.generation, t(7350)));
+        assert!(extension.continuation(t(7350)).is_none());
+    }
+
+    #[test]
+    fn late_revocation_cannot_reenable_the_next_revoked_source() {
+        let tx = Tx::default();
+        tx.revoke_source(5);
+        tx.revoke_source(4);
+        assert!(tx.source_revoked(4));
+        assert!(tx.source_revoked(5));
+        assert!(!tx.source_revoked(6));
     }
     #[test]
     fn original_receipt_and_single_nudge_are_scoped_and_age_out_through_suspend() {
