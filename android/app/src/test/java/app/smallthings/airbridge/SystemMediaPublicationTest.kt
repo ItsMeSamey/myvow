@@ -278,6 +278,38 @@ class SystemMediaPublicationTest {
     }
 
     @Test
+    fun olderCardPostedAfterTheCurrentCardRequiresRepostingTheCurrentCard() {
+        val older = BridgeSnapshot(phase = Phase.CONNECTED)
+        val latest = older.copy(phase = Phase.WAITING)
+        var applied: BridgeSnapshot? = null
+        val posted = mutableListOf<BridgeSnapshot>()
+        lateinit var publication: SystemMediaPublication
+        publication = SystemMediaPublication(
+            update = {
+                val changed = applied !== it
+                applied = it
+                changed
+            },
+            discard = { error("posting must not discard the current presentation") },
+            reportFailure = {},
+            now = { 0L },
+            refreshNotification = {
+                publication.postNotification {
+                    val card = checkNotNull(applied)
+                    if (card === older) publication.publish(latest)
+                    posted.add(card)
+                    true
+                }
+            },
+        )
+        publication.publish(older)
+        assertEquals(listOf(latest, older), posted)
+        publication.publish(latest)
+        publication.publish(latest)
+        assertEquals(listOf(latest, older, latest), posted)
+    }
+
+    @Test
     fun discardedMediaStillPublishesWithdrawalOnAnUnchangedSnapshot() {
         val snapshot = BridgeSnapshot()
         var fail = true
