@@ -231,7 +231,7 @@ pub(super) struct OutputBufferTuner {
     opened_frames: i32,
     previous: Option<OutputPoll>,
     last_underrun_ns: Option<u64>,
-    size_limited: bool,
+    growth_limited: bool,
     owned: Option<OwnedBuffer>,
     clean_since_ns: Option<u64>,
     lowering_blocked: bool,
@@ -243,7 +243,7 @@ impl OutputBufferTuner {
             opened_frames,
             previous: None,
             last_underrun_ns: None,
-            size_limited: false,
+            growth_limited: false,
             owned: None,
             clean_since_ns: None,
             lowering_blocked: false,
@@ -302,7 +302,8 @@ impl OutputBufferTuner {
                 // Otherwise try to recover the size that was just read back.
                 let limit = self.growth_limit(sample).min(sample.config.capacity_frames);
                 if actual > limit || (actual > 0 && actual < sample.buffer_frames) {
-                    self.size_limited = true;
+                    self.growth_limited = true;
+                    self.lowering_blocked = true;
                     let restored = resize(sample.buffer_frames);
                     return Some(if restored > 0 { restored } else { actual });
                 }
@@ -334,7 +335,7 @@ impl OutputBufferTuner {
             );
         }
         self.clean_since_ns = None;
-        if self.size_limited {
+        if self.growth_limited {
             return None;
         }
         if self
@@ -360,12 +361,16 @@ impl OutputBufferTuner {
         let actual = resize(next.min(limit));
         if actual > 0 && (actual < size || actual > limit) {
             // A vendor can round a request. Restore the previously supported size.
-            self.size_limited = true;
+            self.growth_limited = true;
+            self.lowering_blocked = true;
             let restored = resize(size);
             return Some(if restored > 0 { restored } else { actual });
         }
         // Some devices clamp below their advertised capacity or reject runtime changes.
-        self.size_limited = actual <= size;
+        // A successful no-change response caps upward requests. It leaves
+        // previously accepted, still-owned growth eligible for a clean downstep.
+        self.growth_limited = actual <= size;
+        self.lowering_blocked |= actual <= 0;
         if actual > size {
             let floor = self
                 .owned
@@ -392,7 +397,6 @@ impl OutputBufferTuner {
     pub(super) fn qualifying_reduction(&self, protection: u8) -> bool {
         protection < 100
             && !self.lowering_blocked
-            && !self.size_limited
             && self
                 .owned
                 .as_ref()
@@ -411,7 +415,6 @@ impl OutputBufferTuner {
         let size = sample.buffer_frames;
         let burst = sample.config.burst_frames;
         if self.lowering_blocked
-            || self.size_limited
             || size != owned.size
             || size < owned.floor
             || size > sample.config.capacity_frames
@@ -734,6 +737,38 @@ mod tests {
                 assert_eq!(result, expected, "priority={priority} window={window}");
                 size = result.unwrap_or(size);
             }
+        }
+    }
+
+    #[test]
+    fn upward_clamp_preserves_qualified_release_of_prior_growth() {
+        for clamped_size in [576, -1] {
+            let mut tuner = OutputBufferTuner::new(384);
+            let mut size = 384;
+            let mut requests = Vec::new();
+            for window in 0..=600 {
+                let xruns = window.min(4) + u32::from(window >= 261);
+                let mut sample = speaker_sample(window, Some(xruns));
+                sample.buffer_frames = size;
+                sample.queue_frames = Some((size as u32, size as u32));
+                let result = tuner.observe(sample, Some((6_000 * u64::from(window), 0)), 0, |n| {
+                    requests.push((window, n));
+                    if n == 768 { clamped_size } else { n }
+                });
+                size = result.unwrap_or(size);
+                if window == 4 {
+                    assert_eq!(size, 576);
+                    assert_eq!(tuner.qualifying_reduction(0), clamped_size == 576);
+                    assert!(!tuner.qualifying_reduction(100));
+                }
+            }
+            let mut expected = vec![(2, 576), (4, 768)];
+            if clamped_size == 576 {
+                // 32 s of clean output qualify the trial. The next xrun restores it.
+                expected.extend([(260, 384), (261, 576)]);
+            }
+            assert_eq!(requests, expected);
+            assert_eq!(size, 576);
         }
     }
 
