@@ -841,6 +841,15 @@ fn first_dry_callback_releases_the_last_audible_frame_once() {
 
 #[test]
 fn dry_callback_never_restarts_a_silenced_endpoint() {
+    assert_dry_callback_does_not_restart_endpoint(false);
+}
+
+#[test]
+fn dry_callback_never_restarts_a_silenced_endpoint_with_native_owner() {
+    assert_dry_callback_does_not_restart_endpoint(true);
+}
+
+fn assert_dry_callback_does_not_restart_endpoint(native_owner: bool) {
     #[derive(Debug)]
     enum Silence {
         Disabled,
@@ -858,6 +867,12 @@ fn dry_callback_never_restarts_a_silenced_endpoint() {
     .unwrap();
     session.shutdown();
     let s = &session.inner;
+    let _owner = native_owner.then(|| {
+        session.enable_same_socket_continuation();
+        let owner = session.prepare_playback_owner().unwrap();
+        owner.activate();
+        owner
+    });
     let input = [12_000, -6_000].repeat(PLAYOUT_TARGET_FRAMES);
     let mut output = vec![0; input.len()];
     for reason in [Disabled, Stopped, Disconnected, NewRoute, CallbackConflict] {
@@ -874,7 +889,7 @@ fn dry_callback_never_restarts_a_silenced_endpoint() {
             NewRoute => session.reset_playback(),
             CallbackConflict => {
                 let generation = s.playout.device_generation();
-                let _guard = CallbackGuard::acquire(&s.playback_reading).unwrap();
+                let _guard = CallbackGuard::acquire_playback(s).unwrap();
                 assert_eq!(session.pull_playback(&mut output), 0);
                 assert!(output.iter().all(|sample| *sample == 0));
                 // Complete the already-running full callback after the conflict.

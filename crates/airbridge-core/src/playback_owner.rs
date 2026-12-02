@@ -11,6 +11,20 @@ const READING: u8 = 1;
 const CLOSED: u8 = 2;
 const OLD_READER: u8 = 4;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ReadBlocked {
+    Busy,
+    Transition,
+}
+
+fn read_blocked(state: u8) -> ReadBlocked {
+    if state & (CLOSED | OLD_READER) != 0 {
+        ReadBlocked::Transition
+    } else {
+        ReadBlocked::Busy
+    }
+}
+
 /// Native ownership of a selected playback instance, including its startup.
 pub struct PlaybackOwner {
     session: Weak<Shared>,
@@ -86,8 +100,14 @@ impl State {
         self.next.load(Ordering::Acquire) != 0
     }
 
-    pub(super) fn try_enter_reader(&self) -> bool {
-        self.reader.compare_exchange(0, READING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    pub(super) fn try_enter_reader(&self) -> Result<(), ReadBlocked> {
+        self.reader.compare_exchange(0, READING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(read_blocked)
+    }
+
+    pub(super) fn read_blocked(&self) -> ReadBlocked {
+        read_blocked(self.reader.load(Ordering::Acquire))
     }
 
     pub(super) fn leave_reader(&self) {

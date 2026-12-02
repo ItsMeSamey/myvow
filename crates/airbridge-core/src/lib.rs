@@ -1753,32 +1753,44 @@ impl Session {
         // itself after the callback spends time rendering its ordinary prefix.
         let s = &self.inner;
         let device_generation = s.playout.device_generation();
-        let Some(_guard) = CallbackGuard::acquire_playback(s) else {
-            if s.playback_owner.has_owner_history() {
-                samples.fill(0);
-                return None;
-            }
-            if samples.len() >= CHANNELS {
-                s.invalidate_standby();
-                if rendering && !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
-                    s.playback.interrupt_demand_callback();
-                } else {
-                    s.playback.break_demand_continuity();
-                }
-                s.playout.interrupt_device_buffer();
-            }
-            samples.fill(0);
-            if rendering && s.connected.load(Ordering::Acquire) {
-                s.audio_evidence
-                    .render_callback_conflict_frames
-                    .fetch_add((samples.len() / CHANNELS) as u64, Ordering::Relaxed);
-            }
-            return None;
-        };
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let route = s.playout.recovery_epoch();
         let owned = s.playback_owner.has_owner_history();
         let retained = s.playback_owner.retained_id();
+        let same_route = || binding == s.audio_evidence.link_generation.load(Ordering::Acquire)
+            && route == s.playout.recovery_epoch();
+        let _guard = match CallbackGuard::try_acquire_playback(s) {
+            Ok(guard) => guard,
+            Err(blocked) => {
+                samples.fill(0);
+                if blocked == playback_owner::ReadBlocked::Transition
+                    || !same_route()
+                    || !s.playback_owner.publication_ready()
+                    || (retained != 0 && !s.retained_playback_live())
+                {
+                    return None;
+                }
+                let live = s.playback_live();
+                if samples.len() >= CHANNELS {
+                    s.invalidate_standby();
+                    if rendering && !s.stopped.load(Ordering::Acquire) && live {
+                        s.playback.interrupt_demand_callback();
+                    } else {
+                        s.playback.break_demand_continuity();
+                    }
+                    s.playout.interrupt_device_buffer();
+                }
+                if rendering && live {
+                    s.audio_evidence.render_callback_conflict_frames
+                        .fetch_add((samples.len() / CHANNELS) as u64, Ordering::Relaxed);
+                }
+                return None;
+            }
+        };
+        if owned && !same_route() {
+            samples.fill(0);
+            return Some(finish(playout::Rendered::default(), false));
+        }
         if !s.playback_live() {
             if owned || retained != 0 || !s.playback_owner.publication_ready() {
                 samples.fill(0);
@@ -1815,8 +1827,7 @@ impl Session {
             .render_with_support::<TRACE>(&s.playback, samples, s.playout_target_frames(), support);
         // An owner may be revoked while the callback is rendering.
         let current = s.playback_owner.retained_id();
-        if (owned && (binding != s.audio_evidence.link_generation.load(Ordering::Acquire)
-            || route != s.playout.recovery_epoch() || !s.playback_owner.publication_ready()))
+        if (owned && (!same_route() || !s.playback_owner.publication_ready()))
             || (retained != 0 && (s.playback_owner.active() != Some(retained) || !s.playback_live()))
             || (current != 0 && !s.retained_playback_live())
         {
@@ -2105,12 +2116,15 @@ impl<'a> CallbackGuard<'a> {
     }
 
     fn acquire_playback(s: &'a Shared) -> Option<Self> {
-        let mut guard = Self::acquire(&s.playback_reading)?;
-        if !s.playback_owner.try_enter_reader() {
-            return None;
-        }
+        Self::try_acquire_playback(s).ok()
+    }
+
+    fn try_acquire_playback(s: &'a Shared) -> Result<Self, playback_owner::ReadBlocked> {
+        let mut guard = Self::acquire(&s.playback_reading)
+            .ok_or_else(|| s.playback_owner.read_blocked())?;
+        s.playback_owner.try_enter_reader()?;
         guard.1 = Some(&s.playback_owner);
-        Some(guard)
+        Ok(guard)
     }
 }
 
