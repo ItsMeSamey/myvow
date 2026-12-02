@@ -59,6 +59,16 @@ class BridgeService : Service() {
                 else DiagnosticEvent.MEDIA_SESSION_WITHOUT_COVER, diagnosticSession)
         })
     }
+    private val systemMediaPublication = SystemMediaPublication(
+        update = { state ->
+            diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
+            val changed = systemMedia.update(state)
+            diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
+            if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
+        },
+        discard = { systemMedia.discardPresentation() },
+        reportFailure = { Log.w(TAG, "Could not update Android system media controls.") },
+    )
     private val coverPost = MediaCardDiagnostic()
     private var lastNotificationDetail = ""
     private var foregroundType = 0
@@ -142,16 +152,7 @@ class BridgeService : Service() {
         super.onCreate()
         BridgeRuntime.changeAudioPreference = preferenceAction
         BridgeRuntime.forgetAudioPreferences = forgetPreferenceAction
-        BridgeRuntime.systemMediaChanged = SystemMediaPublication(
-            update = { state ->
-                diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
-                val changed = systemMedia.update(state)
-                diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
-                if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
-            },
-            discard = { systemMedia.discardPresentation() },
-            reportFailure = { Log.w(TAG, "Could not update Android system media controls.") },
-        )::publish
+        BridgeRuntime.systemMediaChanged = systemMediaPublication::publish
         diagnostics.serviceStarted()
         notifications = requireNotNull(getSystemService(NotificationManager::class.java))
         notifications.createNotificationChannel(
@@ -2465,15 +2466,19 @@ class BridgeService : Service() {
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(detail)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentIntent(open)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-        systemMedia.decorate(builder, open)
+        val builder = systemMediaPublication.notificationBuilder(
+            base = {
+                Notification.Builder(this, CHANNEL_ID)
+                    .setContentTitle(getString(R.string.app_name))
+                    .setContentText(detail)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentIntent(open)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+            },
+            decorate = { systemMedia.decorate(it, open) },
+        )
         return builder.build()
     }
 

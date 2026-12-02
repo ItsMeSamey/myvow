@@ -62,11 +62,27 @@ internal class SystemMediaPublication(
         } catch (_: RuntimeException) {
             // A reentrant publication may already have replaced the failed instance.
             if (current == revision) ignoreMediaRuntimeFailure(discard)
-            val at = now()
-            if (lastFailure?.let { at - it < 30_000L } != true) {
-                lastFailure = at
-                ignoreMediaRuntimeFailure(reportFailure)
-            }
+            reportOptionalFailure()
+        }
+    }
+
+    fun <Builder : Any> notificationBuilder(base: () -> Builder, decorate: (Builder) -> Unit): Builder {
+        val decorated = base()
+        return try {
+            decorate(decorated)
+            decorated
+        } catch (_: RuntimeException) {
+            reportOptionalFailure()
+            // Media decoration mutates in place. Build the fallback from a new base.
+            base()
+        }
+    }
+
+    private fun reportOptionalFailure() {
+        val at = now()
+        if (lastFailure?.let { at - it < 30_000L } != true) {
+            lastFailure = at
+            ignoreMediaRuntimeFailure(reportFailure)
         }
     }
 }

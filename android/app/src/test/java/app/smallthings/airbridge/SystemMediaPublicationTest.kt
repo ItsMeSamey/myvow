@@ -109,6 +109,51 @@ class SystemMediaPublicationTest {
         assertEquals(listOf(retired), released)
     }
 
+    @Test
+    fun failedDecorationReturnsASeparatePlainBuilderAndKeepsTheMediaSession() {
+        val builders = mutableListOf<MutableList<String>>()
+        val media = Any()
+        var installed: Any? = media
+        var reports = 0
+        val publication = SystemMediaPublication(
+            update = {},
+            discard = { installed = null },
+            reportFailure = { reports++ },
+            now = { 0L },
+        )
+        val base = { mutableListOf("foreground").also { builders.add(it) } }
+        val fallback = publication.notificationBuilder(base) {
+            it.add("partial artwork")
+            throw IllegalStateException("could not decorate")
+        }
+        assertEquals(2, builders.size)
+        assertEquals(listOf("foreground", "partial artwork"), builders[0])
+        assertSame(builders[1], fallback)
+        assertEquals(listOf("foreground"), fallback)
+        assertSame(media, installed)
+        assertEquals(1, reports)
+
+        val decorated = publication.notificationBuilder(base) { it.add("ready media") }
+        assertEquals(3, builders.size)
+        assertSame(builders[2], decorated)
+        assertEquals(listOf("foreground", "ready media"), decorated)
+        assertEquals(1, reports)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun mandatoryBaseFailureStillEscapes() {
+        val publication = SystemMediaPublication(
+            update = {},
+            discard = { error("no media session was touched") },
+            reportFailure = { error("base failure is not a media decoration failure") },
+            now = { 0L },
+        )
+        publication.notificationBuilder<Any>(
+            base = { throw SecurityException("foreground base rejected") },
+            decorate = { error("there was no base to decorate") },
+        )
+    }
+
     @Test(expected = AssertionError::class)
     fun fatalErrorsStillEscapeTheOptionalBoundary() {
         SystemMediaPublication(
