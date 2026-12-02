@@ -917,8 +917,8 @@ impl Session {
         Some(s.soft_timeout_state(&peer))
     }
 
-    /// Retire this session only if the native peer is still absent. A pending
-    /// same-socket retry is not a binding. Contention defers the decision.
+    /// Retire this session on a confirmed absence or accepted Goodbye.
+    /// A pending same-socket retry is not a binding. Contention defers the decision.
     /// Ordinary shutdown joins the workers separately, outside the peer lock.
     pub fn try_retire_if_unbound(&self) -> Option<UnboundRetirement> {
         let s = &self.inner;
