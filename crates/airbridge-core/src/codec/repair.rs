@@ -269,6 +269,10 @@ impl AudioRepair {
         self.budget.feedback(now, loss, rtt);
     }
 
+    pub(crate) fn feedback_received(&mut self, now: Instant, received_at: Instant, loss: u16, rtt: Option<Duration>) -> bool {
+        self.budget.feedback_received(now, received_at, loss, rtt)
+    }
+
     pub(crate) fn wants_repeat(&self, now: Instant, wire_bytes: usize) -> bool {
         self.budget.can_repeat(now, wire_bytes)
     }

@@ -4,12 +4,17 @@ const SLOT: Duration = Duration::from_millis(10);
 const MIN_WINDOW: Duration = Duration::from_millis(125);
 const MAX_WINDOW: Duration = Duration::from_millis(750);
 const REFERENCE_LIFETIME: Duration = Duration::from_secs(5);
+fn feedback_is_fresh(now: Instant, received_at: Instant) -> bool {
+    now.checked_duration_since(received_at)
+        .is_some_and(|age| age < MAX_WINDOW)
+}
 // One complete maximum-sized carrier, including IPv6 and UDP headers.
 const MAX_CREDIT: i64 = (crate::wire::MAX_FRAME + 48) as i64;
 
 #[derive(Clone, Copy)]
 struct Report {
     at: Instant,
+    received_at: Instant,
     rtt: Duration,
     loss_permille: u16,
 }
@@ -54,9 +59,21 @@ impl ObservedRate {
         };
     }
 
-    fn feedback(&mut self, now: Instant, error_permille: u16, rtt: Option<Duration>) {
+    fn feedback(
+        &mut self,
+        now: Instant,
+        received_at: Instant,
+        error_permille: u16,
+        rtt: Option<Duration>,
+    ) {
         if error_permille > 1000 {
             *self = Self::default();
+            return;
+        }
+        // Receipt age is independent of the accumulated-send window below.
+        // Neither a stalled worker nor a future local clock may renew evidence.
+        if !feedback_is_fresh(now, received_at) {
+            self.pause(now);
             return;
         }
         let Some(rtt) = rtt.filter(|rtt| !rtt.is_zero()) else {
@@ -65,13 +82,14 @@ impl ObservedRate {
         };
         if self
             .report
-            .is_some_and(|r| now.saturating_duration_since(r.at) > MAX_WINDOW)
+            .is_some_and(|r| now.saturating_duration_since(r.received_at) > MAX_WINDOW)
         {
             self.pause(now);
         }
         let clean = error_permille == 0;
         let previous = self.report.replace(Report {
             at: now,
+            received_at,
             rtt,
             loss_permille: error_permille,
         });
@@ -112,13 +130,13 @@ impl ObservedRate {
             let observed = Capacity {
                 bytes_per_sec: gross_rate,
                 rtt: rtt.min(previous.rtt),
-                at: now,
+                at: received_at,
             };
             if let Some(prior) = self.previous_clean {
                 let measured = Capacity {
                     bytes_per_sec: prior.bytes_per_sec.min(gross_rate) * 9 / 10,
                     rtt: prior.rtt.min(observed.rtt),
-                    at: now,
+                    at: received_at,
                 };
                 // A lower-rate primary can use a previous clean ceiling for a short time.
                 if self.capacity.is_none_or(|old| {
@@ -148,7 +166,7 @@ impl ObservedRate {
                 // Continuing source, fresh peer feedback, and actual protected
                 // sends can revalidate only the rate just used. Never raise it.
                 cap.bytes_per_sec = cap.bytes_per_sec.min(gross_rate);
-                cap.at = now;
+                cap.at = received_at;
             }
             !clean || (continuous && primary_rate * 5 <= cap.bytes_per_sec * 4)
         });
@@ -160,7 +178,7 @@ impl ObservedRate {
     fn allowance(&self, now: Instant, elapsed: Duration) -> Option<i64> {
         let cap = self.capacity?;
         if !self.usable
-            || now.saturating_duration_since(self.report?.at) >= MAX_WINDOW
+            || now.saturating_duration_since(self.report?.received_at) >= MAX_WINDOW
             || now.saturating_duration_since(cap.at) >= REFERENCE_LIFETIME
         {
             return None;
@@ -211,11 +229,22 @@ impl RepairBudget {
     }
 
     pub(crate) fn feedback(&mut self, now: Instant, error_permille: u16, rtt: Option<Duration>) {
+        self.feedback_received(now, now, error_permille, rtt);
+    }
+
+    pub(crate) fn feedback_received(
+        &mut self,
+        now: Instant,
+        received_at: Instant,
+        error_permille: u16,
+        rtt: Option<Duration>,
+    ) -> bool {
         let old_rate = self
             .observed
             .allowance(now, Duration::ZERO)
             .and_then(|_| self.observed.capacity.map(|cap| cap.bytes_per_sec));
-        self.observed.feedback(now, error_permille, rtt);
+        self.observed
+            .feedback(now, received_at, error_permille, rtt);
         let new_rate = self
             .observed
             .allowance(now, Duration::ZERO)
@@ -227,6 +256,7 @@ impl RepairBudget {
         if self.under_pressure(now) {
             self.base_credit = self.base_credit.min(0);
         }
+        feedback_is_fresh(now, received_at)
     }
 
     fn under_pressure(&self, now: Instant) -> bool {
@@ -326,7 +356,7 @@ impl RepairBudget {
         };
         let high_loss_is_current = (250..=1000).contains(&report.loss_permille)
             && now
-                .checked_duration_since(report.at)
+                .checked_duration_since(report.received_at)
                 .is_some_and(|age| age < 2 * super::FEEDBACK_INTERVAL);
         high_loss_is_current
             && self.can_repeat(now, wire_bytes)
@@ -452,6 +482,95 @@ mod tests {
             }
         }
         budget
+    }
+
+    fn funded_lower_source(start: Instant) -> RepairBudget {
+        let mut budget = clean_source(start);
+        budget.feedback(at(start, 510), 750, Some(RTT));
+        for tick in 52..=75 {
+            budget.sent(at(start, tick * 10), 1, 40, 0, 160);
+        }
+        assert!(budget.can_repeat_again(at(start, 750), 100));
+        budget
+    }
+
+    #[test]
+    fn queued_feedback_does_not_restart_the_second_copy_or_measured_clock() {
+        let start = Instant::now();
+        let mut delayed = funded_lower_source(start);
+        let mut immediate = funded_lower_source(start);
+        delayed.feedback_received(at(start, 1250), at(start, 750), 750, Some(RTT));
+        immediate.feedback_received(at(start, 1250), at(start, 1250), 750, Some(RTT));
+        assert!(!delayed.can_repeat_again(at(start, 1250), 100));
+        assert!(immediate.can_repeat_again(at(start, 1250), 100));
+        assert!(delayed
+            .observed
+            .allowance(at(start, 1499), Duration::ZERO)
+            .is_some());
+        assert!(delayed
+            .observed
+            .allowance(at(start, 1500), Duration::ZERO)
+            .is_none());
+        assert!(immediate
+            .observed
+            .allowance(at(start, 1500), Duration::ZERO)
+            .is_some());
+        // Repeated same-loss reports retain their actual newer receipt time.
+        delayed.feedback_received(at(start, 1500), at(start, 1490), 750, Some(RTT));
+        assert_eq!(
+            delayed.observed.report.unwrap().received_at,
+            at(start, 1490)
+        );
+    }
+
+    #[test]
+    fn stale_or_future_receipt_pauses_measured_permission_but_keeps_paid_savings() {
+        let start = Instant::now();
+        for received in [750, 1501] {
+            let mut budget = funded_lower_source(start);
+            let saved = budget.base_credit;
+            assert!(saved >= 100);
+            budget.feedback_received(at(start, 1500), at(start, received), 750, Some(RTT));
+            assert!(budget.observed.report.is_none());
+            assert!(budget
+                .observed
+                .allowance(at(start, 1500), Duration::ZERO)
+                .is_none());
+            assert!(!budget.can_repeat_again(at(start, 1500), 100));
+            assert_eq!(budget.base_credit, saved);
+            assert!(budget.can_repeat(at(start, 1500), 100));
+        }
+    }
+
+    fn renewal_window(start: Instant) -> RepairBudget {
+        let mut budget = funded_lower_source(start);
+        for tick in 76..=324 {
+            budget.sent(at(start, tick * 10), 1, 40, 1, 160);
+            if tick % 25 == 0 && tick <= 275 {
+                budget.feedback(at(start, tick * 10), 750, Some(RTT));
+            }
+        }
+        budget
+    }
+
+    #[test]
+    fn delayed_consumption_cannot_rejuvenate_capacity_or_shorten_the_byte_window() {
+        let start = Instant::now();
+        let mut delayed = renewal_window(start);
+        let mut immediate = renewal_window(start);
+        assert_eq!(delayed.observed.capacity.unwrap().at, at(start, 500));
+        delayed.feedback_received(at(start, 3240), at(start, 3000), 750, Some(RTT));
+        immediate.feedback_received(at(start, 3240), at(start, 3240), 750, Some(RTT));
+        let late = delayed.observed.capacity.unwrap();
+        let fresh = immediate.observed.capacity.unwrap();
+        assert_eq!(late.at, at(start, 3000));
+        assert_eq!(fresh.at, at(start, 3240));
+        assert_eq!(late.bytes_per_sec, fresh.bytes_per_sec);
+        assert_eq!(delayed.observed.report.unwrap().at, at(start, 3240));
+        delayed.pause_source(at(start, 8000));
+        immediate.pause_source(at(start, 8000));
+        assert!(delayed.observed.capacity.is_none());
+        assert!(immediate.observed.capacity.is_some());
     }
 
     #[test]
@@ -658,6 +777,7 @@ mod tests {
             });
             budget.observed.report = Some(Report {
                 at: start,
+                received_at: start,
                 loss_permille: 300,
                 rtt: RTT,
             });

@@ -1163,7 +1163,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     };
     let feed = |receiver: &mut Receiver, peer: Peer, counter, loss: u16, error: u16| {
         let payload = [loss.to_le_bytes(), error.to_le_bytes()].concat();
-        receiver.handle(
+        receiver.handle_with_ingress(
             shared,
             peer.addr,
             Frame {
@@ -1172,6 +1172,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
                 kind: Kind::AudioFeedback,
                 payload: &payload,
             },
+            now + Duration::from_millis(counter),
         );
     };
 
@@ -1179,6 +1180,10 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     feed(&mut receiver, peer, 14, 70, 100);
     let rate = shared.audio_feedback.load(Ordering::Relaxed);
     let report = shared.peer_quality_report.load(Ordering::Relaxed);
+    let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+    let receipt = shared.feedback_receipt.snapshot(generation).unwrap();
+    assert_eq!(receipt.report, rate);
+    assert_eq!(receipt.received_ns, (now + Duration::from_millis(14)).duration_since(shared.start).as_nanos() as u64);
     assert_eq!(rate as u16, 70);
     assert_eq!(session.stats().peer_error_permille, Some(100));
     feed(&mut receiver, peer, 13, 88, 110);
@@ -1188,6 +1193,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     );
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed), rate);
     assert_eq!(shared.peer_quality_report.load(Ordering::Relaxed), report);
+    assert_eq!(shared.feedback_receipt.snapshot(generation), Some(receipt));
 
     let unavailable = quality::UNAVAILABLE;
     feed(&mut receiver, peer, 12, unavailable, unavailable);
@@ -1199,6 +1205,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
 
     // A same-epoch reauthentication can reset the displayed quality, but not its order.
     receiver.connect(shared, peer, 11, || {});
+    assert!(shared.feedback_receipt.snapshot(shared.audio_evidence.link_generation.load(Ordering::Acquire)).is_none());
     feed(&mut receiver, peer, 15, 30, 60);
     assert_eq!(session.stats().peer_error_permille, None);
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed), rate);
@@ -1208,9 +1215,26 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
         ..peer
     };
     receiver.connect(shared, restarted, 1, || {});
+    assert!(shared.feedback_receipt.snapshot(shared.audio_evidence.link_generation.load(Ordering::Acquire)).is_none());
     feed(&mut receiver, restarted, 2, 20, 80);
     assert_eq!(session.stats().peer_error_permille, Some(80));
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed) as u16, 20);
+    let generation=shared.audio_evidence.link_generation.load(Ordering::Acquire);
+    let before=shared.feedback_receipt.snapshot(generation).unwrap();
+    feed(&mut receiver,restarted,3,20,80);
+    let after=shared.feedback_receipt.snapshot(generation).unwrap();
+    assert_ne!(before.report,after.report);
+    assert!(after.received_ns>before.received_ns);
+    // The liveness handoff must carry the socket-return timestamp too.
+    let payload=[20u16.to_le_bytes(),80u16.to_le_bytes()].concat();
+    let ingress=now+Duration::from_millis(4);
+    shared.stopped.store(false,Ordering::Release);
+    receiver.handle_liveness_received(shared,Some((restarted.addr,Frame {
+        epoch:restarted.epoch,nonce_sequence:4,kind:Kind::AudioFeedback,payload:&payload,
+    })),ingress);
+    shared.stopped.store(true,Ordering::Release);
+    assert_eq!(shared.feedback_receipt.snapshot(generation).unwrap().received_ns,
+        ingress.duration_since(shared.start).as_nanos() as u64);
 }
 
 #[test]

@@ -119,7 +119,7 @@ fn generated_from_pcm(
         }
         if let Some(loss) = reports.loss(first) {
             let [lo, hi] = loss.to_le_bytes();
-            Receiver::record_feedback(s, &[lo, hi, lo, hi]);
+            Receiver::record_feedback_received(s, &[lo, hi, lo, hi], now.get());
         }
         let callback: Vec<_> = (first..first + capture_slots).flat_map(&pcm).collect();
         assert_eq!(session.push_capture(&callback), callback.len());
@@ -644,4 +644,40 @@ fn local_refusal_can_deliver_the_last_note_or_its_quiet_lc3_tail_once() {
         );
         assert_eq!(s.audio_evidence.repeat_packets.load(Ordering::Relaxed), 0);
     }
+}
+
+
+#[test]
+fn queued_feedback_age_controls_actual_sender_rate_and_displayed_quality() {
+    let run = |age: Option<Duration>| {
+        let session = Session::start(Config {
+            bind: bind(), mode: Mode::Host, key: PairingKey::generate().unwrap(),
+        }).unwrap();
+        session.shutdown();
+        let s=&session.inner;
+        s.set_peer(Some(Peer { addr:bind(), epoch:[1;16] }));
+        s.stopped.store(false,Ordering::Release);
+        let consumed=Instant::now()+Duration::from_secs(2);
+        if let Some(age)=age {
+            let payload=[750u16.to_le_bytes(),750u16.to_le_bytes()].concat();
+            Receiver::record_feedback_received(s,&payload,consumed-age);
+        }
+        let pcm=tone(0);
+        assert_eq!(session.push_capture(&pcm),pcm.len());
+        let submitted=Cell::new(0);
+        transmit_with_clock(s,codec::PrimaryEncoder::new().unwrap(),
+            |_,kind,_,_| { if kind==Kind::Lc3Audio { submitted.set(submitted.get()+1); } true },
+            |_,_,_| false,||consumed,|_|s.stopped.store(true,Ordering::Release),true);
+        assert_eq!(submitted.get(),1);
+        let bitrate=s.sent_encoding.lock().unwrap().unwrap().bitrate;
+        let quality=quality::read_report(consumed.duration_since(s.start).as_millis() as u64,
+            s.peer_quality_report.load(Ordering::Relaxed));
+        (bitrate,quality)
+    };
+    let baseline=run(None);
+    let fresh=run(Some(Duration::ZERO));
+    let queued=run(Some(Duration::from_millis(750)));
+    assert!(fresh.0<baseline.0,"a fresh severe-loss report must reach actual rate control");
+    assert_eq!(fresh.1,Some(750));
+    assert_eq!(queued,baseline,"queue expiry must neither derate nor refresh displayed quality");
 }

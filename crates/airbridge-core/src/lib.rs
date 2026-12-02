@@ -9,6 +9,7 @@ mod demand_output;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod decode_wake;
 mod diagnostics;
+mod feedback_receipt;
 #[cfg(feature = "audio-latency")]
 mod latency;
 mod lc3;
@@ -425,6 +426,7 @@ struct Shared {
     preferences: audio_preferences::PreferenceState,
     send_codec: send_codec_preference::SendCodecState,
     audio_feedback: AtomicU64,
+    feedback_receipt: feedback_receipt::FeedbackReceipt,
     local_quality_report: AtomicU64,
     peer_quality_report: AtomicU64,
     peer_opus_generation: AtomicU64,
@@ -784,6 +786,7 @@ impl Session {
             preferences: audio_preferences::PreferenceState::default(),
             send_codec: send_codec_preference::SendCodecState::default(),
             audio_feedback: AtomicU64::new(0),
+            feedback_receipt: feedback_receipt::FeedbackReceipt::default(),
             local_quality_report: AtomicU64::new(0),
             peer_quality_report: AtomicU64::new(0),
             peer_opus_generation: AtomicU64::new(0),
@@ -2497,7 +2500,7 @@ fn transmit_with_clock(
 
         let mut capture_deadline = None;
         if let Some(peer) = peer {
-            let now = clock();
+            let mut now = clock();
             #[cfg(feature = "audio-latency")]
             if s.latency.native_capture_route.load(Ordering::Acquire) != 0
                 && s.latency.peer_support.load(Ordering::Acquire)
@@ -2508,8 +2511,13 @@ fn transmit_with_clock(
                     .native_sender_tick
                     .store(s.timing_now(), Ordering::Release);
             }
-            let feedback = s.audio_feedback.load(Ordering::Relaxed);
-            if feedback != last_feedback {
+            if let Some(receipt) = s.feedback_receipt.snapshot(generation)
+                .filter(|receipt| receipt.report != last_feedback)
+            {
+                // Read time after the snapshot: a concurrently arriving report
+                // must not look future-dated against an earlier sender tick.
+                now = clock();
+                let feedback = receipt.report;
                 last_feedback = feedback;
                 let sampled = s.rtt_observed_ms.load(Ordering::Acquire).checked_sub(1);
                 let rtt = s.rtt_micros.load(Ordering::Relaxed).checked_sub(1);
@@ -2524,8 +2532,14 @@ fn transmit_with_clock(
                     now_ms.saturating_sub(at) <= codec::RTT_FRESHNESS_MS
                 });
                 let fresh_rtt = rtt.filter(|_| fresh);
-                repair.feedback(now, feedback as u16, fresh_rtt.map(Duration::from_micros));
-                control.observe(feedback as u16, sampled.zip(fresh_rtt));
+                let fresh_feedback = if let Some(received_at) = s.start.checked_add(Duration::from_nanos(receipt.received_ns)) {
+                    repair.feedback_received(now, received_at, feedback as u16, fresh_rtt.map(Duration::from_micros))
+                } else {
+                    // Invalid local coordinates cannot retain measured permission.
+                    repair.feedback(now, u16::MAX, None);
+                    false
+                };
+                if fresh_feedback { control.observe(feedback as u16, sampled.zip(fresh_rtt)); }
             }
             let input_source = s.capture_source.load(Ordering::Acquire);
             if input_source != previous_source {
@@ -3102,10 +3116,16 @@ impl Receiver {
 
     // True permits another bounded read past an ordinary duplicate on this
     // exact link. Only normal handling can refresh last_seen.
-    fn handle_liveness_read(
+    #[cfg(test)]
+    fn handle_liveness_read(&mut self, s: &Shared, message: Option<(SocketAddr, Frame<'_>)>) -> bool {
+        self.handle_liveness_received(s, message, Instant::now())
+    }
+
+    fn handle_liveness_received(
         &mut self,
         s: &Shared,
         message: Option<(SocketAddr, Frame<'_>)>,
+        feedback_ingress: Instant,
     ) -> bool {
         if s.stopped.load(Ordering::Acquire) {
             return false;
@@ -3122,7 +3142,7 @@ impl Receiver {
             self.expire(s);
         }
         if let Some((addr, frame)) = message {
-            self.handle(s, addr, frame);
+            self.handle_with_ingress(s, addr, frame, feedback_ingress);
         }
         // Preserve immediate expiry before handshake/other-link handling above.
         // An accepted explicit close ends the worker without a recovery window.
@@ -3169,6 +3189,7 @@ impl Receiver {
         let Ok((len, source)) = recvfrom(&s.socket, packet, RecvFlags::DONTWAIT) else {
             return false;
         };
+        let feedback_ingress = Instant::now();
         if s.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -3178,7 +3199,7 @@ impl Receiver {
             _ => return true,
         };
         if let Some((addr, frame)) = self.open_datagram(s, addr, &mut packet[..len], false) {
-            self.handle(s, addr, frame);
+            self.handle_with_ingress(s, addr, frame, feedback_ingress);
         }
         true
     }
@@ -3188,6 +3209,7 @@ impl Receiver {
             return false;
         }
         let received = s.socket.recv_from(packet);
+        let feedback_ingress = Instant::now();
         if s.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -3207,10 +3229,10 @@ impl Receiver {
             ),
         };
         let retry_liveness = if check_liveness {
-            self.handle_liveness_read(s, message)
+            self.handle_liveness_received(s, message, feedback_ingress)
         } else {
             if let Some((addr, frame)) = message {
-                self.handle(s, addr, frame);
+                self.handle_with_ingress(s, addr, frame, feedback_ingress);
             }
             false
         };
@@ -3305,11 +3327,11 @@ impl Receiver {
 
     #[cfg(test)]
     fn record_feedback(s: &Shared, bytes: &[u8]) {
-        Self::record_feedback_received(s, bytes, #[cfg(test)] None);
+        Self::record_feedback_received(s, bytes, Instant::now());
     }
 
     fn record_feedback_received(
-        s: &Shared, bytes: &[u8], #[cfg(test)] received_at: Option<Instant>,
+        s: &Shared, bytes: &[u8], feedback_ingress: Instant,
     ) {
         let [loss, error] = bytes.as_chunks::<2>().0 else {
             unreachable!()
@@ -3317,15 +3339,21 @@ impl Receiver {
         let loss = u16::from_le_bytes(*loss);
         let error = u16::from_le_bytes(*error);
         if error != quality::UNCHANGED {
-            let now_ms = s.elapsed_micros() / 1000;
-            #[cfg(test)]
-            let now_ms = received_at.map_or(now_ms, |at| at.saturating_duration_since(s.start).as_millis() as u64);
-            let report = quality::apply_report(now_ms, 0, error);
+            let report = feedback_ingress.checked_duration_since(s.start)
+                .and_then(|age| u64::try_from(age.as_millis()).ok())
+                .map_or(0, |received_ms| quality::apply_report(received_ms, 0, error));
             s.peer_quality_report.store(report, Ordering::Relaxed);
         }
         if loss <= 1000 {
             let previous = s.audio_feedback.load(Ordering::Relaxed);
             let next = (previous.wrapping_add(1 << 16) & !0xffff) | u64::from(loss);
+            // One receive worker publishes age and revision/loss together. The
+            // mailbox is scoped independently of the local revision/loss word
+            // retained for publication sequencing and test inspection.
+            let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+            let received_ns = feedback_ingress.checked_duration_since(s.start)
+                .and_then(|age| u64::try_from(age.as_nanos()).ok()).unwrap_or(u64::MAX);
+            s.feedback_receipt.publish(generation, next, received_ns);
             s.audio_feedback.store(next, Ordering::Relaxed);
             s.wake_sender();
         }
@@ -3549,7 +3577,11 @@ impl Receiver {
     }
 
     fn handle(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>) {
-        self.handle_received(s, addr, frame, #[cfg(test)] None);
+        self.handle_with_ingress(s, addr, frame, Instant::now());
+    }
+
+    fn handle_with_ingress(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: Instant) {
+        self.handle_received(s, addr, frame, feedback_ingress, #[cfg(test)] None);
     }
 
     // Virtualize only feedback age and Pong RTT in the in-process relay. All
@@ -3557,11 +3589,11 @@ impl Receiver {
     #[cfg(test)]
     fn handle_at(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, at: Instant) {
         assert!(matches!(frame.kind, Kind::AudioFeedback | Kind::Pong));
-        self.handle_received(s, addr, frame, Some(at));
+        self.handle_received(s, addr, frame, at, Some(at));
     }
 
     fn handle_received(
-        &mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>,
+        &mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: Instant,
         #[cfg(test)] received_at: Option<Instant>,
     ) {
         let peer = Peer {
@@ -3645,14 +3677,14 @@ impl Receiver {
                 // current link, so an older report must not outlive a newer one.
                 Kind::AudioFeedback if frame.nonce_sequence > self.feedback_counter => {
                     self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback_received(s, frame.payload, #[cfg(test)] received_at);
+                    Self::record_feedback_received(s, frame.payload, feedback_ingress);
                     #[cfg(feature = "audio-latency")]
                     s.latency.clear_peer_receipt();
                 }
                 #[cfg(feature = "audio-latency")]
                 Kind::TimedFeedback if frame.nonce_sequence > self.feedback_counter => {
                     self.feedback_counter = frame.nonce_sequence;
-                    Self::record_feedback_received(s, &frame.payload[..4], #[cfg(test)] received_at);
+                    Self::record_feedback_received(s, &frame.payload[..4], feedback_ingress);
                     let _ = s
                         .latency
                         .record_receipt(&frame.payload[4..], s.timing_now());
