@@ -168,11 +168,17 @@ impl CaptureReader {
         std::mem::take(&mut self.provenance)
     }
 
+    pub fn provenance(&self) -> &[CaptureRange] {
+        &self.provenance
+    }
+
+    pub fn clear_provenance(&mut self) {
+        self.provenance.clear();
+    }
+
     fn pop_captured(&mut self, queue: &CaptureQueue, pcm: &mut [i16], output_offset: usize) {
-        let (count, mut ranges) = queue.pop_with_provenance(pcm);
+        let count = queue.pop_with_provenance(pcm, &mut self.provenance, output_offset);
         debug_assert_eq!(count, pcm.len());
-        for range in &mut ranges { range.shift(output_offset); }
-        self.provenance.extend(ranges);
     }
 
     pub fn available(&self, queue: &CaptureQueue) -> usize {
@@ -315,5 +321,72 @@ impl CaptureReader {
                 gaps,
             })
         }
+    }
+}
+
+#[cfg(all(test, feature = "audio-latency"))]
+mod provenance_tests {
+    use super::*;
+    use crate::capture_grant::fixture_provenance;
+
+    #[test]
+    fn real_capture_and_generated_padding_keep_separate_codec_offsets() {
+        let queue = CaptureQueue::new(8);
+        let origin = fixture_provenance(2);
+        assert_eq!(queue.push_interleaved_with_provenance::<2>(
+            &[11, 22, 33, 44], Some(&origin), |_, _| {}), 4);
+        let start = Instant::now();
+        let mut reader = CaptureReader::default();
+        reader.finish(&queue, Arc::new(CaptureEnd::new(4, start, None, None)));
+        let mut pcm = [1; 8];
+        let result = reader.read(&queue, &mut pcm, true, None,
+            || start + RESUME_OBSERVATION + Duration::from_millis(1));
+        let CapturePacket::Padded(layout) = result else { panic!("expected terminal padding"); };
+        assert_eq!(layout.captured, 4);
+        assert_eq!(layout.codec_offset(4), 8);
+        assert_eq!(pcm, [11, 22, 33, 44, 0, 0, 0, 0]);
+        match reader.provenance() {
+            [CaptureRange::Captured { scalars, provenance: Some(saved) },
+             CaptureRange::Generated { scalars: generated }] => {
+                assert_eq!(scalars, &(0..4));
+                assert_eq!(saved, &origin);
+                assert_eq!(generated, &(4..8));
+            }
+            _ => panic!("capture and generated ranges were conflated"),
+        }
+    }
+
+    #[test]
+    fn a_zero_capture_flush_has_no_acquired_provenance() {
+        let queue = CaptureQueue::new(8);
+        let start = Instant::now();
+        let mut reader = CaptureReader::default();
+        reader.finish(&queue, Arc::new(CaptureEnd::new(0, start, None, None)));
+        let mut pcm = [1; 8];
+        let result = reader.read(&queue, &mut pcm, true, None,
+            || start + RESUME_OBSERVATION + Duration::from_millis(1));
+        let CapturePacket::Padded(layout) = result else { panic!("expected codec drain"); };
+        assert_eq!(layout.captured, 0);
+        assert_eq!(pcm, [0; 8]);
+        assert!(matches!(reader.provenance(),
+            [CaptureRange::Generated { scalars }] if scalars == &(0..8)));
+    }
+
+    #[test]
+    fn ordinary_reads_reuse_the_callers_coverage_allocation() {
+        let queue = CaptureQueue::new(8);
+        let mut reader = CaptureReader::default();
+        let mut pcm = [0; 4];
+        assert_eq!(queue.push_interleaved_with_provenance::<2>(
+            &[1, 2, 3, 4], Some(&fixture_provenance(2)), |_, _| {}), 4);
+        assert!(matches!(reader.read(&queue, &mut pcm, false, None, Instant::now), CapturePacket::Ready));
+        let allocation = reader.provenance.as_ptr();
+        let capacity = reader.provenance.capacity();
+        assert_eq!(queue.push_interleaved_with_provenance::<2>(
+            &[5, 6, 7, 8], Some(&fixture_provenance(2)), |_, _| {}), 4);
+        assert!(matches!(reader.read(&queue, &mut pcm, false, None, Instant::now), CapturePacket::Ready));
+        assert_eq!(pcm, [5, 6, 7, 8]);
+        assert_eq!(reader.provenance.as_ptr(), allocation);
+        assert_eq!(reader.provenance.capacity(), capacity);
     }
 }

@@ -1874,6 +1874,13 @@ struct PinnedCapture {
 }
 
 impl PinnedCapture {
+    fn invalidate_position(pending: &mut Option<Self>) {
+        if let Some(old) = pending {
+            // Lost native position must not erase original destination grants.
+            old.provenance = old.provenance.unqualified_frames(old.frames);
+        }
+    }
+
     fn observe(
         pending: &mut Option<Self>,
         frames: usize,
@@ -1919,13 +1926,15 @@ struct CaptureCursor {
 }
 
 impl CaptureCursor {
-    fn observe(&mut self, epoch: u64, peek_base: Option<i64>) {
-        if self.epoch != epoch || self.peek_base.is_some() && self.peek_base != peek_base {
+    fn observe(&mut self, epoch: u64, peek_base: Option<i64>) -> bool {
+        let changed = self.epoch != epoch || self.peek_base.is_some() && self.peek_base != peek_base;
+        if changed {
             self.interrupted = true;
         }
         self.epoch = epoch;
         self.previously_anchored |= peek_base.is_some();
         self.peek_base = peek_base;
+        changed
     }
 
     fn before_block(&mut self, unreliable: bool) -> bool {
@@ -2006,14 +2015,18 @@ impl SoundStream {
         let acquisition = session.begin_capture(
             self.capture_producer.as_ref().expect("native recording owns its capture producer"),
         );
-        let (unreliable, frames) = match self.stream.peek() {
-            Ok(PeekResult::Empty) => (false, None),
-            Ok(PeekResult::Data(bytes)) => (bytes.len() % FRAME_BYTES != 0, Some(bytes.len() / FRAME_BYTES)),
-            Ok(PeekResult::Hole(len)) => (true, Some(len / FRAME_BYTES)),
-            Err(_) => (true, None),
+        let (unreliable, frames, lost_position) = match self.stream.peek() {
+            Ok(PeekResult::Empty) => (false, None, true),
+            Ok(PeekResult::Data(bytes)) => (bytes.len() % FRAME_BYTES != 0,
+                Some(bytes.len() / FRAME_BYTES), bytes.len() % FRAME_BYTES != 0),
+            Ok(PeekResult::Hole(len)) => (true, Some(len / FRAME_BYTES), len % FRAME_BYTES != 0),
+            Err(_) => (true, None, true),
         };
         if let Some(frames) = frames {
             PinnedCapture::observe(&mut self.capture_provenance, frames, acquisition);
+        }
+        if lost_position {
+            PinnedCapture::invalidate_position(&mut self.capture_provenance);
         }
         self.capture_cursor.interrupted |= self
             .capture_last_poll
@@ -2024,8 +2037,9 @@ impl SoundStream {
 
     fn observe_capture_cursor(&mut self) -> Option<i64> {
         let base = Presentation::capture_read_index(&mut self.stream);
-        self.capture_cursor
-            .observe(self.presentation.capture_epoch(), base);
+        if self.capture_cursor.observe(self.presentation.capture_epoch(), base) {
+            PinnedCapture::invalidate_position(&mut self.capture_provenance);
+        }
         base
     }
 
@@ -2070,10 +2084,12 @@ impl SoundStream {
             );
             let fragment = self.stream.peek().map_err(|_| {
                 self.capture_cursor.interrupted = true;
+                PinnedCapture::invalidate_position(&mut self.capture_provenance);
                 "Reading the selected capture source failed"
             })?;
             let (data, len) = match fragment {
                 PeekResult::Empty => {
+                    PinnedCapture::invalidate_position(&mut self.capture_provenance);
                     if matches!(self.capture_wait, CaptureWait::WaitingUntil(_)) {
                         self.capture_wait = CaptureWait::Ready;
                     }
@@ -2084,6 +2100,9 @@ impl SoundStream {
             };
             let aligned = len - len % FRAME_BYTES;
             PinnedCapture::observe(&mut self.capture_provenance, aligned / FRAME_BYTES, acquisition);
+            if aligned != len {
+                PinnedCapture::invalidate_position(&mut self.capture_provenance);
+            }
             // Data stays pinned until discard. A hole can be split by a later Pulse
             // write, so an already-delivered prefix can span more than one peek.
             let carried = self.capture_fragment_offset.saturating_sub(aligned);
@@ -2168,6 +2187,7 @@ impl SoundStream {
             self.capture_fragment_offset = carried;
             self.stream.discard().map_err(|_| {
                 self.capture_cursor.interrupted = true;
+                PinnedCapture::invalidate_position(&mut self.capture_provenance);
                 "Releasing a capture buffer failed"
             })?;
             PinnedCapture::discarded(&mut self.capture_provenance, aligned / FRAME_BYTES);
@@ -3246,6 +3266,15 @@ mod tests {
         let start = Instant::now();
         let mut local_frame = 0;
         let mut peer_frame = 0;
+        let peer_producer = airbridge_core::CaptureProducer::new();
+        let grant_deadline = Instant::now() + Duration::from_secs(2);
+        let peer_grant = loop {
+            if let Some(grant) = peer.capture_activation_grant() {
+                break grant;
+            }
+            assert!(Instant::now() < grant_deadline, "peer capture authority was not committed");
+            thread::sleep(Duration::from_millis(1));
+        };
         let mut remote_samples = Vec::new();
         let mut local_samples = Vec::new();
         let mut outgoing = [0; PACKET_SAMPLES];
@@ -3293,14 +3322,17 @@ mod tests {
             }
             let due = (start.elapsed().as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
             while peer_frame + PACKET_FRAMES <= due {
+                let acquisition = peer.begin_capture_with_grant(&peer_producer, peer_grant);
                 let pcm = tone(peer_frame, PEER_HZ);
+                let provenance = acquisition.finish(PACKET_FRAMES);
                 if check_timing {
-                    peer.push_capture_timed(
+                    peer.push_capture_timed_with_provenance(
                         &pcm,
                         CaptureTiming {
                             time_ns: monotonic_ns(),
                             uncertainty_ns: 0,
                         },
+                        &provenance,
                     );
                     let timing = peer.pull_playback_timed(&mut outgoing);
                     if let Some(frame_offset) = timing.marker_frame() {
@@ -3314,7 +3346,7 @@ mod tests {
                             .or(captured_by_linux);
                     }
                 } else {
-                    peer.push_capture(&pcm);
+                    peer.push_capture_with_provenance(&pcm, &provenance);
                     peer.pull_playback(&mut outgoing);
                 }
                 remote_samples.extend_from_slice(&outgoing);

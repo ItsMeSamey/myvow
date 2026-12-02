@@ -7,7 +7,10 @@ mod stationary;
 mod align;
 #[path = "capture_handoff/exact.rs"]
 mod exact;
-use airbridge_core::{CaptureProvenance, CaptureTiming, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{
+    CaptureDetailSnapshot, CaptureGrantSummary, CaptureProvenance, CaptureTiming, CHANNELS,
+    PACKET_FRAMES, SAMPLE_RATE,
+};
 use std::collections::VecDeque;
 
 #[cfg(test)]
@@ -20,6 +23,7 @@ fn fixture_provenance(samples: &[i16]) -> CaptureProvenance {
 // Limit metadata independently when a provider delivers many tiny fragments.
 const HISTORY: usize = SAMPLE_RATE as usize * 160 / 1000;
 const MAX_BLOCKS: usize = 256;
+const DETAIL_SLOTS: usize = 12;
 const WINDOW: usize = SAMPLE_RATE as usize / 100;
 const MAX_MATCHES: usize = 24;
 const FRAME_NS: u64 = 1_000_000_000u64.div_ceil(SAMPLE_RATE as u64);
@@ -45,7 +49,6 @@ struct Block {
     start: u64,
     end: u64,
     stamp: Option<CaptureTiming>,
-    provenance: CaptureProvenance,
     observed_ns: u64,
 }
 
@@ -74,12 +77,85 @@ impl Block {
     }
 }
 
+// Grant authority is never evicted while its PCM remains. Optional exact detail
+// has a separate fixed budget; losing it cannot manufacture a new acquisition.
+// Keep the handle ring separate so a one-byte handle does not pad every grant.
+#[derive(Default)]
+struct HistoryProvenance {
+    grants: VecDeque<CaptureGrantSummary>,
+    handles: VecDeque<u8>,
+    details: [Option<CaptureDetailSnapshot>; DETAIL_SLOTS],
+}
+
+impl HistoryProvenance {
+    fn reserve(&mut self) {
+        self.grants.reserve_exact(MAX_BLOCKS);
+        self.handles.reserve_exact(MAX_BLOCKS);
+    }
+
+    fn push(&mut self, provenance: &CaptureProvenance) {
+        let handle = self
+            .details
+            .iter()
+            .position(Option::is_none)
+            .and_then(|index| {
+                let detail = provenance.snapshot_single_detail()?;
+                self.details[index] = Some(detail);
+                Some(index as u8 + 1)
+            })
+            .unwrap_or(0);
+        self.grants.push_back(provenance.grant_summary());
+        self.handles.push_back(handle);
+    }
+
+    fn pop_front(&mut self) {
+        self.grants.pop_front().expect("a timing block owns its original grant");
+        let handle = self.handles.pop_front().expect("a timing block owns its detail handle");
+        if handle != 0 {
+            self.details[usize::from(handle - 1)] = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.grants.clear();
+        self.handles.clear();
+        self.details.fill(None);
+    }
+
+    fn front(&self, offset: Option<usize>, frames: usize) -> CaptureProvenance {
+        let grant = *self.grants.front().expect("retained PCM owns its original grant");
+        let handle = *self.handles.front().expect("retained PCM owns its detail handle");
+        let exact = handle.checked_sub(1)
+            .and_then(|index| self.details[usize::from(index)])
+            .map(CaptureProvenance::from_single_detail)
+            .and_then(|provenance| provenance.slice_frames(offset?, frames));
+        // A zero handle is sticky for this block, including after a slot is
+        // freed. Publication must never attempt to reacquire missing detail.
+        exact.unwrap_or_else(|| CaptureProvenance::from_grant_summary(frames, grant))
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.grants.capacity() * std::mem::size_of::<CaptureGrantSummary>()
+            + self.handles.capacity() * std::mem::size_of::<u8>()
+    }
+}
+
+// All detail storage is inline and opaque snapshots own no heap allocation.
+// Runtime accounting also checks the actual deque capacities after allocation.
+const _: () = assert!(
+    2 * (std::mem::size_of::<HistoryProvenance>()
+        + MAX_BLOCKS * (std::mem::size_of::<CaptureGrantSummary>() + std::mem::size_of::<u8>()))
+        <= 16 * 1024
+);
+
 #[derive(Default)]
 struct History {
     samples: VecDeque<[i16; CHANNELS]>,
     blocks: VecDeque<Block>,
     received: u64,
     epoch: u64,
+    provenance: HistoryProvenance,
 }
 
 impl History {
@@ -135,6 +211,7 @@ impl History {
     fn clear(&mut self) {
         self.samples.clear();
         self.blocks.clear();
+        self.provenance.clear();
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -143,6 +220,7 @@ impl History {
         let base = self.base_frame();
         while self.blocks.front().is_some_and(|block| block.end <= base) {
             self.blocks.pop_front();
+            self.provenance.pop_front();
         }
     }
 
@@ -165,6 +243,7 @@ impl History {
         if self.samples.capacity() == 0 {
             self.samples.reserve_exact(HISTORY);
             self.blocks.reserve_exact(MAX_BLOCKS);
+            self.provenance.reserve();
         }
         let keep = count.min(HISTORY);
         self.discard(self.len().saturating_sub(HISTORY - keep));
@@ -174,11 +253,11 @@ impl History {
         }
         let start = self.received;
         self.received += count as u64;
+        self.provenance.push(provenance);
         self.blocks.push_back(Block {
             start,
             end: self.received,
             stamp,
-            provenance: provenance.clone(),
             observed_ns: airbridge_core::monotonic_ns(),
         });
         let retained = &pcm[(count - keep) * CHANNELS..count * CHANNELS];
@@ -390,13 +469,12 @@ impl CaptureHandoff {
             // A trim changes the selected range, never the acquisition or grant
             // attached to that original native block.
             let block = &self.isolated.blocks[0];
-            let provenance = self
+            let offset = self
                 .isolated
                 .base_frame()
                 .checked_sub(block.start)
-                .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| block.provenance.slice_frames(offset, frames))
-                .unwrap_or_else(|| block.provenance.unqualified_frames(frames));
+                .and_then(|offset| usize::try_from(offset).ok());
+            let provenance = self.isolated.provenance.front(offset, frames);
             for (out, sample) in pcm[..count]
                 .chunks_exact_mut(CHANNELS)
                 .zip(&self.isolated.samples)
@@ -544,6 +622,47 @@ fn compare(a: &History, ai: usize, b: &History, bi: usize, n: usize, step: usize
 mod tests {
     use super::fixture_provenance as proof;
     use super::*;
+
+    fn paired_capture() -> (airbridge_core::Session, airbridge_core::Session, airbridge_core::SendGrant) {
+        use airbridge_core::{Config, Mode, PairingKey, Session};
+        use std::time::{Duration, Instant};
+
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let key = PairingKey::generate().unwrap();
+        let sender = Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap();
+        let peer = Session::start(Config { bind, mode: Mode::Join(sender.local_addr()), key }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grant = loop {
+            if let (Some(grant), Some(_)) =
+                (sender.capture_activation_grant(), peer.capture_activation_grant())
+            {
+                break grant;
+            }
+            assert!(Instant::now() < deadline, "capture activation was not committed");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        (sender, peer, grant)
+    }
+
+    fn assert_storage(history: &History) {
+        assert_eq!(history.blocks.len(), history.provenance.grants.len());
+        assert_eq!(history.blocks.len(), history.provenance.handles.len());
+        let mut owned = [false; DETAIL_SLOTS];
+        for &handle in &history.provenance.handles {
+            if handle != 0 {
+                let index = usize::from(handle - 1);
+                assert!(index < DETAIL_SLOTS);
+                assert!(!owned[index], "two blocks cannot own the same detail slot");
+                owned[index] = true;
+            }
+        }
+        for (index, slot) in history.provenance.details.iter().enumerate() {
+            assert_eq!(slot.is_some(), owned[index]);
+        }
+        assert!(2 * (std::mem::size_of::<HistoryProvenance>() + history.provenance.heap_bytes())
+            <= 16 * 1024);
+    }
+
     const ORIGIN: u64 = 1_000_000_000;
     fn ts(frame: usize, unc: u64) -> Option<CaptureTiming> {
         Some(CaptureTiming {
@@ -596,6 +715,7 @@ mod tests {
         let mut expected = 1200;
         while !h.flush_pending(|pcm, stamp, provenance| {
             let frames = pcm.len() / CHANNELS;
+            assert!(provenance.is_retained());
             assert!(provenance.slice_frames(0, frames).is_some());
             assert!(provenance.slice_frames(frames, 1).is_none());
             let count = pcm.len().min(34);
@@ -855,7 +975,6 @@ mod tests {
                     time_ns: t,
                     uncertainty_ns: 9_000_000,
                 }),
-                provenance: CaptureProvenance::mix(6000, Vec::new()),
                 observed_ns: now,
             };
             assert_eq!(b.capture_bounds(5760, now), None);
@@ -991,6 +1110,106 @@ mod tests {
     }
 
     #[test]
+    fn bounded_detail_pressure_preserves_pcm_and_never_reuses_an_old_blocks_handle() {
+        let (sender, _peer, grant) = paired_capture();
+        let producer = airbridge_core::CaptureProducer::new();
+        let mut history = History::default();
+        let mut original = Vec::new();
+        for n in 0..DETAIL_SLOTS + 4 {
+            let provenance = sender.begin_capture_with_grant(&producer, grant).finish(4);
+            assert!(provenance.snapshot_single_detail().is_some());
+            history.push(&[n as i16; 4 * CHANNELS], None, &provenance);
+            original.push(provenance);
+            assert_storage(&history);
+        }
+        assert_eq!(history.provenance.details.iter().filter(|slot| slot.is_some()).count(), DETAIL_SLOTS);
+        assert!(history.provenance.handles.iter().skip(DETAIL_SLOTS).all(|&handle| handle == 0));
+
+        // A partial trim keeps the original slot and native offset.
+        let first_handle = history.provenance.handles[0];
+        history.discard(1);
+        assert_eq!(history.provenance.handles[0], first_handle);
+        assert_eq!(history.provenance.front(Some(1), 2),
+            original[0].slice_frames(1, 2).unwrap().as_retained());
+        history.discard(3);
+        assert!(history.provenance.details[usize::from(first_handle - 1)].is_none());
+
+        // Reusing the freed slot cannot add detail to an older overflow block.
+        let later = sender.begin_capture_with_grant(&producer, grant).finish(4);
+        history.push(&[91; 4 * CHANNELS], None, &later);
+        assert_eq!(*history.provenance.handles.back().unwrap(), first_handle);
+        history.discard((DETAIL_SLOTS - 1) * 4);
+        let mut handoff = CaptureHandoff { isolated: history, committed: true, ..Default::default() };
+        let mut calls = 0;
+        assert!(!handoff.flush_pending(|pcm, _, provenance| {
+            calls += 1;
+            assert_eq!(pcm, &[DETAIL_SLOTS as i16; 4 * CHANNELS]);
+            assert_eq!(provenance.grant_summary(), original[DETAIL_SLOTS].grant_summary());
+            assert!(provenance.is_retained());
+            assert!(provenance.snapshot_single_detail().is_none());
+            0
+        }));
+        assert_eq!(calls, 1);
+        let mut history = handoff.isolated;
+        for n in DETAIL_SLOTS..DETAIL_SLOTS + 4 {
+            assert_eq!(history.provenance.handles[0], 0);
+            assert_eq!(history.sample(0), [n as i16; CHANNELS]);
+            assert!(history.provenance.front(Some(0), 4).snapshot_single_detail().is_none());
+            history.discard(4);
+            assert_storage(&history);
+        }
+        assert_eq!(history.provenance.front(Some(0), 4), later.as_retained());
+
+        history.clear();
+        assert_storage(&history);
+        assert!(history.provenance.details.iter().all(Option::is_none));
+        // Exercise wraparound and metadata eviction at the unchanged block cap.
+        for n in 0..2 * MAX_BLOCKS {
+            let provenance = sender.begin_capture_with_grant(&producer, grant).finish(1);
+            history.push(&[n as i16; CHANNELS], None, &provenance);
+            assert_storage(&history);
+        }
+        assert_eq!(history.len(), MAX_BLOCKS);
+        assert_eq!(history.sample(0), [MAX_BLOCKS as i16; CHANNELS]);
+        history.clear();
+        let replacement = sender.begin_capture_with_grant(&producer, grant).finish(1);
+        history.push(&[123; CHANNELS], None, &replacement);
+        assert_eq!(history.provenance.front(Some(0), 1), replacement.as_retained());
+        assert_storage(&history);
+    }
+
+    #[test]
+    fn oversized_retained_block_preserves_origin_through_zero_and_partial_emission() {
+        let (sender, _peer, grant) = paired_capture();
+        let producer = airbridge_core::CaptureProducer::new();
+        let frames = HISTORY + 19;
+        let pcm = signal(frames);
+        let original = sender.begin_capture_with_grant(&producer, grant).finish(frames);
+        let mut handoff = CaptureHandoff { committed: true, ..Default::default() };
+        handoff.isolated.push(&pcm, None, &original);
+        assert_eq!(handoff.isolated.blocks[0].start, 0);
+        assert_eq!(handoff.isolated.base_frame(), 19);
+        assert_storage(&handoff.isolated);
+        for accepted_frames in [0, 3, 0] {
+            let offset = handoff.isolated.base_frame() as usize;
+            let before = handoff.isolated.len();
+            let mut calls = 0;
+            assert!(!handoff.flush_pending(|samples, _, provenance| {
+                calls += 1;
+                let frames = samples.len() / CHANNELS;
+                assert_eq!(samples, &pcm[offset * CHANNELS..(offset + frames) * CHANNELS]);
+                assert!(provenance.is_retained());
+                assert_eq!(*provenance, original.slice_frames(offset, frames).unwrap().as_retained());
+                accepted_frames * CHANNELS
+            }));
+            assert_eq!(calls, 1);
+            assert_eq!(handoff.isolated.len(), before - accepted_frames);
+            assert_eq!(handoff.isolated.blocks[0].start, 0);
+            assert_storage(&handoff.isolated);
+        }
+    }
+
+    #[test]
     fn sparse_timestamps_have_a_fixed_memory_budget_even_for_single_frame_writes() {
         let mut history = History::default();
         assert_eq!(history.samples.capacity(), 0);
@@ -1001,12 +1220,18 @@ mod tests {
         let bytes = samples_capacity * std::mem::size_of::<[i16; CHANNELS]>()
             + blocks_capacity * std::mem::size_of::<Block>();
         assert!(2 * (bytes + std::mem::size_of::<History>()) < 90 * 1024);
+        assert_eq!(std::mem::size_of::<Block>(), 48);
+        assert_storage(&history);
+        // Include the actual additional heap, not just handles to its contents.
+        assert!(2 * (bytes + std::mem::size_of::<History>() + history.provenance.heap_bytes())
+            < (90 + 16) * 1024);
         for n in 1..2 * MAX_BLOCKS {
             history.push(
                 &[n as i16; CHANNELS],
                 (n % 2 == 0).then(|| ts(n, 0).unwrap()),
                 &proof(&[n as i16; CHANNELS]),
             );
+            assert_storage(&history);
         }
         assert_eq!(history.base_frame(), MAX_BLOCKS as u64);
         assert_eq!(history.len(), MAX_BLOCKS);
@@ -1021,6 +1246,7 @@ mod tests {
         assert_eq!(history.len(), HISTORY);
         assert_eq!(history.blocks.len(), HISTORY / PACKET_FRAMES);
         history.clear();
+        assert_storage(&history);
         assert_eq!(history.samples.capacity(), samples_capacity);
         assert_eq!(history.blocks.capacity(), blocks_capacity);
     }

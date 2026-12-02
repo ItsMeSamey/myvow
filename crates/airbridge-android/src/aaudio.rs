@@ -154,8 +154,7 @@ impl AudioStream {
     }
 
     pub(crate) fn microphone(session: Arc<Session>) -> io::Result<Self> {
-        Self::start(Arc::clone(&session), Route::StereoMicrophone)
-            .or_else(|_| Self::start(session, Route::MonoMicrophone))
+        Self::start(session, Route::StereoMicrophone)
     }
 
     fn start(session: Arc<Session>, route: Route) -> io::Result<Self> {
@@ -168,42 +167,70 @@ impl AudioStream {
             .name("airbridge-aaudio".into())
             .spawn(move || {
                 let mut attempts = 0;
-                let stream = match Stream::open_and_start(&session, &worker_state, route, 1) {
-                    Ok(stream) => {
-                        worker_state.started.store(true, Ordering::Release);
-                        if notify_input
-                            .as_ref()
-                            .is_some_and(|ready| ready.send(Ok(())).is_err())
-                        {
-                            return;
+                let mut notify_input = notify_input;
+                let (stream, active_route) = if output {
+                    let stream = match Stream::open_and_start(&session, &worker_state, route, 1) {
+                        Ok(stream) => stream,
+                        Err(error) if retryable(&error) => {
+                            attempts = 1;
+                            let Some(stream) = reopen(&session, &worker_state, route, &mut attempts, error) else {
+                                return;
+                            };
+                            stream
                         }
-                        stream
-                    }
-                    Err(error) if output && retryable(&error) => {
-                        attempts = 1;
-                        let Some(stream) =
-                            reopen(&session, &worker_state, route, &mut attempts, error)
-                        else {
-                            return;
-                        };
-                        worker_state.started.store(true, Ordering::Release);
-                        stream
-                    }
-                    Err(error) => {
-                        if let Some(ready) = notify_input {
-                            let _ = ready.send(Err(error));
-                        } else {
+                        Err(error) => {
                             let _ = worker_state.failure.set(error);
+                            return;
                         }
-                        return;
+                    };
+                    (stream, route)
+                } else {
+                    let opened = crate::activate_pending_capture(
+                        || worker_state.stopping.load(Ordering::Acquire) || session.is_outgoing_paused(),
+                        || session.capture_activation_grant().is_some(),
+                        || {
+                            // Return a cancelable owner while authentication is pending.
+                            // No native backend has started or retained capture PCM.
+                            if let Some(ready) = notify_input.take() {
+                                if ready.send(Ok(())).is_err() {
+                                    worker_state.stopping.store(true, Ordering::Release);
+                                }
+                            }
+                            thread::park_timeout(Duration::from_millis(10));
+                        },
+                        |mono| Stream::open_and_start(&session, &worker_state,
+                            if mono { Route::MonoMicrophone } else { Route::StereoMicrophone }, 1),
+                    );
+                    match opened {
+                        Ok((stream, mono)) => (stream,
+                            if mono { Route::MonoMicrophone } else { Route::StereoMicrophone }),
+                        Err(error) => {
+                            session.revoke_capture_handoff();
+                            if let Some(ready) = notify_input.take() {
+                                let _ = ready.send(Err(error));
+                            } else if !worker_state.stopping.load(Ordering::Acquire) {
+                                let _ = worker_state.failure.set(error);
+                            }
+                            return;
+                        }
                     }
                 };
+                if worker_state.stopping.load(Ordering::Acquire) {
+                    if !output { session.revoke_capture_handoff(); }
+                    drop(stream);
+                    return;
+                }
+                worker_state.started.store(true, Ordering::Release);
+                if notify_input.as_ref().is_some_and(|ready| ready.send(Ok(())).is_err()) {
+                    if !output { session.revoke_capture_handoff(); }
+                    return;
+                }
                 drop(notify_input);
-                supervise(stream, &session, &worker_state, route, attempts);
+                supervise(stream, &session, &worker_state, active_route, attempts);
             })?;
         // The caller can cancel an output while its first device is still
-        // opening. Microphone startup reports stereo failure synchronously
-        // so the caller can try mono.
+        // opening. Input reports completed startup, or a cancelable pending
+        // owner if it must wait for the first committed destination.
         if let Some(started) = input_started {
             let startup = started
                 .recv()
@@ -563,6 +590,30 @@ impl Stream {
         if state.stopping.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let is_input = !matches!(route, Route::Output);
+        let mut activation = is_input.then(|| crate::CaptureActivationGuard::new(|| {
+            // Cancellation can race source retirement while Android is opening.
+            // Do not leave that retirement's successor published after teardown.
+            if state.stopping.load(Ordering::Acquire) || session.is_outgoing_paused() {
+                session.revoke_capture_handoff();
+            }
+        }));
+        let capture_grant = if is_input {
+            if session.is_outgoing_paused() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // The previous producer is stopped. Establish this activation's
+            // owner before opening a backend that could retain capture PCM.
+            session.retire_capture_source();
+            let grant = session.capture_activation_grant()
+                .ok_or(io::ErrorKind::Interrupted)?;
+            if state.stopping.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Some(grant)
+        } else {
+            None
+        };
         let opening_pcm = matches!(route, Route::Output).then(|| session.begin_playback_preroll());
         let mut builder = ptr::null_mut();
         // SAFETY: AAudio writes the builder pointer to a live out parameter.
@@ -603,7 +654,6 @@ impl Stream {
         });
         let user_data = Arc::as_ptr(&callback).cast_mut().cast::<c_void>();
         let mut raw = ptr::null_mut();
-        let is_input = !matches!(route, Route::Output);
         let (channels, data_callback): (usize, DataCallback) = match route {
             Route::Output => (CHANNELS, render),
             Route::StereoMicrophone => (CHANNELS, record::<CHANNELS>),
@@ -676,14 +726,7 @@ impl Stream {
             if state.stopping.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if is_input {
-                if session.is_outgoing_paused() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                // Android can call the new input before requestStart returns.
-                // Retire the previous source while its producer is stopped.
-                session.retire_capture_source();
-            } else if let Some(mut opening) = opening_pcm {
+            if let Some(mut opening) = opening_pcm {
                 opening.maintain();
                 // requestStart may invoke the callback before returning.
                 let _ = callback.opening_pcm.set(opening);
@@ -692,12 +735,14 @@ impl Stream {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let start = || AAudioStream_requestStart(raw);
-            let result = if is_input {
-                crate::start_with_capture_grant(
+            let result = if let Some(original) = capture_grant {
+                crate::start_with_current_capture_grant(
                     &callback.capture_grant,
-                    session.capture_grant(),
+                    original,
+                    || session.capture_activation_grant(),
+                    || state.stopping.load(Ordering::Acquire) || session.is_outgoing_paused(),
                     start,
-                )
+                )?
             } else {
                 start()
             };
@@ -715,6 +760,16 @@ impl Stream {
                 callback_frames,
             };
         }
+        if let Some(original) = capture_grant {
+            // Android may block while starting. Once callbacks can run, a
+            // transport-only binding publication is harmless, but a retired
+            // source/peer/consent grant must not become a live activation.
+            crate::require_current_capture_grant(
+                original,
+                Some(session.capture_grant()),
+                state.stopping.load(Ordering::Acquire) || session.is_outgoing_paused(),
+            )?;
+        }
         if is_input {
             session.set_native_capture_timing_route(callback.route_id, false);
             stream.native_capture_route = true;
@@ -724,6 +779,12 @@ impl Stream {
             if let Some(owner) = &callback.playback_owner {
                 owner.activate();
             }
+        }
+        if state.stopping.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if let Some(activation) = activation.as_mut() {
+            activation.commit();
         }
         Ok(stream)
     }

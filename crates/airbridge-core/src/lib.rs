@@ -57,7 +57,10 @@ pub use render_probe::{
 };
 mod ring;
 mod capture_grant;
-pub use capture_grant::{CaptureAcquisition, CaptureProducer, CaptureProvenance, ProducerTicket, SendGrant};
+pub use capture_grant::{
+    CaptureAcquisition, CaptureDetailSnapshot, CaptureGrantSummary, CaptureProducer,
+    CaptureProvenance, ProducerTicket, SendGrant,
+};
 mod capture_queue;
 mod capture_interval;
 #[cfg(all(test, feature = "audio-latency"))]
@@ -402,6 +405,13 @@ struct CaptureWriteState {
     end: Option<Arc<CaptureEnd>>,
 }
 
+// Capture provenance may name only a completely published binding. The audio
+// generation itself changes earlier during authenticated peer publication.
+const CAPTURE_BINDING_TRANSITION: u64 = u64::MAX;
+// Absorbing proof-unavailable state after terminal Stop or counter exhaustion.
+// It does not itself alter ordinary capture/transport admission.
+const CAPTURE_BINDING_TERMINATED: u64 = u64::MAX - 1;
+
 struct CaptureOverrun {
     first: Instant,
     last: Instant,
@@ -482,6 +492,7 @@ struct Shared {
     capture_reader: Mutex<CaptureReader>,
     capture_source: AtomicU64,
     capture_authority: capture_grant::Authority,
+    capture_binding: AtomicU64,
     capture_expired: AtomicBool,
     playback_reading: AtomicBool,
     // Session lifetime, independent of peer/device reset and native write success.
@@ -856,6 +867,7 @@ impl Session {
             capture_reader: Mutex::new(CaptureReader::default()),
             capture_source: AtomicU64::new(0),
             capture_authority,
+            capture_binding: AtomicU64::new(0),
             capture_expired: AtomicBool::new(false),
             playback_reading: AtomicBool::new(false),
             playback_source_claimed: AtomicBool::new(false),
@@ -905,6 +917,7 @@ impl Session {
         {
             Ok(worker) => worker,
             Err(error) => {
+                inner.retire_capture_provenance();
                 inner.stopped.store(true, Ordering::Release);
                 inner.wake_sender();
                 let _ = tx.join();
@@ -992,6 +1005,7 @@ impl Session {
         let state = s.soft_timeout_state(&address);
         if state != SoftTimeoutState::Keep {
             address.retired_unbound = true;
+            s.retire_capture_provenance();
             s.stopped.store(true, Ordering::Release);
             drop(address);
             s.wake_sender();
@@ -1013,6 +1027,7 @@ impl Session {
             }
         }
         address.retired_unbound = true;
+        s.retire_capture_provenance();
         s.stopped.store(true, Ordering::Release);
         drop(address);
         s.wake_sender();
@@ -1047,7 +1062,7 @@ impl Session {
             #[cfg(feature = "audio-latency")]
             self.reset_capture_timing();
             s.capture_source.fetch_add(1, Ordering::Release);
-            if let Some(authority) = authority {
+            if let Some(authority) = authority.filter(|_| !s.stopped.load(Ordering::Acquire)) {
                 s.capture_authority.publish(authority);
             }
         }
@@ -1066,12 +1081,27 @@ impl Session {
         let s = &self.inner;
         let grant = s.capture_authority.grant();
         let source = s.capture_source.load(Ordering::Acquire);
-        let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let ready = !s.stopped.load(Ordering::Acquire)
-            && s.connected.load(Ordering::Acquire)
-            && s.return_path.permits_capture(s.return_scope(generation, source), return_probe::now);
+            && s.bound_peer_present.load(Ordering::Acquire)
+            && !s.return_path.source_revoked(source);
         grant.restrict(ready
             && s.capture_authority.status(grant) == capture_grant::GrantStatus::Current)
+    }
+
+    /// A native activation may open only after its selected owner is committed.
+    /// Retain this original grant through open/start and compare it again before
+    /// starting callbacks; never reticket audio buffered by an opened backend.
+    /// Same-peer transport renewal preserves this grant's source authority.
+    pub fn capture_activation_grant(&self) -> Option<SendGrant> {
+        let s = &self.inner;
+        let before = s.capture_binding.load(Ordering::Acquire);
+        if before == 0 || before >= CAPTURE_BINDING_TERMINATED {
+            return None;
+        }
+        let grant = self.capture_grant();
+        (s.capture_binding.load(Ordering::Acquire) == before
+            && s.capture_authority.status(grant) == capture_grant::GrantStatus::Current)
+            .then_some(grant)
     }
 
     pub fn begin_capture(&self, producer: &CaptureProducer) -> CaptureAcquisition {
@@ -1082,9 +1112,10 @@ impl Session {
     /// These atomic observations neither grant permission nor measure driver age.
     pub fn begin_capture_with_grant(&self, producer: &CaptureProducer, grant: SendGrant) -> CaptureAcquisition {
         let s = &self.inner;
-        let before = s.audio_evidence.link_generation.load(Ordering::Acquire);
-        let acquired = CaptureAcquisition::new(producer, grant, (before != 0).then_some(before));
-        if s.audio_evidence.link_generation.load(Ordering::Acquire) != before {
+        let before = s.capture_binding.load(Ordering::Acquire);
+        let acquired = CaptureAcquisition::new(producer, grant,
+            (before != 0 && before < CAPTURE_BINDING_TERMINATED).then_some(before));
+        if s.capture_binding.load(Ordering::Acquire) != before {
             acquired.withhold_binding()
         } else {
             acquired
@@ -2236,7 +2267,7 @@ impl Session {
         let Some([tx, rx]) = workers.take() else {
             return;
         };
-        let _ = self.inner.capture_authority.retire();
+        self.inner.retire_capture_provenance();
         self.inner.stopped.store(true, Ordering::Release);
         self.close_media_event_observers();
         self.inner.wake_sender();
@@ -2301,6 +2332,12 @@ enum CapturePacket {
 }
 
 impl Shared {
+    /// Terminal ownership retirement is independent of worker join latency.
+    fn retire_capture_provenance(&self) {
+        self.capture_authority.terminate();
+        self.capture_binding.store(CAPTURE_BINDING_TERMINATED, Ordering::Release);
+    }
+
     // Only the sender advances the read cursor. A capture callback publishes
     // the expiry after its final write, then leaves the ring untouched until
     // this acknowledgement. `already_read` includes any PCM in sender scratch.
@@ -2391,6 +2428,7 @@ impl Shared {
         now: impl FnOnce() -> Instant,
     ) -> CapturePacket {
         let mut reader = self.capture_reader.lock().unwrap();
+        reader.clear_provenance();
         if source != self.capture_source.load(Ordering::Relaxed)
             || generation != self.audio_evidence.link_generation.load(Ordering::Relaxed)
             || self.discard_stale_capture_locked(0, &mut reader)
@@ -2404,6 +2442,7 @@ impl Shared {
             _ => 0,
         };
         if self.discard_stale_capture_locked(copied, &mut reader) {
+            reader.clear_provenance();
             CapturePacket::Expired
         } else {
             unit
@@ -2639,6 +2678,10 @@ impl Shared {
             } else {
                 false
             };
+            // Withhold binding provenance before any generation/publication
+            // transition; this changes no ordinary capture or transport guard.
+            let _ = self.capture_binding.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |binding| (binding != CAPTURE_BINDING_TERMINATED).then_some(CAPTURE_BINDING_TRANSITION));
             // Peer equality includes address and authenticated peer epoch.
             // Same-peer proof renewal does not replace capture authority.
             let capture_authority = different.then(|| self.capture_authority.retire()).flatten();
@@ -2724,11 +2767,17 @@ impl Shared {
             self.bound_peer_present.store(peer.is_some(), Ordering::Release);
             // Peer, source, binding and readiness are now visible. No peer leaves
             // this authority retired; stale completions cannot reopen it.
-            if peer.is_some() && !self.stopped.load(Ordering::Acquire) {
+            let capture_owner_live = peer.is_some() && !self.stopped.load(Ordering::Acquire);
+            if capture_owner_live {
                 if let Some(authority) = capture_authority {
                     self.capture_authority.publish(authority);
                 }
             }
+            let binding = if _link_generation == 0 || _link_generation >= CAPTURE_BINDING_TERMINATED {
+                CAPTURE_BINDING_TERMINATED
+            } else if capture_owner_live { _link_generation } else { 0 };
+            let _ = self.capture_binding.compare_exchange(CAPTURE_BINDING_TRANSITION,
+                binding, Ordering::Release, Ordering::Relaxed);
         }
         if reset_after_publication {
             self.reset_playback();
@@ -4843,6 +4892,7 @@ impl Receiver {
             {
                 let ages = s.transition_at(&self.activity, Instant::now());
                 s.remote_disconnected.store(true, Ordering::Release);
+                s.retire_capture_provenance();
                 s.stopped.store(true, Ordering::Release);
                 s.set_peer_with_ages(None, ages);
             }
@@ -5323,20 +5373,80 @@ mod tests;
 mod capture_grant_admission_tests {
     use super::*;
 
-    fn owned_session() -> (Session, Peer) {
-        let session = Session::start(Config {
+    fn unbound_session() -> Session {
+        let mut session = Session::start(Config {
             bind: "127.0.0.1:0".parse().unwrap(),
             mode: Mode::Host,
             key: PairingKey::generate().unwrap(),
         }).unwrap();
         session.shutdown();
         assert!(session.workers.lock().unwrap().is_none());
-        // As in the existing workerless fixture: restore only private test
-        // state after joining workers; public shutdown remains terminal.
-        session.inner.stopped.store(false, Ordering::Release);
+        // Construct workerless private test state only after workers are joined
+        // and exclusive custody is proven. No grant escaped this fixture setup;
+        // public shutdown and its terminal metadata fence remain irreversible.
+        let inner = Arc::get_mut(&mut session.inner).expect("joined workers retain no Shared owner");
+        inner.capture_authority = capture_grant::Authority::new(inner.wire.epoch);
+        inner.capture_binding.store(0, Ordering::Release);
+        inner.stopped.store(false, Ordering::Release);
+        session
+    }
+
+    fn owned_session() -> (Session, Peer) {
+        let session = unbound_session();
         let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
         session.inner.set_peer(Some(peer));
         (session, peer)
+    }
+
+    #[test]
+    fn activation_grant_requires_first_committed_destination() {
+        let session = unbound_session();
+        let premature = session.capture_grant();
+        assert!(session.capture_activation_grant().is_none());
+        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
+        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
+            assert!(session.capture_activation_grant().is_none());
+        });
+        let committed = session.capture_activation_grant().unwrap();
+        assert_ne!(premature, committed);
+        assert_eq!(session.inner.capture_authority.status(premature), capture_grant::GrantStatus::Retired);
+        assert_eq!(session.inner.capture_authority.status(committed), capture_grant::GrantStatus::Current);
+    }
+
+    #[test]
+    fn stable_source_grant_does_not_override_paused_transport_admission() {
+        let (session, _) = owned_session();
+        let original = session.capture_activation_grant().unwrap();
+        session.inner.connected.store(false, Ordering::Release);
+        assert_eq!(session.capture_grant(), original);
+        assert_eq!(session.capture_activation_grant(), Some(original));
+        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(120);
+        assert_eq!(session.push_capture_with_provenance(&[123; 120 * CHANNELS], &proof), 0);
+        assert_eq!(session.inner.capture.len(), 0);
+    }
+
+    #[test]
+    fn different_selected_peer_cannot_adopt_an_inflight_acquisition() {
+        for replace_epoch in [false, true] {
+            let (session, peer) = owned_session();
+            let original = session.capture_activation_grant().unwrap();
+            let binding = session.inner.capture_binding.load(Ordering::Acquire);
+            let acquired = session.begin_capture_with_grant(&CaptureProducer::new(), original);
+            let replacement = if replace_epoch {
+                Peer { epoch: [8; 16], ..peer }
+            } else {
+                Peer { addr: "127.0.0.1:2".parse().unwrap(), ..peer }
+            };
+            session.inner.set_peer(Some(replacement));
+            let current = session.capture_activation_grant().unwrap();
+            assert_ne!(current, original);
+            let completed = acquired.finish(120);
+            assert!(completed.contains_grant(original));
+            assert!(!completed.contains_grant(current));
+            assert!(completed.from_binding(binding));
+            assert!(!completed.grants_current(&session.inner.capture_authority));
+            assert_eq!(session.inner.capture_authority.status(current), capture_grant::GrantStatus::Current);
+        }
     }
 
     #[test]
@@ -5344,17 +5454,21 @@ mod capture_grant_admission_tests {
         let (session, peer) = owned_session();
         let producer = CaptureProducer::new();
         let grant = session.capture_grant();
+        assert_eq!(session.capture_activation_grant(), Some(grant));
         assert_eq!(session.inner.capture_authority.status(grant), capture_grant::GrantStatus::Current);
         let provenance = session.begin_capture_with_grant(&producer, grant).finish(480);
         let source = std::array::from_fn::<_, { 480 * CHANNELS }, _>(|n| (n % 97) as i16 - 48);
         assert_eq!(session.push_capture_with_provenance(&source, &provenance), source.len());
         let binding = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
         session.inner.set_peer(Some(peer));
-        assert_ne!(session.inner.audio_evidence.link_generation.load(Ordering::Acquire), binding);
+        let renewed = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
+        assert_ne!(renewed, binding);
         assert_eq!(session.capture_grant(), grant);
+        assert_eq!(session.capture_activation_grant(), Some(grant));
         assert_eq!(session.inner.capture.len(), source.len());
         let mut output = [0; 480 * CHANNELS];
-        let (read, ranges) = session.inner.capture.pop_with_provenance(&mut output);
+        let mut ranges = Vec::new();
+        let read = session.inner.capture.pop_with_provenance(&mut output, &mut ranges, 0);
         assert_eq!(read, source.len());
         assert_eq!(output, source);
         let mut captured = 0;
@@ -5362,6 +5476,9 @@ mod capture_grant_admission_tests {
             match range {
                 capture_queue::CaptureRange::Captured { scalars, provenance: Some(proof) } => {
                     assert_eq!(proof.frames(), scalars.len() / CHANNELS);
+                    assert!(proof.contains_grant(grant));
+                    assert!(proof.from_binding(binding));
+                    assert!(!proof.from_binding(renewed));
                     captured += scalars.len();
                 }
                 _ => panic!("ordinary captured input lost its acquisition coverage"),
@@ -5377,6 +5494,7 @@ mod capture_grant_admission_tests {
         let original = session.capture_grant();
         let in_flight = session.begin_capture_with_grant(&producer, original);
         session.revoke_capture_handoff();
+        assert!(session.capture_activation_grant().is_none());
         let revoked = session.capture_grant();
         assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
         assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
@@ -5390,13 +5508,159 @@ mod capture_grant_admission_tests {
         assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
         assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
         assert_eq!(session.inner.capture_authority.status(replacement), capture_grant::GrantStatus::Current);
+        assert_eq!(session.capture_activation_grant(), Some(replacement));
         let new_producer = CaptureProducer::new();
         let current = session.begin_capture_with_grant(&new_producer, replacement).finish(120);
         assert_eq!(session.push_capture_with_provenance(&source, &current), source.len());
         let mut output = [0; 120 * CHANNELS];
-        let (read, _) = session.inner.capture.pop_with_provenance(&mut output);
+        let mut ranges = Vec::new();
+        let read = session.inner.capture.pop_with_provenance(&mut output, &mut ranges, 0);
         assert_eq!(read, source.len());
         assert_eq!(output, source);
+    }
+
+    #[test]
+    fn acquisition_during_peer_announcement_has_no_committed_binding() {
+        let (session, peer) = owned_session();
+        let producer = CaptureProducer::new();
+        let original = session.capture_grant();
+        let before = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
+        let mut observed = None;
+        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
+            let generation = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
+            assert_ne!(generation, before);
+            assert_eq!(session.inner.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TRANSITION);
+            assert!(session.capture_activation_grant().is_none());
+            let proof = session.begin_capture_with_grant(&producer, original).finish(1);
+            assert!(proof.contains_grant(original));
+            assert!(!proof.from_binding(before));
+            assert!(!proof.from_binding(generation));
+            observed = Some(generation);
+        });
+        let generation = observed.unwrap();
+        assert_eq!(session.capture_grant(), original);
+        assert_eq!(session.capture_activation_grant(), Some(original));
+        let after = session.begin_capture_with_grant(&producer, original).finish(1);
+        assert!(after.from_binding(generation));
+    }
+
+    #[test]
+    fn expired_capture_read_cannot_reuse_the_preceding_units_provenance() {
+        let (session, _) = owned_session();
+        let producer = CaptureProducer::new();
+        let proof = session.begin_capture(&producer).finish(480);
+        assert_eq!(session.push_capture_with_provenance(&[123; 480 * CHANNELS], &proof), 480 * CHANNELS);
+        let shared = &session.inner;
+        let source = shared.capture_source.load(Ordering::Acquire);
+        let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+        let mut pcm = [0; 480 * CHANNELS];
+        assert!(matches!(shared.next_capture_unit_after(
+            &mut pcm, source, generation, false, None, Instant::now,
+        ), CapturePacket::Ready));
+        assert!(!shared.capture_reader.lock().unwrap().provenance().is_empty());
+        assert!(matches!(shared.next_capture_unit_after(
+            &mut pcm, source.wrapping_add(1), generation, false, None, Instant::now,
+        ), CapturePacket::Expired));
+        assert!(shared.capture_reader.lock().unwrap().provenance().is_empty());
+    }
+
+    #[test]
+    fn terminal_retirement_withholds_capture_authority_before_worker_join() {
+        for expired_transport in [true, false] {
+            let (session, peer) = owned_session();
+            let original = session.capture_grant();
+            let binding = session.inner.capture_binding.load(Ordering::Acquire);
+            assert_ne!(binding, 0);
+            if expired_transport {
+                assert_eq!(session.try_retire_expired_transport(), Some(SoftTimeoutState::Keep));
+            } else {
+                assert_eq!(session.try_retire_if_unbound(), Some(UnboundRetirement::Bound(peer.addr)));
+            }
+            assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Current);
+            // The receiver publishes an accepted Goodbye before platform code
+            // retires and joins the session. Exercise that actual admission seam.
+            session.inner.remote_disconnected.store(true, Ordering::Release);
+            if expired_transport {
+                assert_eq!(session.try_retire_expired_transport(), Some(SoftTimeoutState::RemoteDisconnected));
+            } else {
+                assert_eq!(session.try_retire_if_unbound(), Some(UnboundRetirement::RemoteDisconnected));
+            }
+            assert!(session.inner.stopped.load(Ordering::Acquire));
+            assert!(session.capture_activation_grant().is_none());
+            assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
+            assert_eq!(session.inner.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
+            let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
+            assert!(proof.contains_grant(original));
+            assert!(!proof.from_binding(binding));
+            // A later platform teardown must not publish a new live authority.
+            session.retire_capture_source();
+            let after_teardown = session.inner.capture_authority.grant();
+            assert_eq!(session.inner.capture_authority.status(after_teardown), capture_grant::GrantStatus::Retired);
+        }
+    }
+
+    #[test]
+    fn terminal_fence_cannot_be_reopened_before_stopped_is_published() {
+        let (session, peer) = owned_session();
+        let shared = &session.inner;
+        let original = session.capture_grant();
+        let stale = shared.capture_authority.retire().unwrap();
+        let newer = shared.capture_authority.retire().unwrap();
+        shared.retire_capture_provenance();
+        assert!(!shared.stopped.load(Ordering::Acquire));
+        assert!(!shared.capture_authority.publish(stale));
+        assert!(!shared.capture_authority.publish(newer));
+        assert!(shared.capture_authority.retire().is_none());
+        // Deterministically execute the competing teardown in the interval
+        // between the terminal fence and its caller publishing stopped=true.
+        session.retire_capture_source();
+        assert_eq!(shared.capture_authority.status(original), capture_grant::GrantStatus::Retired);
+        assert_eq!(shared.capture_authority.status(shared.capture_authority.grant()), capture_grant::GrantStatus::Retired);
+        shared.set_peer(Some(peer));
+        assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
+        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
+        let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+        assert!(!proof.from_binding(generation));
+        shared.stopped.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn terminal_fence_during_announcement_defeats_pending_binding_commit() {
+        let (session, peer) = owned_session();
+        let shared = &session.inner;
+        let original = session.capture_grant();
+        let replacement = Peer { epoch: [8; 16], ..peer };
+        shared.publish_peer(Some(replacement), TransitionAges::default(), || {
+            assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TRANSITION);
+            shared.retire_capture_provenance();
+            assert!(!shared.stopped.load(Ordering::Acquire));
+        });
+        assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
+        assert_eq!(shared.capture_authority.status(original), capture_grant::GrantStatus::Retired);
+        assert_eq!(shared.capture_authority.status(shared.capture_authority.grant()), capture_grant::GrantStatus::Retired);
+        shared.stopped.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn binding_exhaustion_cannot_requalify_provenance_after_generation_wrap() {
+        let (session, peer) = owned_session();
+        let shared = &session.inner;
+        let original = session.capture_grant();
+        shared.audio_evidence.link_generation.store(CAPTURE_BINDING_TERMINATED - 1, Ordering::Release);
+        for expected in [CAPTURE_BINDING_TERMINATED, u64::MAX, 0, 1] {
+            shared.set_peer(Some(peer));
+            assert_eq!(shared.audio_evidence.link_generation.load(Ordering::Acquire), expected);
+            assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
+            assert!(session.capture_activation_grant().is_none());
+            assert_eq!(session.capture_grant(), original);
+            let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
+            assert!(proof.contains_grant(original));
+            assert!(!proof.from_binding(expected));
+        }
+        // Metadata exhaustion must not retire the active source or suppress
+        // ordinarily authorized PCM through the existing admission path.
+        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(120);
+        assert_eq!(session.push_capture_with_provenance(&[123; 120 * CHANNELS], &proof), 120 * CHANNELS);
     }
 }
 
