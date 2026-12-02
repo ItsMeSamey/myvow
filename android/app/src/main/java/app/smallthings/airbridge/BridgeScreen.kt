@@ -54,6 +54,7 @@ import smallthingz.ui.components.NativeTopBarInsets
 import smallthingz.ui.geometry.Size
 import smallthingz.ui.input.NativeAndroidInteropRequests
 import smallthingz.ui.input.phase.NativeAndroidInteropNode
+import smallthingz.ui.reverb.ReverbAboutDetails
 import smallthingz.ui.reverb.ReverbApplicationGroup
 import smallthingz.ui.reverb.ReverbApplicationWidgets
 import smallthingz.ui.reverb.ReverbDesign
@@ -71,6 +72,7 @@ import smallthingz.ui.reverb.settings.ReverbSettingsPermissionReviewRow
 import smallthingz.ui.text.NativeTypographyRole as TextRole
 import smallthingz.ui.text.style.TextOverflow
 import smallthingz.ui.text.view.ParagraphView
+import smallthingz.ui.vow.VowAppInfoDialog
 import smallthingz.ui.vow.VowMediaProgress
 import smallthingz.ui.vow.VowMediaSeekBar
 import smallthingz.ui.vow.VowMediaTransport
@@ -81,6 +83,7 @@ import smallthingz.ui.vow.VowPermissionsDialog
 import smallthingz.ui.vow.VowTopBar
 import smallthingz.ui.vow.VowTransportButton
 import smallthingz.ui.vow.VowTransportRole
+import smallthingz.ui.vow.vowAppInfoAnchor
 import kotlin.math.roundToInt
 
 internal enum class BackgroundUse { RESTRICTED, OPTIMIZED, UNRESTRICTED, UNKNOWN }
@@ -473,7 +476,7 @@ internal class BridgeScreen(
     }
     private var presentedTiming: ReceiveTimingPresentation? = null
     private val startTiming = sheetButton(R.string.receive_timing_collect) {
-        val id = actionableSettingsDevice() ?: return@sheetButton
+        val id = actionableTimingDevice() ?: return@sheetButton
         val shown = presentedTiming
         val current = actions.receiveTimingStatus(id)
         if (current != null && shown?.route != null && shown.route === current.route) {
@@ -488,7 +491,7 @@ internal class BridgeScreen(
         bindReceiveTiming()
     }
     private val saveTiming = sheetButton(R.string.receive_timing_save) {
-        val id = actionableSettingsDevice() ?: return@sheetButton
+        val id = actionableTimingDevice() ?: return@sheetButton
         val shown = presentedTiming
         val current = actions.receiveTimingStatus(id)
         if (shown?.canSave == true && current?.canSave == true &&
@@ -504,23 +507,58 @@ internal class BridgeScreen(
         addItem(saveTiming, 0)
         visibility = View.GONE
     }
-    private val refreshReceiveTiming = object : Runnable {
+    private val artworkStatus = widgets.text().apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = View.GONE
+    }
+    private val artworkButton = sheetButton(R.string.artwork_diagnostics, ::openArtworkDiagnostics)
+    private val refreshDiagnostics = object : Runnable {
         override fun run() {
-            if (settingsDialog == null || !settingsContent.isAttachedToWindow) return
+            if (!permissionDiagnostics.isAttachedToWindow) return
             bindReceiveTiming()
-            settingsContent.postDelayed(this, 1_000)
+            if (artworkStatus.visibility == View.VISIBLE) bindArtworkStatus()
+            permissionDiagnostics.postDelayed(this, 1_000)
         }
+    }
+    private val permissionDiagnostics: LinearLayout = column().apply {
+        addItem(section(activity.getString(R.string.permissions_diagnostics), TextRole.TITLE_MEDIUM), 0)
+        addItem(artworkButton, GAP)
+        addItem(artworkStatus, GAP)
+        addItem(timingPanel, GAP)
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) {
+                bindReceiveTiming()
+                view.post(refreshDiagnostics)
+            }
+
+            override fun onViewDetachedFromWindow(view: View) {
+                view.removeCallbacks(refreshDiagnostics)
+                artworkStatus.visibility = View.GONE
+                presentedTiming = null
+                timingPanel.visibility = View.GONE
+            }
+        })
     }
 
-    private fun actionableSettingsDevice(): String? {
-        val dialog = settingsDialog ?: return null
-        return deviceSettingsId?.takeIf {
-            !closed && dialog.acceptsContentActions && dialog.hasCurrentWindowFocus && !sourceDropdowns.isExpanded
-        }
+    private fun openArtworkDiagnostics() {
+        if (!permissionsDialog.acceptsDiagnosticActions) return
+        artworkStatus.visibility = View.VISIBLE
+        bindArtworkStatus()
     }
+
+    private fun bindArtworkStatus() {
+        val value = (activity.application as? VowApplication)?.diagnostics?.artworkStatus()
+        val next = value ?: activity.getString(R.string.artwork_diagnostics_unavailable)
+        if (artworkStatus.text.toString() != next) artworkStatus.text = next
+    }
+
+    private fun actionableTimingDevice(): String? =
+        discovery.selectedDevice?.id?.takeIf { !closed && permissionsDialog.acceptsDiagnosticActions }
+
+    fun canUseReceiveTiming(id: String): Boolean = actionableTimingDevice() == id
 
     private fun bindReceiveTiming() {
-        val timing = deviceSettingsId?.let(actions::receiveTimingStatus)
+        val timing = discovery.selectedDevice?.id?.let(actions::receiveTimingStatus)
         presentedTiming = timing
         timingPanel.visibility = if (timing == null) View.GONE else View.VISIBLE
         if (timing == null) return
@@ -551,7 +589,7 @@ internal class BridgeScreen(
         if (hasFocus) resumePendingPermissions()
     }
     private val permissionsDialog = VowPermissionsDialog(
-        environment.theme, activity.getString(R.string.permissions_title),
+        environment.theme, activity.getString(R.string.permissions_title), permissionDiagnostics,
     ) { kind ->
         when (kind) {
             VowPermission.NOTIFICATIONS -> actions.enableNotifications()
@@ -568,9 +606,11 @@ internal class BridgeScreen(
         addRow(permissionNotice, NativeGroupLayout.LayoutParams(MATCH, WRAP))
     }
     private val appName = activity.getString(R.string.app_name)
-    private val identity = ReverbProductIdentity.Launcher(activity.applicationInfo.icon, circularOutline = true)
+    private val identity = ReverbProductIdentity.Launcher(activity.applicationInfo.icon)
+    private val aboutLabel = activity.getString(R.string.about_title, appName)
+    private val appInfo = VowAppInfoDialog()
     private val toolbar = VowTopBar(
-        activity, environment.theme, root, identity, activity.getString(R.string.about_title, appName),
+        activity, environment.theme, root, identity.copy(circularOutline = true), aboutLabel,
         activity.getString(R.string.permissions_title), activity.getString(R.string.connections_title),
         activity.getColor(R.color.permission_attention), ::openAbout, ::openPermissions, ::openConnections,
     )
@@ -590,11 +630,8 @@ internal class BridgeScreen(
     private var activePage: LinearLayout? = null
     private var homeFocus: View? = null
     private var settingsInput: NativeAndroidInteropNode? = null
-    private var aboutDialog: NativeActionSheet? = null
-    private var aboutInput: NativeAndroidInteropNode? = null
-    private var aboutButtons = emptyList<NativeMaterialButtonView>()
     private val product = ReverbTopBarCenterContent.Product(
-        identity, "About $appName", ::openAbout,
+        identity.copy(circularOutline = true), aboutLabel, ::openAbout,
     )
 
     private var discovery = DiscoveryUi()
@@ -627,7 +664,6 @@ internal class BridgeScreen(
         bindToolbars(0)
         populateHome()
         settingsContent.addItem(deviceAudioSettings, 0)
-        settingsContent.addItem(timingPanel, GAP)
         populateConnections()
         layoutPage(home, toolbar, homeContent)
         layoutPage(connections, connectionsToolbar, connectionsContent)
@@ -672,85 +708,28 @@ internal class BridgeScreen(
         !closed && permissionPresentationAllowed() && activePage == null && !pageMotion.isRunning &&
             root.isAttachedToWindow && toolbar.isShown && root.hasWindowFocus() &&
             mediaPermissionDialog == null && !permissionsDialog.hasPresentation && settingsDialog == null &&
-            aboutDialog == null
+            !appInfo.hasPresentation
 
     private fun showPermissions(): Boolean =
         canPresentPermissionDialog() && permissionsDialog.show(toolbar.permissionAnchor)
 
     private fun openAbout() {
-        val anchor = if (activePage == null) toolbar else connectionsToolbar
-        if (pageMotion.isRunning || aboutDialog != null || !anchor.isShown || !anchor.hasWindowFocus()) return
+        if (closed || pageMotion.isRunning || appInfo.hasPresentation || permissionsDialog.hasPresentation ||
+            mediaPermissionDialog != null || settingsDialog != null
+        ) return
+        val anchor = (if (activePage == null) toolbar.aboutAnchor else connectionsToolbar.vowAppInfoAnchor) ?: return
         @Suppress("DEPRECATION")
         val version = activity.packageManager.getPackageInfo(activity.packageName, 0).versionName
-        val dialog = NativeActionSheet.create(
-            anchor = anchor,
-            initialStyle = reverbActionSheetStyle(environment.theme),
-            title = activity.getString(R.string.about_title, appName),
-            onDismiss = ::closeAbout,
-            statusBarProtection = ReverbDesign.statusBarProtection(activity, environment.theme),
-            entryEdge = NativeDialogEdge.TOP,
+        val details = ReverbAboutDetails(
+            name = appName,
+            version = version.orEmpty(),
+            repositoryTitle = activity.getString(R.string.about_repository),
+            repositoryLabel = activity.getString(R.string.about_repository_label),
+            repositoryError = activity.getString(R.string.about_repository_error),
+            identity = identity,
+            paneLabel = aboutLabel,
         )
-        val status = widgets.text().apply {
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        fun refreshArtworkStatus() {
-            val value = (activity.application as? VowApplication)?.diagnostics?.artworkStatus()
-            val next = value ?: activity.getString(R.string.about_artwork_unavailable)
-            if (status.text.toString() != next) status.text = next
-        }
-        val refreshArtwork = object : Runnable {
-            override fun run() {
-                if (!status.isAttachedToWindow || !status.isShown) return
-                refreshArtworkStatus()
-                status.postDelayed(this, 1000)
-            }
-        }
-        status.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(view: View) = Unit
-            override fun onViewDetachedFromWindow(view: View) {
-                view.removeCallbacks(refreshArtwork)
-            }
-        })
-        val diagnosticDetails = column().apply {
-            visibility = View.GONE
-            addItem(status, 0)
-        }
-        val repositoryError = text(activity.getString(R.string.about_repository_error), TextRole.BODY_SMALL).apply {
-            visibility = View.GONE
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        val repositoryButton = sheetButton(R.string.about_repository) {
-            repositoryError.visibility = if (openRepository()) View.GONE else View.VISIBLE
-        }
-        val artworkButton = sheetButton(R.string.about_artwork_diagnostics) {
-            diagnosticDetails.visibility = View.VISIBLE
-            status.removeCallbacks(refreshArtwork)
-            refreshArtwork.run()
-        }
-        val body = column().apply {
-            if (!version.isNullOrBlank()) addItem(text(activity.getString(R.string.about_version, version), TextRole.BODY_MEDIUM), 0)
-            addItem(repositoryButton, GAP)
-            addItem(text("ItsMeSamey/VOW-Voiceover-Wi-Fi", TextRole.BODY_SMALL, colors.muted), 0)
-            addItem(repositoryError, 0)
-            addItem(artworkButton, GAP)
-            addItem(diagnosticDetails, GAP)
-        }
-        val input = NativeAndroidInteropNode(body, NativeAndroidInteropRequests())
-        aboutDialog = dialog
-        aboutInput = input
-        aboutButtons = listOf(repositoryButton, artworkButton)
-        dialog.setAnimateCloseButton(true)
-        dialog.setContent(
-            body = body,
-            actions = Space(dialog.context),
-            hitLayouts = listOf(dialog.contentContext.hit(body, listOf(input), minimumTouchTarget = Size.Zero)),
-            scrollable = true,
-        )
-        try {
-            dialog.show()
-        } catch (_: WindowManager.BadTokenException) {
-            closeAbout()
-        }
+        appInfo.show(anchor, environment.theme, details, ::openRepository)
     }
 
     private fun sheetButton(label: Int, action: () -> Unit) = NativeMaterialButtonView(
@@ -758,24 +737,6 @@ internal class BridgeScreen(
     ).apply {
         widgets.bindButton(this, enabled = true, label = activity.getString(label))
         filterTouchesWhenObscured = true
-    }
-
-    private fun closeAbout() {
-        val dialog = aboutDialog
-        val input = aboutInput
-        val buttons = aboutButtons
-        aboutDialog = null
-        aboutInput = null
-        aboutButtons = emptyList()
-        try {
-            dialog?.dismiss()
-        } finally {
-            try {
-                input?.close()
-            } finally {
-                buttons.forEach(NativeMaterialButtonView::close)
-            }
-        }
     }
 
     private fun queuePermissionHandoff(dialog: DialogState) {
@@ -876,7 +837,6 @@ internal class BridgeScreen(
     private fun openSettingsSheet(device: NearbyDevice) {
         if (pageMotion.isRunning || settingsDialog != null || !toolbar.isShown || !toolbar.hasWindowFocus()) return
         settingsDevice = device
-        bindReceiveTiming()
         val dialog = NativeActionSheet.create(
             anchor = toolbar,
             initialStyle = reverbActionSheetStyle(environment.theme),
@@ -898,7 +858,6 @@ internal class BridgeScreen(
         installSourceOverlay(dialog)
         try {
             dialog.show()
-            settingsContent.post(refreshReceiveTiming)
         } catch (_: WindowManager.BadTokenException) {
             closeSettingsDialog()
         }
@@ -930,7 +889,6 @@ internal class BridgeScreen(
     private fun closeSettingsDialog() {
         val dialog = settingsDialog ?: return
         val input = settingsInput
-        settingsContent.removeCallbacks(refreshReceiveTiming)
         settingsDevice = null
         settingsDialog = null
         settingsInput = null
@@ -2220,7 +2178,7 @@ internal class BridgeScreen(
         root.removeCallbacks(expireMetricLegends)
         root.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(permissionFocusChange)
         homePanels.values.forEach { it.close() }
-        closeAbout()
+        appInfo.close()
         dismissMediaAccess()
         permissionsDialog.close()
         closeSettingsDialog()
@@ -2244,6 +2202,7 @@ internal class BridgeScreen(
         receiveToggle.close()
         permissionNotice.close()
         toolbar.cancelInput()
+        artworkButton.close()
         startTiming.close()
         saveTiming.close()
         homeCancelRequest.close()

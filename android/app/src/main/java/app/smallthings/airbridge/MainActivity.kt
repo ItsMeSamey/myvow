@@ -291,19 +291,19 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun collectReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.deviceSettingsId != id || receiveTimingStatus(id)?.status != ReceiveDiagnosticStatus.AVAILABLE) return
+                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.status != ReceiveDiagnosticStatus.AVAILABLE) return
                 if (!(application as VowApplication).diagnostics.beginReceiveDiagnostic(id)) {
                     Toast.makeText(this@MainActivity, R.string.receive_timing_unavailable, Toast.LENGTH_SHORT).show()
                 }
             }
 
             override fun stopReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.deviceSettingsId != id || receiveTimingStatus(id)?.canStop != true) return
+                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.canStop != true) return
                 (application as VowApplication).diagnostics.stopReceiveDiagnostic(id)
             }
 
             override fun saveReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.deviceSettingsId != id || receiveTimingStatus(id)?.canSave != true) return
+                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.canSave != true) return
                 val ticket = (application as VowApplication).diagnostics.receiveDiagnosticTicket(id) ?: return
                 if (!form.timingDocuments.begin(id, ticket)) return
                 try {

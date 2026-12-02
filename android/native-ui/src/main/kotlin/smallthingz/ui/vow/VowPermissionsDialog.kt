@@ -18,6 +18,8 @@ import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativePermissionRow
 import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.geometry.Size
+import smallthingz.ui.input.NativeAndroidInteropRequests
+import smallthingz.ui.input.phase.NativeAndroidInteropNode
 import smallthingz.ui.input.phase.NativeClickPhaseNode
 import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbGlyphView
@@ -46,6 +48,7 @@ data class VowPermissionStatus(
 class VowPermissionsDialog(
     private val theme: ReverbTheme,
     private val title: String,
+    private val diagnostics: View,
     private val request: (VowPermission) -> Unit,
 ) : AutoCloseable {
     private var states = emptyList<VowPermissionStatus>()
@@ -54,6 +57,7 @@ class VowPermissionsDialog(
     private var closed = false
     val isShowing: Boolean get() = presentation?.sheet?.let { it.isShowing && it.acceptsContentActions } == true
     val hasPresentation: Boolean get() = presentation != null
+    val acceptsDiagnosticActions: Boolean get() = presentation?.acceptsDiagnosticActions == true
     val isMediaReviewPending: Boolean get() = presentation?.mediaReviewAccepted == true
 
     fun bind(next: List<VowPermissionStatus>) {
@@ -111,6 +115,8 @@ class VowPermissionsDialog(
         private var systemRequest: VowPermissionStatus? = null
         var mediaReviewAccepted = false
             private set
+        val acceptsDiagnosticActions: Boolean
+            get() = sheet.canAcceptSensitiveAction && systemRequest == null && !mediaReviewAccepted
         private var systemRequestLostFocus = false
         private var focusObserver: ViewTreeObserver? = null
         private val systemFocus = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
@@ -132,10 +138,15 @@ class VowPermissionsDialog(
             setTextColor(palette.error)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        private val diagnosticsInput = NativeAndroidInteropNode(diagnostics, NativeAndroidInteropRequests())
+        private val diagnosticsHit = host.hit(diagnostics, listOf(diagnosticsInput), minimumTouchTarget = Size.Zero)
         val view: LinearLayout = object : LinearLayout(context), ReverbTextSurfaceScope {}.apply {
             orientation = LinearLayout.VERTICAL
             addView(group, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(notice, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
+            })
+            addView(diagnostics, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
             })
         }
@@ -158,7 +169,7 @@ class VowPermissionsDialog(
             sheet.setContent(
                 body = view,
                 actions = Space(context),
-                hitLayouts = listOf(host.hit(view, emptyList(), children = { rows.values.map { it.hit } },
+                hitLayouts = listOf(host.hit(view, emptyList(), children = { rows.values.map { it.hit } + diagnosticsHit },
                     minimumTouchTarget = Size.Zero)),
                 scrollable = true,
             )
@@ -172,6 +183,7 @@ class VowPermissionsDialog(
                     if (mediaReviewAccepted) finishMediaReview()
                     else presentation = null
                 }
+                releaseDiagnostics()
             }
         }
 
@@ -204,9 +216,19 @@ class VowPermissionsDialog(
             focusObserver = null
         }
 
+        private fun releaseDiagnostics() {
+            if (diagnostics.parent !== view) return
+            view.removeView(diagnostics)
+            diagnosticsInput.close()
+        }
+
         fun dismiss() {
             releaseFocusObserver()
-            sheet.dismiss()
+            try {
+                sheet.dismiss()
+            } finally {
+                releaseDiagnostics()
+            }
         }
 
         private fun requestPermission(kind: VowPermission) {

@@ -33,6 +33,7 @@ class VowTopBar(
     private val permissions = action(root, permissionsLabel, MaterialRoundedIcon.GppMaybe)
     private val connections = action(root, connectionsLabel, MaterialRoundedIcon.Devices)
 
+    val aboutAnchor: View
     val permissionAnchor: View get() = permissions.accessibilityAction
 
     init {
@@ -45,6 +46,7 @@ class VowTopBar(
             tooltipText = aboutLabel
             bindToolbarContent(theme.density.density, theme.palette, showAbout)
         }
+        aboutAnchor = about
         addToolbarSlot(about, Slot.CENTER)
         addToolbarSlot(permissions, Slot.START)
         addToolbarSlot(connections, Slot.END)

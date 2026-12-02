@@ -1,11 +1,9 @@
 <resources>
     <string name="app_name">VoiceOver Wi‑Fi</string>
     <string name="about_title">About %1$s</string>
-    <string name="about_version">Version %1$s</string>
     <string name="about_repository">GitHub</string>
+    <string name="about_repository_label" translatable="false">ItsMeSamey/VOW-Voiceover-Wi-Fi</string>
     <string name="about_repository_error">Could not open the project on GitHub.</string>
-    <string name="about_artwork_diagnostics">Artwork diagnostics</string>
-    <string name="about_artwork_unavailable">Artwork diagnostics are unavailable.</string>
     <string name="media_access_service">VOW media controls</string>
     <string name="media_access_review">Review notification access</string>
     <string name="media_access_title">Notification access</string>
@@ -18,6 +16,9 @@
     <string name="media_playback_elapsed">%1$s elapsed</string>
     <string name="media_playback_duration">%1$s total</string>
     <string name="permissions_title">Permissions</string>
+    <string name="permissions_diagnostics">Diagnostics</string>
+    <string name="artwork_diagnostics">Artwork diagnostics</string>
+    <string name="artwork_diagnostics_unavailable">Artwork diagnostics are unavailable.</string>
     <string name="permissions_review">Review permissions</string>
     <string name="permissions_attention">Permissions need attention</string>
     <string name="permission_allowed">Allowed</string>
