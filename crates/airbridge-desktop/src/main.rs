@@ -150,7 +150,13 @@ impl Drop for TerminalMode {
 struct DaemonStatus {
     confirmed: bool,
     next_initial_probe: Option<Instant>,
-    failure: Option<(Instant, io::Error)>,
+    failure: Option<StatusFailure>,
+}
+
+struct StatusFailure {
+    first: Instant,
+    latest: Instant,
+    error: io::Error,
 }
 
 impl DaemonStatus {
@@ -171,7 +177,7 @@ impl DaemonStatus {
             redraw |= self.update(app, update, now);
         }
         redraw |= app.expire_direction_confirmations(now);
-        redraw |= self.expire(app, now, busy);
+        redraw |= self.show_outage(app, busy);
         let poll = self.confirmed || self.next_initial_probe.is_none_or(|due| now >= due);
         if poll && !self.confirmed {
             self.next_initial_probe = Some(now + INITIAL_DAEMON_PROBE_INTERVAL);
@@ -196,8 +202,12 @@ impl DaemonStatus {
             }
             ipc::Update::Status(Err(error)) => {
                 if self.confirmed {
-                    let since = self.failure.as_ref().map_or(now, |(since, _)| *since);
-                    self.failure = Some((since, error));
+                    let first = self.failure.as_ref().map_or(now, |failure| failure.first);
+                    self.failure = Some(StatusFailure {
+                        first,
+                        latest: now,
+                        error,
+                    });
                 }
                 false
             }
@@ -213,16 +223,19 @@ impl DaemonStatus {
         }
     }
 
-    fn expire(&self, app: &mut App, now: Instant, busy: bool) -> bool {
-        let Some((since, error)) = &self.failure else {
+    fn show_outage(&self, app: &mut App, busy: bool) -> bool {
+        // Status polls wait for queued actions. Only another failed poll can
+        // establish that the outage persisted through the grace period.
+        let Some(failure) = self
+            .failure
+            .as_ref()
+            .filter(|failure| failure.latest.duration_since(failure.first) >= DAEMON_STATUS_GRACE)
+        else {
             return false;
         };
-        if now.duration_since(*since) < DAEMON_STATUS_GRACE {
-            return false;
-        }
         app.daemon_unavailable((!busy).then(|| {
-            if error.kind() == io::ErrorKind::InvalidData
-                && error.to_string() == ipc::PROTOCOL_MISMATCH
+            if failure.error.kind() == io::ErrorKind::InvalidData
+                && failure.error.to_string() == ipc::PROTOCOL_MISMATCH
             {
                 "The VOW service is using a different version. Restart it in Settings."
             } else {
@@ -425,14 +438,18 @@ fn activate_hit(app: &mut App, hit: Hit) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{DaemonCommand, DaemonSnapshot, Notice};
-    use airbridge_core::Stats;
+    use crate::app::{DaemonCommand, DaemonSnapshot, Field, Notice};
+    use airbridge_core::{
+        discovery::{Device as Peer, DeviceKind},
+        MediaAction, MediaPlayback, MediaPlayer, MediaSnapshot, Stats,
+    };
 
     fn connected_snapshot() -> DaemonSnapshot {
         let mut snapshot = DaemonSnapshot::default();
         snapshot.live = Some(
             serde_json::from_value(serde_json::json!({
                 "id": "link",
+                "session_id": "session",
                 "peer_name": "Nearby phone",
                 "stats": Stats { peer: Some("127.0.0.1:49760".parse().unwrap()), ..Default::default() },
                 "phase": "Running",
@@ -503,23 +520,142 @@ mod tests {
         let mut app = App::new();
         let mut daemon = DaemonStatus::default();
         let snapshot = connected_snapshot();
-        daemon.update(&mut app, ipc::Update::Status(Ok(snapshot.clone())), now);
+        let mut tick =
+            |app: &mut App, updates, offset| daemon.tick(app, None, false, updates, now + offset).0;
+        tick(
+            &mut app,
+            vec![ipc::Update::Status(Ok(snapshot.clone()))],
+            Duration::ZERO,
+        );
         app.help();
-        assert!(!daemon.update(&mut app, missed_status(), now));
-        assert!(!daemon.expire(&mut app, now + Duration::from_millis(750), false));
+        assert!(!tick(&mut app, vec![missed_status()], Duration::ZERO));
+        let recovered_at = Duration::from_millis(750);
+        assert!(!tick(&mut app, vec![], recovered_at));
         assert!(app.live.is_some());
         assert!(app.overlay.is_some());
         assert!(app.visible_notice().is_none());
 
-        daemon.update(
+        tick(
             &mut app,
-            ipc::Update::Status(Ok(snapshot)),
-            now + Duration::from_millis(750),
+            vec![ipc::Update::Status(Ok(snapshot))],
+            recovered_at,
         );
-        assert!(!daemon.expire(&mut app, now + DAEMON_STATUS_GRACE, false));
+        assert!(!tick(&mut app, vec![], DAEMON_STATUS_GRACE));
         assert!(app.live.is_some());
         assert!(app.overlay.is_some());
         assert!(app.visible_notice().is_none());
+    }
+
+    #[test]
+    fn one_status_timeout_keeps_two_players_and_device_notices_until_a_fresh_reply() {
+        let now = Instant::now();
+        let mut app = App::new();
+        let mut daemon = DaemonStatus::default();
+        let mut snapshot = connected_snapshot();
+        snapshot.known_peers.push(Peer {
+            id: "tablet".into(),
+            name: "Tablet".into(),
+            kind: DeviceKind::Android,
+        });
+        let live = snapshot.live.as_mut().unwrap();
+        live.peer = Some(Peer {
+            id: "phone".into(),
+            name: live.peer_name.clone(),
+            kind: DeviceKind::Android,
+        });
+        live.stats.audio_error_permille = Some(250);
+        let player = |id, name: &str| MediaPlayer {
+            id,
+            name: name.into(),
+            title: None,
+            artist: None,
+            playback: MediaPlayback::Paused,
+            can_play: true,
+            can_pause: false,
+            can_next: false,
+            can_previous: false,
+            can_seek_backward: false,
+            can_seek_forward: false,
+            can_rewind: false,
+            can_fast_forward: false,
+            position_ms: None,
+            duration_ms: None,
+            seek_token: None,
+        };
+        live.media = MediaSnapshot {
+            supported: true,
+            players: vec![player(1, "Music"), player(2, "Radio")],
+        };
+        daemon.tick(
+            &mut app,
+            None,
+            false,
+            vec![ipc::Update::Status(Ok(snapshot.clone()))],
+            now,
+        );
+        let play = MediaAction::Play;
+        let media_action = app.capture_action(DaemonCommand::MediaAction {
+            session_id: "session".into(),
+            player_id: 1,
+            action: play,
+        });
+        let forget_action = app.capture_action(DaemonCommand::Forget {
+            peer_id: "tablet".into(),
+        });
+        daemon.tick(
+            &mut app,
+            None,
+            false,
+            vec![
+                ipc::Update::Action(media_action, Err(io::Error::other("Player error"))),
+                ipc::Update::Action(forget_action, Err(io::Error::other("Forget error"))),
+            ],
+            now,
+        );
+        app.focus(Field::Media(2, play));
+        let check_retained = |app: &App| {
+            assert!(app.active_live().is_some());
+            assert!(app.fields().contains(&Field::Media(1, play)));
+            assert!(app.fields().contains(&Field::Media(2, play)));
+            assert_eq!(app.focus, Field::Media(2, play));
+            assert!(app.visible_notice().is_none());
+            let notices: Vec<_> = app
+                .peer_notices()
+                .map(|notice| (notice.peer.id.as_str(), notice.message.clone()))
+                .collect();
+            assert_eq!(
+                notices,
+                [
+                    ("phone", Notice::Error("Player error".into())),
+                    ("tablet", Notice::Error("Forget error".into())),
+                ]
+            );
+        };
+        check_retained(&app);
+        let error_deadline = app.displayed_metrics.error_until.unwrap();
+        let miss = now + UI_POLL_INTERVAL;
+        daemon.tick(&mut app, None, false, vec![missed_status()], miss);
+
+        // The client suspends status polls while it waits for queued actions.
+        let unobserved = miss + DAEMON_STATUS_GRACE;
+        let (_, poll) = daemon.tick(&mut app, None, false, vec![], unobserved);
+        assert!(poll);
+        check_retained(&app);
+        assert!(error_deadline < unobserved);
+        assert_eq!(app.displayed_metrics.error_until, Some(error_deadline));
+
+        let mut other_client = App::new();
+        other_client.apply_status(snapshot.clone(), now);
+        assert!(other_client.peer_notices().next().is_none());
+
+        daemon.tick(
+            &mut app,
+            None,
+            false,
+            vec![ipc::Update::Status(Ok(snapshot))],
+            unobserved + UI_POLL_INTERVAL,
+        );
+        check_retained(&app);
     }
 
     #[test]
@@ -532,18 +668,29 @@ mod tests {
         app.help();
         daemon.update(&mut app, missed_status(), now);
         daemon.update(&mut app, missed_status(), now + Duration::from_millis(750));
-        assert!(daemon.expire(&mut app, now + DAEMON_STATUS_GRACE, false));
+        let deadline = now + DAEMON_STATUS_GRACE;
+        assert!(!daemon.tick(&mut app, None, false, vec![], deadline).0);
+        assert!(app.live.is_some());
+        assert!(
+            daemon
+                .tick(&mut app, None, false, vec![missed_status()], deadline)
+                .0
+        );
         assert!(app.live.is_none());
         assert!(app.overlay.is_none());
         assert!(
             matches!(app.visible_notice(), Some(Notice::Error(text)) if text.contains("VOW daemon"))
         );
-        assert!(!daemon.expire(&mut app, now + DAEMON_STATUS_GRACE, false));
+        assert!(
+            !daemon
+                .tick(&mut app, None, false, vec![], deadline + UI_POLL_INTERVAL)
+                .0
+        );
 
         assert!(daemon.update(
             &mut app,
             ipc::Update::Status(Ok(snapshot)),
-            now + DAEMON_STATUS_GRACE,
+            deadline + 2 * UI_POLL_INTERVAL,
         ));
         assert!(app.live.is_some());
         assert!(app.visible_notice().is_none());
@@ -564,17 +711,23 @@ mod tests {
         ] {
             let mut app = App::new();
             let mut daemon = DaemonStatus::default();
-            daemon.tick(
-                &mut app,
-                Some(true),
-                false,
-                vec![ipc::Update::Status(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    detail,
-                )))],
-                now,
+            let failure =
+                || ipc::Update::Status(Err(io::Error::new(io::ErrorKind::InvalidData, detail)));
+            daemon.tick(&mut app, Some(true), true, vec![failure()], now);
+            let deadline = now + DAEMON_STATUS_GRACE;
+            daemon.tick(&mut app, Some(true), true, vec![failure()], deadline);
+            assert!(app.visible_notice().is_none());
+            assert!(
+                daemon
+                    .tick(
+                        &mut app,
+                        Some(true),
+                        false,
+                        vec![],
+                        deadline + UI_POLL_INTERVAL,
+                    )
+                    .0
             );
-            assert!(daemon.expire(&mut app, now + DAEMON_STATUS_GRACE, false));
             assert!(matches!(app.visible_notice(), Some(Notice::Error(text)) if text == expected));
         }
     }
@@ -602,6 +755,6 @@ mod tests {
         daemon.update(&mut app, missed_status(), now);
         assert!(daemon.stopped(&mut app));
         assert!(app.live.is_none());
-        assert!(!daemon.expire(&mut app, now + DAEMON_STATUS_GRACE, false));
+        assert!(!daemon.show_outage(&mut app, false));
     }
 }
