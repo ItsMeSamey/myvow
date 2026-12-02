@@ -328,6 +328,9 @@ impl Session {
         if generation == 0 || generation != data.artwork.complete_generation(id) {
             return None;
         }
+        // An authenticated item ID lets the completed generation survive a
+        // seek-token change. The cache key is still tied to the current item.
+        let item_scoped = data.snapshots.remote_items.contains_key(&id);
         data.remote
             .players
             .iter()
@@ -335,7 +338,7 @@ impl Session {
                 p.id == id
                     && p.title.as_deref() == title
                     && p.artist.as_deref() == artist
-                    && p.seek_token == seek_token
+                    && (item_scoped || p.seek_token == seek_token)
             })
             .then(|| data.artwork.get(id))
             .flatten()
@@ -2869,6 +2872,16 @@ mod tests {
                 generation
             )
             .is_none());
+        let (snapshot_player, snapshot_generation) = &players[1];
+        let lookup_snapshot_cover = || {
+            join.remote_media_artwork_at(
+                snapshot_player.id,
+                snapshot_player.title.as_deref(),
+                snapshot_player.artist.as_deref(),
+                snapshot_player.seek_token,
+                *snapshot_generation,
+            )
+        };
         let mut revised = published.clone();
         for (position, token) in [(None, None), (Some(14000), Some(19))] {
             revised[1].position_ms = position;
@@ -2880,6 +2893,8 @@ mod tests {
                 join.remote_media_artwork_generation(&revised[1]),
                 generation
             );
+            // The UI can resolve an older row after a newer snapshot arrived.
+            assert_eq!(lookup_snapshot_cover().as_deref(), Some(image.as_slice()));
             assert!(join
                 .request_media_seek(
                     8,
@@ -2892,7 +2907,13 @@ mod tests {
         }
         host.publish_media_with_items(revised.clone(), &[(8, 42)])
             .unwrap();
-        wait(|| join.remote_media_artwork_generation(&revised[1]) == 0);
+        wait(|| {
+            let data = join.inner.media.data.lock().unwrap();
+            data.snapshots.remote_items.get(&8) == Some(&42)
+                && data.artwork.complete_generation(8) == 0
+        });
+        // Item 42 replaced item 41 without changing the visible row.
+        assert!(lookup_snapshot_cover().is_none());
         let old_track = published[1].clone();
         // A complete receipt releases the next revision on the same authenticated link.
         let mut updated = published;
@@ -2944,5 +2965,25 @@ mod tests {
         assert_eq!(request.action, MediaAction::SeekForward);
         host.complete_media_control(request.request_id, MediaControlResult::Applied);
         wait(|| join.media_action_status() == MediaActionStatus::Applied);
+
+        // Unscoped rows still require the exact token even for a complete cover.
+        host.publish_media_artwork(9, Some(image)).unwrap();
+        let unscoped = &updated[2];
+        wait(|| join.remote_media_artwork_generation(unscoped) != 0);
+        let unscoped_generation = join.remote_media_artwork_generation(unscoped);
+        let lookup_unscoped_cover = |seek_token| {
+            join.remote_media_artwork_at(
+                unscoped.id,
+                unscoped.title.as_deref(),
+                unscoped.artist.as_deref(),
+                seek_token,
+                unscoped_generation,
+            )
+        };
+        assert_eq!(
+            lookup_unscoped_cover(unscoped.seek_token).as_deref(),
+            Some(image.as_slice())
+        );
+        assert!(lookup_unscoped_cover(Some(21)).is_none());
     }
 }
