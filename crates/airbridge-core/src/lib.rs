@@ -927,12 +927,15 @@ impl Session {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        if let Some(peer) = address.current {
-            return Some(UnboundRetirement::Bound(peer.addr));
+        // An accepted Goodbye is published before the receiver clears its binding.
+        let goodbye = s.remote_disconnected.load(Ordering::Acquire);
+        if !goodbye {
+            if let Some(peer) = address.current {
+                return Some(UnboundRetirement::Bound(peer.addr));
+            }
         }
         address.retired_unbound = true;
         s.stopped.store(true, Ordering::Release);
-        let goodbye = s.remote_disconnected.load(Ordering::Acquire);
         drop(address);
         s.wake_sender();
         Some(if goodbye {

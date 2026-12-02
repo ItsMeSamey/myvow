@@ -96,6 +96,28 @@ fn unbound_retirement_loses_to_a_binding_published_after_the_stats_sample() {
 }
 
 #[test]
+fn accepted_goodbye_wins_while_the_old_peer_address_is_still_present() {
+    let session = paused_capture_sender();
+    let shared = &session.inner;
+    shared.stopped.store(false, Ordering::Release);
+    let peer = Peer { addr: bind(), epoch: [8; 16] };
+    shared.set_peer(Some(peer));
+    // Pause between the receive handler's Goodbye marker and set_peer(None).
+    shared.remote_disconnected.store(true, Ordering::Release);
+    shared.stopped.store(true, Ordering::Release);
+    assert_eq!(shared.current_peer(), Some(peer));
+    assert_eq!(
+        session.try_retire_if_unbound(),
+        Some(UnboundRetirement::RemoteDisconnected)
+    );
+    shared.set_peer(None);
+    shared.publish_peer(Some(peer), TransitionAges::default(), || {
+        panic!("closed session announced a binding")
+    });
+    assert_eq!(shared.current_peer(), None);
+}
+
+#[test]
 fn terminal_unbound_retirement_excludes_a_late_binding_and_its_announcement() {
     for goodbye in [false, true] {
         let session = paused_capture_sender();
