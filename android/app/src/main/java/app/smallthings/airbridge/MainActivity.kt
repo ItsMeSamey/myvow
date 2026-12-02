@@ -26,9 +26,9 @@ import java.io.IOException
 import java.lang.ref.WeakReference
 
 class MainActivity : ComponentActivity() {
-    private enum class Step { STOPPING_SOURCE, MICROPHONE, ASKING_MICROPHONE, PROJECTION, ASKING_PROJECTION, READY, EXCHANGING }
+    internal enum class Step { STOPPING_SOURCE, MICROPHONE, ASKING_MICROPHONE, PROJECTION, ASKING_PROJECTION, READY, EXCHANGING }
 
-    private class Consent(
+    internal class Consent(
         val source: AudioSource?,
         val routeOwner: ((RouteChange) -> Unit)? = null,
         val routeDeviceId: String? = null,
@@ -43,16 +43,46 @@ class MainActivity : ComponentActivity() {
         var resultAwaitingResume = false
     }
 
-    private class Attempt(
+    internal class Attempt(
         val device: NearbyDevice,
         val incomingId: String?,
-        val source: AudioSource?,
-        val receive: Boolean,
+        source: AudioSource?,
+        private val receive: Boolean,
     ) {
         val consent = Consent(source)
         val step get() = consent.step
         var offerId = incomingId
         var savedExchange: SavedOutgoingExchange? = null
+        var captureReviewSource: AudioSource? = null
+            private set
+
+        fun prepareAutomaticAcceptance(microphoneGranted: Boolean) {
+            val requestedSource = consent.source ?: return
+            if (requestedSource == AudioSource.MICROPHONE && microphoneGranted) {
+                consent.step = Step.READY
+            } else {
+                deferCapture(requestedSource, awaitingResume = false)
+            }
+        }
+
+        fun continueWithoutCapture(launched: Consent, awaitingResume: Boolean): Boolean {
+            if (consent !== launched || (step != Step.ASKING_MICROPHONE && step != Step.ASKING_PROJECTION)) return false
+            deferCapture(checkNotNull(consent.source), awaitingResume)
+            return true
+        }
+
+        private fun deferCapture(requestedSource: AudioSource, awaitingResume: Boolean) {
+            captureReviewSource = requestedSource
+            consent.grant = null
+            consent.resultAwaitingResume = awaitingResume
+            consent.step = Step.READY
+        }
+
+        fun sessionPlan(peerName: String = device.name) =
+            SessionPlan(consent.source.takeUnless { captureReviewSource != null }, receive, peerName)
+
+        fun matches(event: DiscoveryController.Event) =
+            offerId == event.id && device.id == event.device.id
     }
 
     private class Form {
@@ -151,7 +181,7 @@ class MainActivity : ComponentActivity() {
             launched.step = Step.PROJECTION
             advanceConsent()
         } else {
-            failConsent("Android needs microphone permission to send audio.")
+            capturePermissionUnavailable(launched, "Android needs microphone permission to send audio.")
         }
     }
 
@@ -167,7 +197,7 @@ class MainActivity : ComponentActivity() {
             launched.step = Step.READY
             advanceConsent()
         } else {
-            failConsent("Playback sharing was declined.")
+            capturePermissionUnavailable(launched, "Playback sharing was declined.")
         }
     }
 
@@ -706,7 +736,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun begin(device: NearbyDevice, incomingId: String?) {
+    private fun begin(device: NearbyDevice, incomingId: String?, automatic: Boolean = false) {
         if (peerAudio.isAudioPreferenceRetiring(device.id)) return
         val state = BridgeRuntime.snapshot
         if (!ownsForeground || state.listener != ListenerPhase.LISTENING ||
@@ -714,7 +744,14 @@ class MainActivity : ComponentActivity() {
         ) return
         if (form.discovery?.isOpen != true) return
         val preference = peerAudio.read(device.id)
-        form.attempt = Attempt(device, incomingId, preference.source.takeIf { preference.send }, preference.receive)
+        val attempt = Attempt(device, incomingId, preference.source.takeIf { preference.send }, preference.receive)
+        if (automatic) {
+            // A fresh offer from a saved peer may retry an earlier exchange without local interaction.
+            attempt.prepareAutomaticAcceptance(
+                microphoneGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            )
+        }
+        form.attempt = attempt
         BridgeRuntime.setClientError(device.id, null)
         render()
         advanceConsent()
@@ -820,18 +857,24 @@ class MainActivity : ComponentActivity() {
         bindSetup()
     }
 
-    private fun failConsent(message: String, retryIncoming: Boolean = false) {
-        val routeConsent = form.routeConsent
-        if (routeConsent != null) {
-            form.routeConsent = null
-            val selected = BridgeRuntime.desiredLink?.device?.id
-            if (selected != null && selected == routeConsent.routeDeviceId && routeConsent.routeOwner === BridgeRuntime.changeRoute) {
-                routeConsent.remoteRequest?.let { BridgeRuntime.declineRemoteSend?.invoke(it) }
-                BridgeRuntime.setClientError(selected, ClientErrorSource.SEND, message)
-            }
-            render()
+    private fun failSendConsent(message: String) {
+        val routeConsent = form.routeConsent ?: return
+        form.routeConsent = null
+        val selected = BridgeRuntime.desiredLink?.device?.id
+        if (selected != null && selected == routeConsent.routeDeviceId && routeConsent.routeOwner === BridgeRuntime.changeRoute) {
+            routeConsent.remoteRequest?.let { BridgeRuntime.declineRemoteSend?.invoke(it) }
+            BridgeRuntime.setClientError(selected, ClientErrorSource.SEND, message)
+        }
+        render()
+    }
+
+    private fun capturePermissionUnavailable(launched: Consent, message: String) {
+        if (consent !== launched) return
+        // The initial connection can carry the approved routes without opening local capture.
+        if (form.attempt?.continueWithoutCapture(launched, awaitingResume = !ownsForeground) == true) {
+            advanceConsent()
         } else {
-            abort(message, retryIncoming)
+            failSendConsent(message)
         }
     }
 
@@ -840,8 +883,11 @@ class MainActivity : ComponentActivity() {
         if (!ownsForeground) return
         if (form.microphonePrompt != null || form.projectionPrompt != null) return
         consent.resultAwaitingResume = false
-        val incomingId = form.attempt?.incomingId
-        if (incomingId != null && consent.step != Step.EXCHANGING && BridgeRuntime.incoming?.id != incomingId) {
+        val pendingAttempt = form.attempt
+        val incomingId = pendingAttempt?.incomingId
+        if (pendingAttempt != null && incomingId != null && consent.step != Step.EXCHANGING &&
+            BridgeRuntime.incoming?.let(pendingAttempt::matches) != true
+        ) {
             abort("The incoming offer is no longer available.", retryIncoming = true)
             return
         }
@@ -863,7 +909,7 @@ class MainActivity : ComponentActivity() {
             val state = BridgeRuntime.snapshot
             if (state.routePending) return
             if (!state.canStartApprovedCapture) {
-                failConsent("Could not switch the audio source. Check Send local audio and try again.")
+                failSendConsent("Could not switch the audio source. Check Send local audio and try again.")
                 return
             }
             consent.step = Step.MICROPHONE
@@ -877,7 +923,7 @@ class MainActivity : ComponentActivity() {
                         microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
                     } catch (_: RuntimeException) {
                         form.microphonePrompt = null
-                        failConsent("Android’s microphone prompt is unavailable.", retryIncoming = true)
+                        capturePermissionUnavailable(consent, "Android’s microphone prompt is unavailable.")
                     }
                     return
                 }
@@ -893,14 +939,14 @@ class MainActivity : ComponentActivity() {
                 playbackConsent.launch(projection.createScreenCaptureIntent())
             } catch (_: RuntimeException) {
                 form.projectionPrompt = null
-                failConsent("Android’s playback sharing prompt is unavailable.", retryIncoming = true)
+                capturePermissionUnavailable(consent, "Android’s playback sharing prompt is unavailable.")
             }
             return
         }
 
         if (owner != null) {
             if (!BridgeRuntime.snapshot.canStartApprovedCapture) {
-                failConsent("The audio route changed. Review Send local audio and try again.")
+                failSendConsent("The audio route changed. Review Send local audio and try again.")
                 return
             }
             form.routeConsent = null
@@ -911,7 +957,7 @@ class MainActivity : ComponentActivity() {
             render()
             return
         }
-        val attempt = form.attempt ?: return
+        val attempt = pendingAttempt ?: return
         val discovery = form.discovery ?: return
         if (BridgeRuntime.snapshot.listener != ListenerPhase.LISTENING) return
         if (clientAction(attempt.device, "The offer could not be completed. Try connecting again.") {
@@ -962,25 +1008,24 @@ class MainActivity : ComponentActivity() {
                 form.attempt = null
             }
         }) hasFreshNearby = true
-        // Reuse the usual audio permission and routing flow for a verified paired peer.
         val incoming = BridgeRuntime.incoming
-        if (incoming?.remembered == true) begin(incoming.device, incoming.id)
+        if (incoming?.remembered == true) begin(incoming.device, incoming.id, automatic = true)
         render()
         restoreDialog()
     }
 
     private fun handleDiscoveryEvent(event: DiscoveryController.Event) {
-        val attempt = form.attempt
+        val attempt = form.attempt?.takeIf { it.matches(event) }
         when (event.kind) {
             "connected" -> {
-                if (attempt?.offerId == event.id && attempt.step == Step.EXCHANGING) {
+                if (attempt?.step == Step.EXCHANGING) {
                     startSession(attempt, event)
                 } else {
                     discardReservation(event.reservation)
                 }
             }
             "declined", "expired", "failed" -> {
-                if (attempt?.offerId == event.id) {
+                if (attempt != null) {
                     form.attempt = null
                     if (event.kind != "declined" && retainKnownIntent(attempt)) return
                     val message = when (event.kind) {
@@ -1072,11 +1117,11 @@ class MainActivity : ComponentActivity() {
             abort("Could not open the audio link.")
             return
         }
-        val plan = SessionPlan(attempt.source, attempt.receive, event.device.name)
+        val plan = attempt.sessionPlan(event.device.name)
         val desired = DesiredLink(event.device, plan, initiated = attempt.incomingId == null, agreed = true)
         val listener = BridgeRuntime.discovery
         val request = StartRequest(plan, event.reservation, attempt.consent.grant, desired)
-        connectionSelection.select(desired)
+        connectionSelection.select(desired, attempt.captureReviewSource)
         form.attempt = null
         BridgeRuntime.pending = request
         BridgeRuntime.publish(BridgeSnapshot(Phase.STARTING, plan, listener = state.listener))
@@ -1117,13 +1162,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun retryManualOffer(attempt: Attempt) {
-        connectionSelection.select(DesiredLink(
+        val desired = DesiredLink(
             attempt.device,
-            SessionPlan(attempt.source, attempt.receive, attempt.device.name),
+            attempt.sessionPlan(),
             initiated = true,
             agreed = false,
-        ).apply { retryLater(SystemClock.elapsedRealtime()) })
-        BridgeRuntime.setClientError(attempt.device.id, null)
+        ).apply { retryLater(SystemClock.elapsedRealtime()) }
+        connectionSelection.select(desired, attempt.captureReviewSource)
+        BridgeRuntime.setClientError(attempt.device.id, ClientErrorSource.ACTION, null)
     }
 
     private fun discardReservation(reservation: String) {
