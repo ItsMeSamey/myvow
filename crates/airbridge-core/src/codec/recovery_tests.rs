@@ -737,6 +737,40 @@ fn lc3_hold_release_respects_the_originals_deadline_slack() {
 }
 
 #[test]
+fn lc3_one_native_intake_batch_cannot_authorize_hold_release() {
+    let start = Instant::now();
+    for slots in [1, 2] {
+        let mut playback = playback_with_earned_hold(start);
+        playback.decay_at = start;
+        let units = encoded_units(slots, 10 / usize::from(slots));
+        let received = start + Duration::from_millis(50);
+        for (packet, unit) in units.iter().enumerate() {
+            assert!(matches!(
+                playback.ingest(&frame(packet * usize::from(slots), slots, unit, None), received),
+                Arrival::Accepted { .. }
+            ));
+        }
+        // All ten slots were delivered and decoded. Use ordinary deadline
+        // polling so the negative result is not due to retained-source mode.
+        for ms in 72..172 {
+            playback.drain(start + Duration::from_millis(ms), |_, concealed| assert!(!concealed));
+            if playback.next == Some(10) {
+                break;
+            }
+        }
+        assert_eq!(playback.next, Some(10));
+        assert!(!playback.schedule.buffered_source);
+        let now = start + FEEDBACK_INTERVAL;
+        assert!(playback.hold_recovery.healthy(now));
+        assert!(playback.hold_recovery.originals.iter().all(|entry| {
+            entry.unwrap().release_slack.is_some_and(|(_, slack)| slack >= Duration::from_millis(1))
+        }));
+        assert_eq!(playback.feedback(now), Some(0));
+        assert_eq!(playback.target_extra, 14 * FRAMES_PER_MS);
+    }
+}
+
+#[test]
 fn lc3_hold_release_cannot_spend_originals_from_a_retired_output_route() {
     let start = Instant::now();
     let mut playback = lc3_recent_originals(start, 2, 5, false, false, 50);

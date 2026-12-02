@@ -467,10 +467,27 @@ impl HoldRecoveryEvidence {
     }
 
     fn can_reduce(&self, applied: usize, advance: Duration) -> bool {
-        advance.is_zero() || self.originals.iter().all(|source| {
-            source.and_then(|source| source.release_slack)
-                .is_some_and(|(at_hold, slack)| at_hold == applied && slack >= advance)
-        })
+        if advance.is_zero() {
+            return true;
+        }
+        let Some(first) = self.originals[0] else {
+            return false;
+        };
+        let (mut earliest, mut latest) = (first.received, first.received);
+        for entry in self.originals {
+            let Some(source) = entry.filter(|source| {
+                source.release_slack.is_some_and(|(at_hold, slack)| {
+                    at_hold == applied && slack >= advance
+                })
+            }) else {
+                return false;
+            };
+            earliest = earliest.min(source.received);
+            latest = latest.max(source.received);
+        }
+        // Ten slots span 100 ms of media. Require real receipts to span at
+        // least half that even when the scheduler never identifies a batch.
+        latest.duration_since(earliest) >= Duration::from_millis(50)
     }
 
     fn reset_originals(&mut self) {
@@ -3176,7 +3193,9 @@ impl Playback {
             } else {
                 0
             };
-            if !REQUIRE_SLACK || self.hold_recovery.can_reduce(self.applied_extra, frame_duration(advance)) {
+            if !REQUIRE_SLACK
+                || self.hold_recovery.can_reduce(self.applied_extra, frame_duration(advance))
+            {
                 self.target_extra = ordinary;
                 self.measured_hold.target = measured;
                 self.decay_at = now + FEEDBACK_INTERVAL;
