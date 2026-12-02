@@ -353,7 +353,8 @@ internal data class BridgeSnapshot(
     )
 
     val canStartApprovedCapture: Boolean
-        get() = phase == Phase.CONNECTED && !recovering && !routePending && plan != null && plan.source == null
+        get() = phase == Phase.CONNECTED && !recovering && !routePending &&
+            stats?.receiveOnly != true && plan != null && plan.source == null
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending
     val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: if (playbackOpening) plan?.copy(receive = true) else plan
 
@@ -366,7 +367,7 @@ internal data class BridgeSnapshot(
 
     val sendLatencyRoute: Any?
         get() = appliedLatencyRoutes?.send?.takeIf {
-            hasConnectedStats && plan?.source != null && controlsPlan?.source == plan.source && it === sampledLatencyRoutes?.send
+            hasConnectedStats && stats?.receiveOnly != true && plan?.source != null && controlsPlan?.source == plan.source && it === sampledLatencyRoutes?.send
         }
 
     val running: Boolean

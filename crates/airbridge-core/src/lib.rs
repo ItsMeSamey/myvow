@@ -13,6 +13,8 @@ mod feedback_receipt;
 mod feedback_wire;
 mod evidence_time;
 mod return_probe;
+mod playback_owner;
+pub use playback_owner::PlaybackOwner;
 mod rtt_evidence;
 use evidence_time::{Stamp as AgeStamp, Time as EvidenceTime};
 #[cfg(feature = "audio-latency")]
@@ -280,6 +282,9 @@ pub struct Stats {
     /// Current media binding is retained while its authenticated return path is unconfirmed.
     #[cfg_attr(feature = "serde", serde(default))]
     pub return_unconfirmed: bool,
+    /// A live output owns the retained binding while outgoing audio and route starts are paused.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub receive_only: bool,
     pub sent_packets: u64,
     pub received_packets: u64,
     pub sent_signal_packets: u64,
@@ -470,6 +475,7 @@ struct Shared {
     playback_gain: playback_gain::PlaybackGain,
     playback_floor: AtomicUsize,
     playback_publication: Mutex<()>,
+    playback_owner: playback_owner::State,
     capture_writing: Mutex<CaptureWriteState>,
     capture_reader: Mutex<CaptureReader>,
     capture_source: AtomicU64,
@@ -841,6 +847,7 @@ impl Session {
             playback_gain: playback_gain::PlaybackGain::new(),
             playback_floor: AtomicUsize::new(0),
             playback_publication: Mutex::new(()),
+            playback_owner: playback_owner::State::default(),
             capture_writing: Mutex::new(CaptureWriteState::default()),
             capture_reader: Mutex::new(CaptureReader::default()),
             capture_source: AtomicU64::new(0),
@@ -912,6 +919,26 @@ impl Session {
     /// Opt a selected, offer-scoped session into bounded same-socket recovery.
     pub fn enable_same_socket_continuation(&self) {
         self.inner.return_path.enable();
+    }
+
+    /// Prepare an owner for a selected native output. Activate only after that device starts.
+    /// Dropping or revoking the owner permanently invalidates that output instance.
+    pub fn prepare_playback_owner(&self) -> Option<PlaybackOwner> {
+        if self.inner.return_path.enabled() {
+            PlaybackOwner::prepare(&self.inner)
+        } else {
+            None
+        }
+    }
+
+    /// The incumbent output is still receiving, but ordinary bidirectional authority is paused.
+    pub fn is_receive_only(&self) -> bool {
+        self.inner.retained_playback_live()
+    }
+
+    /// Whether a retained receiver has no outgoing audio authorization.
+    pub fn is_outgoing_paused(&self) -> bool {
+        self.inner.playback_owner.retained()
     }
 
     /// Fence the outgoing source before a platform stop or replacement can block.
@@ -1744,7 +1771,9 @@ impl Session {
             }
             return None;
         };
-        if !s.connected.load(Ordering::Acquire) {
+        let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let retained = s.playback_owner.retained_id();
+        if !s.playback_live() {
             s.invalidate_standby();
             s.playout.stop_device_buffer();
             s.playback.break_demand_continuity();
@@ -1772,6 +1801,18 @@ impl Session {
         let delivered = s
             .playout
             .render_with_support::<TRACE>(&s.playback, samples, s.playout_target_frames(), support);
+        // An owner may be revoked while the callback is rendering.
+        let current = s.playback_owner.retained_id();
+        if (retained != 0 && (retained != current
+            || binding != s.audio_evidence.link_generation.load(Ordering::Acquire)))
+            || (current != 0 && !s.retained_playback_live())
+        {
+            s.playback.end_demand_callback();
+            samples.fill(0);
+            let result = finish(playout::Rendered::default(), false);
+            s.finish_standby_read();
+            return Some(result);
+        }
         // Claim under CallbackGuard before native submission. Silent/partial
         // source counts, even if the eventual device write fails.
         if rendering && delivered.samples != 0 {
@@ -1940,16 +1981,20 @@ impl Session {
             |value: &AtomicU64| quality::read_report(now_ms, value.load(Ordering::Relaxed));
         let peer_report = s.peer_quality_report.load(Ordering::Relaxed);
         let peer_error_permille = evidence_time::peer_report(evidence_time::age_now(), peer_report);
-        let (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding, return_unconfirmed, rtt) = {
+        let (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding, return_unconfirmed, receive_only, rtt) = {
             let address = s.peer.lock().unwrap();
-            let (peer, remote_disconnected, transition_ages) =
+            let (mut peer, remote_disconnected, transition_ages) =
                 address.status(s.remote_disconnected.load(Ordering::Acquire));
+            let receive_only = s.retained_playback_live();
+            if s.playback_owner.retained() && !receive_only {
+                peer = None;
+            }
             let tx_audio_encoding = s
                 .sent_encoding
                 .lock()
                 .unwrap()
                 .filter(|encoding| {
-                    peer.is_some()
+                    peer.is_some() && !s.playback_owner.retained()
                         && !s.stopped.load(Ordering::Acquire)
                         && encoding.generation
                             == s.audio_evidence.link_generation.load(Ordering::Acquire)
@@ -1966,13 +2011,14 @@ impl Session {
                         && received.elapsed() < RX_ENCODING_MAX_AGE
                 })
                 .map(|(encoding, _)| encoding);
-            (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding, s.return_path.unconfirmed(), s.rtt_micros.load(Ordering::Relaxed))
+            (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding, s.return_path.unconfirmed(), receive_only, s.rtt_micros.load(Ordering::Relaxed))
         };
         let peer_error_permille = peer_error_permille.filter(|_| !return_unconfirmed);
         Stats {
             peer,
             remote_disconnected,
             return_unconfirmed,
+            receive_only,
             transition_ages,
             sent_packets,
             received_packets,
@@ -2177,6 +2223,17 @@ impl Shared {
         self.enqueue_playback_with(self.playout.recovery_epoch(), pcm, 0, |_, _| {})
     }
 
+    fn retained_playback_live(&self) -> bool {
+        self.playback_owner.retained() && !self.stopped.load(Ordering::Acquire)
+            && self.playback_owner.retained_live(
+                self.playout.recovery_epoch(), self.start, return_probe::deadline_now(),
+            )
+    }
+
+    fn playback_live(&self) -> bool {
+        self.connected.load(Ordering::Acquire) || self.retained_playback_live()
+    }
+
     fn playout_target_frames(&self) -> usize {
         playout::priority_target_frames(self.preferences.policy().protection.strength())
     }
@@ -2261,7 +2318,9 @@ impl Shared {
         // Only the receiver and route control take this lock. A reset either includes
         // this write in its discard floor or makes the producer's epoch stale.
         let _publication = self.playback_publication.lock().unwrap();
-        if route_epoch != self.playout.recovery_epoch() {
+        if route_epoch != self.playout.recovery_epoch()
+            || (self.playback_owner.retained() && !self.playback_live())
+        {
             return 0;
         }
         let inserted = self.playback.push_with(pcm, publish);
@@ -2300,8 +2359,10 @@ impl Shared {
         let retry_until_us = peer
             .pending_retry_until_us
             .max(peer.same_socket_retry_until_us);
+        let binding_live = peer.current.is_some()
+            && (!self.playback_owner.retained() || self.retained_playback_live());
         let keep = !self.stopped.load(Ordering::Acquire)
-            && (peer.current.is_some() || self.elapsed_micros() < retry_until_us);
+            && (binding_live || self.elapsed_micros() < retry_until_us);
         if self.remote_disconnected.load(Ordering::Acquire) {
             SoftTimeoutState::RemoteDisconnected
         } else if keep {
@@ -2348,6 +2409,7 @@ impl Shared {
         #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
         let _shortfall_change = self.output_shortfall_fence.change();
         let mut wake_routes = false;
+        let reset_after_publication;
         {
             let mut address = self.peer.lock().unwrap();
             if (peer.is_some() && (address.retired_unbound || (self.return_path.enabled()
@@ -2438,6 +2500,14 @@ impl Shared {
             self.peer_quality_report.store(0, Ordering::Relaxed);
             address.bind(peer, ages);
             drop(writer);
+            reset_after_publication = !self.playback_owner.retained();
+            if !reset_after_publication {
+                // Fence the old device before the new ordinary binding can
+                // read from the same physical output queue.
+                self.playback_owner.clear_retained();
+                self.reset_playback();
+                self.routes.set_starts_paused(false);
+            }
             self.return_path.clear();
             self.connected.store(peer.is_some(), Ordering::Release);
             // New PCM can now be queued. Its generation cannot dequeue until
@@ -2445,7 +2515,9 @@ impl Shared {
             announce();
             self.bound_peer_present.store(peer.is_some(), Ordering::Release);
         }
-        self.reset_playback();
+        if reset_after_publication {
+            self.reset_playback();
+        }
         self.rtt_observed_ms.store(0, Ordering::Release);
         self.rtt_micros.store(0, Ordering::Relaxed);
         self.wake_sender();
@@ -2482,7 +2554,9 @@ impl Shared {
         if self.return_path.recovering(generation) {
             let allowed = || {
                 !self.stopped.load(Ordering::Acquire)
-                    && self.return_path.recovery_live(generation, return_probe::now())
+                    && generation == self.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && (self.retained_playback_live()
+                        || self.return_path.recovery_live(generation, return_probe::now()))
             };
             self.seal_repeat_if_current(kind, payload, Some(&allowed), |packet| {
                 #[cfg(test)]
@@ -2676,6 +2750,12 @@ impl Shared {
     }
 
     fn send_feedback(&self, to: SocketAddr, binding: u64, metrics: [u8; 4]) {
+        if self.playback_owner.retained() {
+            if self.audio_evidence.link_generation.load(Ordering::Acquire) == binding {
+                self.send_link_control(to, Kind::AudioFeedback, &metrics);
+            }
+            return;
+        }
         let current_binding = || self.audio_evidence.link_generation.load(Ordering::Acquire) == binding;
         let binding_scope = |attempt| matches!(attempt, AudioAttempt::First) && current_binding();
         let submit = |timing: feedback_wire::Timing, scope: &dyn Fn(AudioAttempt) -> bool| {
@@ -2846,6 +2926,40 @@ fn transmit_with_clock_guarded(
 
         let mut capture_deadline = None;
         if let Some(peer) = peer {
+            if s.playback_owner.retained() {
+                let current = || {
+                    !s.stopped.load(Ordering::Acquire)
+                        && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                        && s.retained_playback_live()
+                };
+                let now = clock();
+                if now >= heartbeat {
+                    s.send_heartbeat(
+                        peer.addr, None, true,
+                        #[cfg(test)]
+                        virtual_wire_clock.then_some(now),
+                        current,
+                        |addr, kind, body| try_repeat(addr, kind, body, Some(&current)),
+                        generation,
+                    );
+                    // A verified handshake can restore the ordinary binding.
+                    if matches!(s.mode, Mode::Join(_)) {
+                        try_repeat(peer.addr, Kind::Hello, &[], Some(&current));
+                    }
+                    heartbeat = now + HEARTBEAT;
+                }
+                s.routes.transmit(peer.epoch, now, |kind, body| {
+                    try_repeat(peer.addr, kind, body, Some(&current))
+                });
+                s.media.transmit(peer.epoch, now, |kind, body| {
+                    try_repeat(peer.addr, kind, body, Some(&current))
+                });
+                let now = clock();
+                wait(heartbeat.saturating_duration_since(now)
+                    .min(s.routes.wait_time(now))
+                    .min(s.media.wait_time(now)));
+                continue;
+            }
             let mut now = clock();
             let recovering = s.return_path.recovering(generation);
             #[cfg(feature = "audio-latency")]
@@ -3241,6 +3355,7 @@ fn transmit_with_clock_guarded(
                     let allowed = |attempt| {
                         if !same_route() || s.stopped.load(Ordering::Acquire)
                             || recovering != s.return_path.recovering(generation)
+                            || s.playback_owner.retained()
                             || !s.return_path.permits_capture(
                                 s.return_scope(generation, input_source),
                                 || evidence_time(clock()),
@@ -3375,6 +3490,9 @@ fn transmit_with_clock_guarded(
             }
             let now = clock();
             let mut send_control = |kind, payload: &[u8]| {
+                if s.playback_owner.retained() {
+                    return false;
+                }
                 if recovering {
                     try_repeat(peer.addr, kind, payload, Some(&recovery_control))
                 } else {
@@ -3528,7 +3646,9 @@ struct Receiver {
 impl Receiver {
     fn connect(&mut self, s: &Shared, peer: Peer, first_counter: u64, announce: impl FnOnce()) {
         let continuation = self.returns.episode.filter(|episode| episode.continuing);
-        let expected = continuation.map(|episode| (peer, episode.scope.generation));
+        let expected = continuation.map(|episode| (peer, episode.scope.generation))
+            .or_else(|| self.peer.filter(|_| self.returns.receive_only)
+                .map(|old| (old, self.returns.generation)));
         let previous_peer = s.last_confirmed_peer();
         let same_epoch = previous_peer.is_some_and(|previous| previous.epoch == peer.epoch);
         let mut generation = 0;
@@ -3567,6 +3687,10 @@ impl Receiver {
     }
 
     fn expiry_due(&self, now: Instant) -> bool {
+        if self.returns.receive_only {
+            return self.returns.native_original
+                .is_none_or(|native| now.saturating_duration_since(native.received.active) >= LINK_TIMEOUT);
+        }
         self.peer.is_some()
             && self
                 .returns
@@ -3608,7 +3732,11 @@ impl Receiver {
                 && !s.stopped.load(Ordering::Acquire)
                 && current_scope() == scope
         };
-        if let Some(mut episode) = self.returns.episode {
+        if self.returns.receive_only {
+            if s.retained_playback_live() && self.current_native_output(s, now).is_some() {
+                return;
+            }
+        } else if let Some(mut episode) = self.returns.episode {
             if episode.scope != scope && !episode.expired(now) {
                 // Replacing a capture route fences outgoing evidence. It changes
                 // neither the original grace cutoff nor an earned receive deadline.
@@ -3718,6 +3846,31 @@ impl Receiver {
                 }
             }
         }
+        if self.returns.episode.is_some_and(|episode| episode.continuing) {
+            let Some(address) = s.try_peer_address() else { return; };
+            let committed = commit();
+            if live(&address) {
+                if let Some(native) = self.current_native_output(s, committed).filter(|native| {
+                    self.returns.episode.is_some_and(|episode| {
+                        episode.expired(committed) && native.received.active > episode.original_entry.active
+                            && native.received.age.zip(episode.original_entry.age)
+                                .is_some_and(|(received, entered)| received > entered)
+                    })
+                }) {
+                    // The outgoing grant's original clock already expired.
+                    // Publish RX first so a callback cannot see a false gap.
+                    s.playback_owner.retain(native, s.start);
+                    s.connected.store(false, Ordering::Release);
+                    s.routes.set_starts_paused(true);
+                    s.discard_unconfirmed_capture();
+                    self.returns.episode = None;
+                    self.returns.receive_only = true;
+                    drop(address);
+                    s.wake_sender();
+                    return;
+                }
+            }
+        }
         let ages = s.transition_at(&self.activity, now.active);
         if !s.publish_peer_if(Some((peer, scope.generation)), None, ages, None, || {}) {
             // A different binding already won the peer lock.
@@ -3741,6 +3894,16 @@ impl Receiver {
         });
         self.opus.reset(now.active);
         s.audio_evidence.reset_receive_stages();
+    }
+
+    fn current_native_output(
+        &self, s: &Shared, now: EvidenceTime,
+    ) -> Option<playback_owner::NativeOriginal> {
+        self.returns.native_original.filter(|native| {
+            s.playback_owner.active() == Some(native.owner)
+                && s.playout.recovery_epoch() == native.route
+                && native.fresh(now)
+        })
     }
 
     // True permits another bounded read past an ordinary duplicate on this
@@ -3926,6 +4089,7 @@ impl Receiver {
         payload: &[u8],
         tag: Option<codec::AudioTag>,
         repeat: bool,
+        ingress: EvidenceTime,
         #[cfg(test)] received_at: Option<Instant>,
     ) {
         if repeat && codec::is_opus_record(payload)
@@ -3940,13 +4104,13 @@ impl Receiver {
         let now = return_probe::control_now();
         let mut arrival =
             self.opus
-                .ingest_record(payload, now, tag, repeat, Some(s.playback_capacity().1));
+                .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
         if arrival == codec::Arrival::SettleBeforeRestart {
             // Retire the old, already-published interval before an intake can
             // reset predictive state. Re-evaluate the same authenticated packet
             // against the resulting source cursor.
             self.schedule_opus_with_budget(s, now, 1);
-            arrival = self.opus.ingest_record(payload, now, tag, repeat, Some(s.playback_capacity().1));
+            arrival = self.opus.ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
             debug_assert_ne!(arrival, codec::Arrival::SettleBeforeRestart);
         }
         match arrival {
@@ -4010,6 +4174,7 @@ impl Receiver {
             return false;
         };
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let owner = s.playback_owner.active();
         self.sync_playback_policy(s);
         let opus = &mut self.opus;
         #[cfg(feature = "receive-burst-diagnostics")]
@@ -4140,6 +4305,24 @@ impl Receiver {
         #[cfg(feature = "receive-burst-diagnostics")]
         opus.finish_burst_poll(&s.receive_burst, now, gap_before);
         let evidence = opus.take_decode_evidence();
+        if let (Some(owner), Some((route, received))) = (owner, evidence.playback_original) {
+            if s.playback_owner.active() == Some(owner)
+                && self.returns.generation == binding
+                && route == s.playout.recovery_epoch()
+                && binding == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                && self.returns.native_original.is_none_or(|prior| prior.owner != owner
+                    || prior.route != route || (received.active > prior.received.active
+                        && received.age >= prior.received.age))
+            {
+                let native = playback_owner::NativeOriginal { owner, route, received };
+                if native.fresh(return_probe::now()) {
+                    self.returns.native_original = Some(native);
+                    if self.returns.receive_only {
+                        s.playback_owner.refresh(native, s.start);
+                    }
+                }
+            }
+        }
         match evidence.received_encoding {
             codec::ReceivedEncodingUpdate::Unchanged => {}
             codec::ReceivedEncodingUpdate::Reset => *s.received_encoding.lock().unwrap() = None,
@@ -4219,7 +4402,8 @@ impl Receiver {
             p.peer == peer && p.issued.elapsed() < CHALLENGE_TIMEOUT && p.challenge == frame.payload
         }) {
             let challenge = self.pending.take().unwrap().challenge;
-            let recovering = self.returns.episode.is_some_and(|episode| episode.continuing);
+            let recovering = self.returns.receive_only
+                || self.returns.episode.is_some_and(|episode| episode.continuing);
             self.connect(s, peer, frame.nonce_sequence, || send_established(s, peer, challenge, recovering));
         }
     }
@@ -4276,7 +4460,7 @@ impl Receiver {
         } else {
             EvidenceTime { active: Instant::now(), ..feedback_ingress }
         };
-        if self.returns.poll_before_drain(handled_at) {
+        if self.returns.receive_only || self.returns.poll_before_drain(handled_at) {
             self.return_tick(s, handled_at);
         }
         if let Some(bound) = self.peer {
@@ -4290,7 +4474,7 @@ impl Receiver {
             }
             self.latest_bound_counter = self.latest_bound_counter.max(frame.nonce_sequence);
             // Renewed Hello and unverified Confirm traffic cannot extend an old link.
-            if !matches!(
+            if !self.returns.receive_only && !matches!(
                 frame.kind,
                 Kind::Hello | Kind::Challenge | Kind::Confirm | Kind::Established
             ) {
@@ -4331,12 +4515,13 @@ impl Receiver {
                             next.audio,
                             next.tag,
                             frame.kind == Kind::AfterSilenceRepeat,
+                            feedback_ingress,
                             #[cfg(test)] received_at,
                         );
                     }
                 }
                 Kind::Lc3Audio | Kind::Lc3Repeat => {
-                    self.receive_lc3(s, frame.payload, None, frame.kind == Kind::Lc3Repeat, #[cfg(test)] received_at);
+                    self.receive_lc3(s, frame.payload, None, frame.kind == Kind::Lc3Repeat, feedback_ingress, #[cfg(test)] received_at);
                 }
                 #[cfg(feature = "audio-latency")]
                 Kind::TaggedLc3 | Kind::TaggedLc3Repeat => {
@@ -4346,6 +4531,7 @@ impl Receiver {
                         audio,
                         latency::AudioTag::decode(mark),
                         frame.kind == Kind::TaggedLc3Repeat,
+                        feedback_ingress,
                         #[cfg(test)] received_at,
                     );
                 }
@@ -4411,7 +4597,7 @@ impl Receiver {
                         self.receive_silence(s, span, now);
                     }
                 }
-                Kind::Pong => {
+                Kind::Pong if !self.returns.receive_only => {
                     let received_us = s.elapsed_micros();
                     #[cfg(test)]
                     let received_us = received_at.map_or(received_us, |at| at.saturating_duration_since(s.start).as_micros() as u64);
@@ -4449,7 +4635,7 @@ impl Receiver {
                     self.confirm_joiner(s, peer, frame);
                 }
                 Kind::Challenge | Kind::Established
-                    if self.returns.episode.is_some_and(|episode| episode.continuing) =>
+                    if self.returns.receive_only || self.returns.episode.is_some_and(|episode| episode.continuing) =>
                 {
                     self.join_handshake(s, peer, frame);
                 }
@@ -4616,9 +4802,11 @@ fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
     let mut previous_active = None;
     while !s.stopped.load(Ordering::Acquire) {
         let started = Instant::now();
-        if receiver.returns.episode.is_some() {
+        if receiver.returns.receive_only || receiver.returns.episode.is_some() {
             let now = return_probe::now();
-            if receiver.returns.poll_before_drain(now) { receiver.return_tick(s,now); }
+            if receiver.returns.receive_only || receiver.returns.poll_before_drain(now) {
+                receiver.return_tick(s, now);
+            }
         }
         receiver.activity.step(started);
         s.audio_evidence

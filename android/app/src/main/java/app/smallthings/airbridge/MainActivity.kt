@@ -770,6 +770,7 @@ class MainActivity : ComponentActivity() {
     private fun changeSend(deviceId: String, enabled: Boolean) {
         val state = BridgeRuntime.snapshot
         if (!ownsForeground || !audioControlsEnabled(deviceId, state)) return
+        if (enabled && state.stats?.receiveOnly == true && activePlan(deviceId, state) != null) return
         val preference = peerAudio.read(deviceId)
         val plan = activePlan(deviceId, state)
         if (plan == null) {
@@ -789,6 +790,7 @@ class MainActivity : ComponentActivity() {
         request: AudioRouteRequest? = null,
         stopCurrentSource: Boolean = false,
     ) {
+        if (BridgeRuntime.snapshot.stats?.receiveOnly == true) return
         val owner = BridgeRuntime.changeRoute ?: return
         val consent = Consent(
             source, owner, deviceId, request,
@@ -846,6 +848,7 @@ class MainActivity : ComponentActivity() {
         val owner = consent.routeOwner
         val routeDeviceId = consent.routeDeviceId
         if (owner != null && (owner !== BridgeRuntime.changeRoute ||
+                BridgeRuntime.snapshot.stats?.receiveOnly == true ||
                 routeDeviceId == null || routeDeviceId != BridgeRuntime.desiredLink?.device?.id ||
                 !BridgeRuntime.snapshot.ownsCaptureConsent(
                     consent.routeSession, consent.routeRevision,

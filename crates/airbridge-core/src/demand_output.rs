@@ -6,7 +6,7 @@ use std::time::Instant;
 
 impl codec::DemandOutput for Shared {
     fn active_debt_route(&self) -> Option<u64> {
-        if self.stopped.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) || !self.playback_live() {
             return None;
         }
         self.playout.active_debt_route()
@@ -32,7 +32,7 @@ impl codec::DemandOutput for Shared {
             }
         }
         if eligible != Some(route) || route != receipt.route || deadline > expires
-            || self.stopped.load(Ordering::Acquire) || !self.connected.load(Ordering::Acquire)
+            || self.stopped.load(Ordering::Acquire) || !self.playback_live()
         {
             return None;
         }
@@ -58,7 +58,7 @@ impl codec::DemandOutput for Shared {
     fn promote(&self, route: u64, start: usize, state: codec::OutputState, recovery: usize) -> bool {
         let _publication = self.playback_publication.lock().unwrap();
         if !self.playout.accepts_demand_publication(route) || self.stopped.load(Ordering::Acquire)
-            || !self.connected.load(Ordering::Acquire)
+            || !self.playback_live()
         {
             return false;
         }

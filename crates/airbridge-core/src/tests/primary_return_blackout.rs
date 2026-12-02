@@ -1149,3 +1149,165 @@ fn fresh_terminal_media_acks_keep_the_old_binding_and_spent_warning_through_prob
         .iter()
         .any(|&(at, same, ..)| at == final_idle && !same));
 }
+
+#[test]
+fn receive_only_services_peer_watchdog_and_current_player_control_without_sending_pcm() {
+    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    let key = PairingKey::generate().unwrap();
+    let sink = Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap();
+    sink.shutdown();
+    let source = Session::start(Config { bind, mode: Mode::Join(sink.local_addr()), key }).unwrap();
+    source.shutdown();
+    let s = &sink.inner;
+    let r = &source.inner;
+    HOOKS.with(|slot| {
+        assert!(slot.borrow_mut().replace(Hooks {
+            endpoints: vec![s.clone(), r.clone()],
+            ..Hooks::default()
+        }).is_none());
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOOKS.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    let _reset = Reset;
+    let origin = Instant::now();
+    let instant = |ms| origin + Duration::from_millis(ms);
+    let stamp = |ms| EvidenceTime::model(instant(ms));
+    let relay = |receiver: &mut Receiver, target: &Shared, from, mut bytes: Vec<u8>, tick| {
+        let frame = target.wire.open(&mut bytes).unwrap();
+        let at = instant(tick);
+        at_time(at, || receiver.handle_received(target, from, frame, EvidenceTime::model(at), Some(at)));
+    };
+    let mut inbound = bound(&source, &sink, origin);
+    let mut remote = bound(&sink, &source, origin);
+    let rx_generation = inbound.returns.generation;
+    let remote_generation = remote.returns.generation;
+    sink.enable_same_socket_continuation();
+    let output_owner = sink.prepare_playback_owner().unwrap();
+    output_owner.activate();
+    at_time(origin, || {
+        source.publish_media(vec![player()]).unwrap();
+    });
+    for tick in 0..=4 {
+        let mut outgoing = None;
+        r.media.transmit(s.wire.epoch, instant(tick * 35), |kind, body| {
+            outgoing = Some(seal(r, kind, body));
+            true
+        });
+        if let Some(packet) = outgoing {
+            relay(&mut inbound, s, source.local_addr(), packet, 0);
+        }
+    }
+    assert!(sink.remote_media().players.iter().any(|item| item.id == 9));
+
+    let scope = s.return_scope(rx_generation, s.capture_source.load(Ordering::Acquire));
+    for (term, check) in [(2_999, 3_000), (4_049, 4_050)] {
+        s.return_path.primary(scope, stamp(term));
+        inbound.return_tick_with(s, stamp(check), || stamp(check));
+    }
+    assert!(s.return_path.recovering(rx_generation));
+    let mut codec = codec::PrimaryEncoder::new().unwrap();
+    let plan = codec::PrimaryEncoding::new(64_000, 1);
+    let mut sequence = 0;
+    let mut native_audio = |inbound: &mut Receiver, tick| {
+        let mut encoded = [0; codec::MAX_PACKET];
+        let len = codec.encode(&capture(tick), plan, &mut encoded).unwrap();
+        let header = codec::typed_header(sequence, true, 1, plan.format, false);
+        sequence += 1;
+        let packet = seal(r, Kind::Lc3Audio, &[&header[..], &encoded[..len]].concat());
+        relay(inbound, s, source.local_addr(), packet, tick);
+        at_time(instant(tick), || {
+            inbound.schedule_opus(s, instant(tick));
+            sink.pull_playback(&mut [0; 240 * CHANNELS]);
+        });
+    };
+    for tick in (7_100..7_350).step_by(10) {
+        native_audio(&mut inbound, tick);
+    }
+    relay(&mut remote, r, sink.local_addr(),
+        seal(s, Kind::Ping, &7310u64.to_le_bytes()), 7_310);
+    let last_before = remote.last_seen;
+    let route = s.playout.recovery_epoch();
+    let first_counter = inbound.first_counter;
+    let native_before = s.audio_evidence.original_frames.load(Ordering::Acquire);
+    let rendered_before = s.audio_evidence.render_pcm_frames.load(Ordering::Acquire);
+    inbound.return_tick_with(s, stamp(7_350), || stamp(7_350));
+    assert!(at_time(instant(7_350), || sink.stats().receive_only));
+    at_time(instant(7_350), || sink.request_media_action(9, MediaAction::Pause)).unwrap();
+
+    let now = Cell::new(7_350);
+    let sends = RefCell::new(Vec::new());
+    let put = |_: SocketAddr, kind, body: &[u8]| {
+        sends.borrow_mut().push((kind, seal(s, kind, body)));
+        true
+    };
+    let mut ping_count = 0;
+    let mut replies = 0;
+    let mut acted = 0;
+    transmit_with_clock(s, codec::PrimaryEncoder::new().unwrap(),
+        |addr, kind, body, allowed| allowed.is_none_or(|guard| guard(AudioAttempt::First)) &&
+            put(addr, kind, body),
+        put,
+        || instant(now.get()),
+        |_| {
+            let tick = now.get();
+            let sent = std::mem::take(&mut *sends.borrow_mut());
+            for (kind, packet) in sent {
+                assert!(!matches!(kind, Kind::Lc3Audio | Kind::Lc3Repeat
+                    | Kind::AfterSilence | Kind::AfterSilenceRepeat | Kind::SilenceSpan));
+                ping_count += usize::from(kind == Kind::Ping);
+                relay(&mut remote, r, sink.local_addr(), packet, tick);
+            }
+            if (tick - 7_350) % 350 == 0 {
+                relay(&mut inbound, s, source.local_addr(),
+                    seal(r, Kind::Ping, &tick.to_le_bytes()), tick);
+            }
+            native_audio(&mut inbound, tick);
+            let handoffs = HOOKS.with(|slot| {
+                std::mem::take(&mut slot.borrow_mut().as_mut().unwrap().sent)
+            });
+            for (index, kind, bytes) in handoffs {
+                if index == 0 {
+                    replies += usize::from(kind == Kind::Pong);
+                    relay(&mut remote, r, sink.local_addr(), bytes, tick);
+                }
+            }
+            at_time(instant(tick), || {
+                for request in source.take_media_controls() {
+                    assert_eq!(request.action, MediaAction::Pause);
+                    acted += 1;
+                    source.complete_media_control(request.request_id, MediaControlResult::Applied);
+                }
+                remote.return_tick_with(r, stamp(tick), || stamp(tick));
+                inbound.return_tick_with(s, stamp(tick), || stamp(tick));
+                assert!(sink.stats().receive_only && !sink.has_authenticated_peer());
+            });
+            r.media.transmit(s.wire.epoch, instant(tick), |kind, body| {
+                if kind == Kind::MediaAck {
+                    relay(&mut inbound, s, source.local_addr(), seal(r, kind, body), tick);
+                }
+                true
+            });
+            assert_eq!(remote.returns.generation, remote_generation);
+            assert_eq!(inbound.returns.generation, rx_generation);
+            assert_eq!(inbound.first_counter, first_counter);
+            if tick >= 11_350 {
+                s.stopped.store(true, Ordering::Release);
+            }
+            now.set(tick + 10);
+        },
+        true,
+    );
+    assert!(instant(now.get()).saturating_duration_since(last_before) > LINK_TIMEOUT);
+    assert!(ping_count >= 10 && replies >= 10);
+    assert_eq!(acted, 1);
+    assert_eq!(sink.media_action_status(), MediaActionStatus::Applied);
+    assert!(s.audio_evidence.render_pcm_frames.load(Ordering::Acquire) > rendered_before + 48_000);
+    assert_eq!(s.playout.recovery_epoch(), route);
+    assert!(s.audio_evidence.original_frames.load(Ordering::Acquire) > native_before + 48_000);
+}

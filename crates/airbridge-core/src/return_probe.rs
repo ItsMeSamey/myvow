@@ -40,6 +40,19 @@ pub(super) fn now() -> EvidenceTime {
     EvidenceTime::capture()
 }
 
+// Checking already-witnessed absolute cutoffs needs no receipt bracket.
+pub(super) fn deadline_now() -> EvidenceTime {
+    #[cfg(test)]
+    if let Some(at) = crate::tests::primary_return_blackout::control_time() {
+        return EvidenceTime::model(at);
+    }
+    EvidenceTime {
+        active: Instant::now(),
+        age: super::evidence_time::age_now(),
+        uncertainty: Duration::MAX,
+    }
+}
+
 const FINAL: Duration = LINK_TIMEOUT.saturating_add(HEARTBEAT.saturating_mul(3));
 pub(super) const SAME_SOCKET_RETRY: Duration = LINK_TIMEOUT.saturating_add(HELLO_RETRY.saturating_mul(2));
 const RECOVERY_END: Duration = FINAL.saturating_add(SAME_SOCKET_RETRY);
@@ -234,6 +247,8 @@ pub(super) struct State {
     pub generation: u64,
     pub last: Option<EvidenceTime>,
     pub episode: Option<Episode>,
+    pub native_original: Option<crate::playback_owner::NativeOriginal>,
+    pub receive_only: bool,
 }
 impl State {
     // A replay-admitted current-peer datagram owns the ordinary receive timer.

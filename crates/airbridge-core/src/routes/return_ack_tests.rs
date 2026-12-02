@@ -485,3 +485,228 @@ fn local_capture_revocation_and_authenticated_goodbye_fence_the_incumbent() {
         }
     }
 }
+
+fn feed_current_audio(
+    session: &Session,
+    remote: &Wire,
+    rx: &mut Receiver,
+    peer: Peer,
+    base: Instant,
+    first_ms: u64,
+    ingress_lag_ms: u64,
+    sequence: std::ops::Range<u64>,
+    encoder: &mut codec::PrimaryEncoder,
+) -> Vec<u8> {
+    let mut latest = Vec::new();
+    let encoding = codec::PrimaryEncoding::new(64_000, 1);
+    for (index, sequence) in sequence.enumerate() {
+        let at = EvidenceTime::model(base + Duration::from_millis(first_ms + index as u64 * 10));
+        let pcm = [2200; codec::FRAME_SAMPLES];
+        let mut bytes = [0; codec::MAX_PACKET];
+        let size = encoder.encode(&pcm, encoding, &mut bytes).unwrap();
+        let header = codec::typed_header(sequence, true, 1, encoding.format, false);
+        latest = seal(remote, Kind::Lc3Audio, &[&header[..], &bytes[..size]].concat());
+        with_control_clock(at.active, || {
+            let s = &session.inner;
+            let mut bytes = latest.clone();
+            let frame = s.wire.open(&mut bytes).unwrap();
+            let ingress = EvidenceTime::model(at.active - Duration::from_millis(ingress_lag_ms));
+            rx.handle_received(s, peer.addr, frame, ingress, Some(at.active));
+            rx.schedule_opus(s, at.active);
+        });
+        let mut output = [0; 240 * CHANNELS];
+        session.pull_playback(&mut output);
+    }
+    latest
+}
+
+#[test]
+fn current_native_output_keeps_receiving_after_outgoing_grant_expires() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    let scope = continue_on_socket(&mut rx, &session, base, true);
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    let mut encoder = codec::PrimaryEncoder::new().unwrap();
+    let duplicate = feed_current_audio(&session, &remote, &mut rx, peer, base, 7110, 0, 0..23, &mut encoder);
+    assert!(rx.returns.native_original.is_some());
+    let route = s.playout.recovery_epoch();
+    let floor = s.playback_floor.load(Ordering::Acquire);
+    let first_counter = rx.first_counter;
+    let media_scope = session.remote_media_with_peer_revision().0.unwrap();
+    let pcm = [100; codec::FRAME_SAMPLES];
+    s.return_path.primary(scope, t(7349));
+    with_control_clock(t(7349).active, || assert_eq!(session.push_capture(&pcm), pcm.len()));
+    let before = s.audio_evidence.original_frames.load(Ordering::Acquire);
+    let mut output = [0; 240 * CHANNELS];
+    let write = s.playback.write_cursor();
+
+    rx.return_tick_with(s, t(7350), || t(7350));
+    let stats = session.stats();
+    assert!(stats.receive_only && stats.return_unconfirmed && stats.rtt_ms.is_none());
+    assert!(session.is_receive_only() && !session.has_authenticated_peer());
+    assert_eq!(session.try_soft_timeout_state(), Some(crate::SoftTimeoutState::Keep));
+    assert_eq!(stats.peer, Some(peer.addr));
+    assert_eq!(rx.first_counter, first_counter);
+    assert_eq!(rx.returns.generation, scope.generation);
+    assert_eq!(s.playout.recovery_epoch(), route);
+    assert_eq!(s.playback_floor.load(Ordering::Acquire), floor);
+    assert_eq!(s.playback.write_cursor(), write);
+    assert_eq!(session.remote_media_with_peer_revision().0, Some(media_scope));
+    assert_eq!(s.capture.read_position(), s.capture.write_position());
+    assert_eq!(session.push_capture(&pcm), 0);
+    assert!(session.request_audio_route(AudioRoute::Send, AudioRouteIntent::StartLive).is_err());
+
+    let last_native = rx.returns.native_original.unwrap().received.active;
+    with_control_clock(t(7351).active, || {
+        receive(&mut rx, s, peer, t(7351), duplicate);
+        receive(&mut rx, s, peer, t(7351), seal(&remote, Kind::AudioRouteRequest,
+            &packet(1, AudioRoute::Send, AudioRouteIntent::StartLive as u8)));
+    });
+    assert_eq!(rx.returns.native_original.unwrap().received.active, last_native);
+    assert!(session.take_audio_route_requests().is_empty());
+    feed_current_audio(&session, &remote, &mut rx, peer, base, 7360, 0, 23..33, &mut encoder);
+    assert!(rx.returns.native_original.unwrap().received.active > last_native);
+    assert!(s.audio_evidence.original_frames.load(Ordering::Acquire) > before);
+    assert!(session.pull_playback(&mut output) > 0);
+    assert!(output.iter().any(|sample| *sample != 0));
+    receive(&mut rx, s, peer, t(7452), seal(&remote, Kind::AudioRouteRequest,
+        &packet(2, AudioRoute::Send, AudioRouteIntent::StopLive as u8)));
+    let requests = session.take_audio_route_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].intent, AudioRouteIntent::StopLive);
+}
+
+#[test]
+fn absent_unstarted_revoked_replaced_or_stale_output_cannot_carry_the_receive_binding() {
+    for state in ["absent", "opening", "revoked", "replaced", "route", "stale", "delayed", "suspended"] {
+        let (session, remote, mut rx, peer, base) = bound();
+        assert!(session.prepare_playback_owner().is_none());
+        let s = &session.inner;
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        continue_on_socket(&mut rx, &session, base, false);
+        let owner = (state != "absent").then(|| session.prepare_playback_owner().unwrap());
+        if let Some(owner) = owner.as_ref().filter(|_| state != "opening") {
+            owner.activate();
+        }
+        let first_ms = if state == "stale" { 4160 } else { 7100 };
+        let ingress_lag = if state == "delayed" { 3_100 } else { 0 };
+        feed_current_audio(&session, &remote, &mut rx, peer, base, first_ms, ingress_lag, 0..23,
+            &mut codec::PrimaryEncoder::new().unwrap());
+        assert!(s.audio_evidence.original_frames.load(Ordering::Acquire) > 0);
+        assert_eq!(rx.returns.native_original.is_some(), !matches!(state, "absent" | "opening" | "delayed"));
+        if let Some(owner) = owner.as_ref().filter(|_| state == "revoked") {
+            owner.revoke();
+            owner.activate();
+        }
+        let successor = (state == "replaced").then(|| session.prepare_playback_owner().unwrap());
+        if let Some(successor) = &successor {
+            successor.activate();
+            owner.as_ref().unwrap().revoke();
+        }
+        if state == "route" {
+            session.reset_playback();
+        }
+        let boundary = if state == "suspended" {
+            t(7350).with_age(t(11000).age.unwrap())
+        } else {
+            t(7350)
+        };
+        rx.return_tick_with(s, boundary, || boundary);
+        assert!(!session.is_receive_only(), "{state}");
+        assert!(session.stats().peer.is_none(), "{state}");
+    }
+}
+
+#[test]
+fn retained_receive_owner_expires_and_goodbye_or_real_rebind_ends_its_custody() {
+    for outcome in ["revoke", "stale", "goodbye", "rebind"] {
+        let (session, remote, mut rx, peer, base) = bound();
+        let s = &session.inner;
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let scope = continue_on_socket(&mut rx, &session, base, false);
+        let owner = session.prepare_playback_owner().unwrap();
+        owner.activate();
+        feed_current_audio(&session, &remote, &mut rx, peer, base, 7100, 0, 0..23,
+            &mut codec::PrimaryEncoder::new().unwrap());
+        rx.return_tick_with(s, t(7350), || t(7350));
+        assert!(session.is_receive_only(), "{outcome}");
+        let route = s.playout.recovery_epoch();
+        let last = rx.returns.native_original.unwrap().received.active;
+        match outcome {
+            "revoke" => {
+                owner.revoke();
+                assert!(session.stats().peer.is_none());
+                assert!(session.is_outgoing_paused());
+                assert_eq!(session.pull_playback(&mut [8; 480 * CHANNELS]), 0);
+                rx.return_tick_with(s, t(7351), || t(7351));
+            }
+            "stale" => {
+                let later = EvidenceTime::model(last + crate::LINK_TIMEOUT);
+                receive(&mut rx, s, peer, later, seal(&remote, Kind::Ping, &0u64.to_le_bytes()));
+            }
+            "goodbye" => {
+                receive(&mut rx, s, peer, t(7351), seal(&remote, Kind::Goodbye, &[]));
+                assert!(session.stats().remote_disconnected);
+            }
+            "rebind" => {
+                with_control_clock(t(7351).active, || {
+                    receive(&mut rx, s, peer, t(7351), seal(&remote, Kind::Hello, &[]));
+                    let challenge = rx.pending.as_ref().unwrap().challenge;
+                    let first = receive(&mut rx, s, peer, t(7352), seal(&remote, Kind::Confirm, &challenge));
+                    assert_eq!(rx.first_counter, first);
+                });
+                assert_ne!(rx.returns.generation, scope.generation);
+                assert!(rx.returns.native_original.is_none());
+                assert!(session.has_authenticated_peer());
+            }
+            _ => unreachable!(),
+        }
+        assert!(!session.is_receive_only());
+        assert_ne!(s.playout.recovery_epoch(), route);
+        assert_eq!(session.stats().peer, (outcome == "rebind").then_some(peer.addr));
+    }
+}
+
+#[test]
+fn obsolete_retained_callback_silences_its_delivery_without_discarding_rebound_pcm() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    continue_on_socket(&mut rx, &session, base, false);
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    feed_current_audio(&session, &remote, &mut rx, peer, base, 7100, 0, 0..23,
+        &mut codec::PrimaryEncoder::new().unwrap());
+    rx.return_tick_with(s, t(7350), || t(7350));
+    assert!(session.is_receive_only());
+    // Rebind after the old callback starts reading source operands but before
+    // it returns the buffer. New PCM is already enqueued on the new floor.
+    let mut concurrent_floor = None;
+    let mut pcm = [0; 96 * CHANNELS];
+    let mut after = [0; 96 * CHANNELS];
+    let old = with_control_clock(t(7351).active, || {
+        session.consume_playback_supported::<true, _>(
+            &mut pcm,
+            true,
+            None,
+            |_, _, _, _| {
+                if concurrent_floor.is_none() {
+                    s.set_peer(Some(peer));
+                    let floor = s.playback_floor.load(Ordering::Acquire);
+                    assert_eq!(s.enqueue_playback(&[1700; 2 * codec::FRAME_SAMPLES]),
+                        2 * codec::FRAME_SAMPLES);
+                    concurrent_floor = Some(floor);
+                }
+            },
+            |rendered, _| rendered.samples,
+        )
+    });
+    let floor = concurrent_floor.expect("the actually rendered callback must race reset");
+    assert_eq!(old, Some(0));
+    assert!(pcm.iter().all(|&sample| sample == 0));
+    assert_eq!(s.playback.write_cursor().wrapping_sub(floor), 2 * codec::FRAME_SAMPLES);
+    assert!(session.pull_playback(&mut after) > 0);
+    assert!(after.iter().any(|&sample| sample != 0));
+}

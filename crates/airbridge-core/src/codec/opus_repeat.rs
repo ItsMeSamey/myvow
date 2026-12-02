@@ -108,6 +108,7 @@ impl Playback {
                 pcm,
             )
             .then_some(Block {
+                ingress: None,
                 signal: true,
                 delivery: Delivery::Repeat,
                 format: PrimaryFormat::Opus,

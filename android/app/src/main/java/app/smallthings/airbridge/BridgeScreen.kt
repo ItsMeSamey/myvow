@@ -1579,7 +1579,7 @@ internal class BridgeScreen(
         val routeStatus = if (opening) R.string.waiting_for_audio_output else R.string.peer_audio_change_pending
         peerRouteStatus.updateText(activity.getString(routeStatus))
         showHomePanel(peerRouteStatus, opening || (stats != null && lastState.peerRoutePending))
-        val sendRequest = lastState.remoteSendRequest.takeIf { stats != null }
+        val sendRequest = lastState.remoteSendRequest.takeIf { stats != null && !stats.receiveOnly }
         showHomePanel(remoteSendPanel, sendRequest != null)
         if (sendRequest != null) {
             val name = selected?.name.orEmpty()
@@ -1591,6 +1591,7 @@ internal class BridgeScreen(
         }
 
         val status = when {
+            stats?.receiveOnly == true -> "Receiving audio · Sending paused"
             reconnecting ->
                 "${selected?.name ?: discovery.reconnectingName.orEmpty()} · Reconnecting…"
             lastState.phase == Phase.STOPPING -> "Disconnecting…"

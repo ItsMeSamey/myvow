@@ -140,6 +140,7 @@ pub(crate) struct RouteState {
 struct RouteData {
     epoch: Option<[u8; 16]>,
     connected: bool,
+    starts_paused: bool,
     next_id: u64,
     routes: [RouteSlot; 2],
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -269,9 +270,28 @@ impl RouteState {
         pending
     }
 
+    pub(crate) fn set_starts_paused(&self, paused: bool) {
+        let mut data = self.data.lock().unwrap();
+        data.starts_paused = paused;
+        if paused {
+            for slot in &mut data.routes {
+                if let Some(request) = slot.inbound.as_mut()
+                    .filter(|request| request.request.intent.enabled())
+                {
+                    request.result = Some(AudioRouteResult::Rejected);
+                    request.ack_due = false;
+                }
+                if slot.outbound.as_ref().is_some_and(|request| request.intent.enabled()) {
+                    slot.outbound = None;
+                    slot.status = AudioRouteStatus::Disconnected;
+                }
+            }
+        }
+    }
+
     fn request(&self, route: AudioRoute, intent: AudioRouteIntent, now: Instant) -> io::Result<()> {
         let mut data = self.data.lock().unwrap();
-        if !data.connected {
+        if !data.connected || (data.starts_paused && intent.enabled()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "The VOW peer is not connected",
@@ -371,6 +391,9 @@ impl RouteState {
                 let Some(intent) = AudioRouteIntent::from_wire(*value) else {
                     return false;
                 };
+                if data.starts_paused && intent.enabled() {
+                    return false;
+                }
                 match data.ingest_request(id, route, intent, now) {
                     Incoming::New => (true, true),
                     Incoming::Duplicate => (true, false),

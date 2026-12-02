@@ -120,6 +120,7 @@ class BridgeService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var pendingCaptureRetry: Runnable? = null
     private var nativeMicrophone = false
+    private var transportCapturePaused = false
     private var captureGeneration = 0L
     private var connectionDeadline = 0L
     private var connectionHintAvailable = true
@@ -707,6 +708,8 @@ class BridgeService : Service() {
         val owner = activeLink?.takeIf { it === BridgeRuntime.desiredLink } ?: return
         val handle = nativeHandle
         if (!active || state.routePending || (state.phase != Phase.WAITING && state.phase != Phase.CONNECTED)) return
+        if (state.stats?.receiveOnly == true && change.intent.enabled &&
+            (change is RouteChange.Send || remote != null)) return
         val errorSource = if (change is RouteChange.Send) ClientErrorSource.SEND else ClientErrorSource.RECEIVE
         val selected = state.controlsPlan ?: plan
         val desired = selected.withRoute(change)
@@ -1793,7 +1796,7 @@ class BridgeService : Service() {
         false
     }
 
-    private fun captureRecoveryAllowed(): Boolean = active && !sendRoutePending &&
+    private fun captureRecoveryAllowed(): Boolean = active && !transportCapturePaused && !sendRoutePending &&
         workerSendRequest.pending?.let { !it.enabled && isCurrentRouteRequest(it) } != true
 
     private fun recoverNativeMicrophone(): Boolean {
@@ -1817,6 +1820,28 @@ class BridgeService : Service() {
         }
         closeCapture()
         return false
+    }
+
+    private fun syncCaptureTransport(handle: Long, stats: NativeStats) {
+        val source = workerPlan?.source
+        if (stats.receiveOnly) {
+            if (!transportCapturePaused) {
+                transportCapturePaused = true
+                closeCapture(retainProjection = source == AudioSource.PLAYBACK)
+            }
+            return
+        }
+        if (!transportCapturePaused || stats.peer == null) return
+        transportCapturePaused = false
+        if (source == null || sendRoutePending || !isCurrentSession(handle)) return
+        try {
+            requireCapturePermission(source)
+            openCapture(source, null, null)
+        } catch (_: Exception) {
+            captureEnded(captureGeneration, "Could not resume audio capture.")
+        } catch (_: LinkageError) {
+            captureEnded(captureGeneration, "Could not resume audio capture.")
+        }
     }
 
     private fun establishedSpeakerWaiting(handle: Long, stats: NativeStats, now: Long): Boolean? {
@@ -1864,12 +1889,13 @@ class BridgeService : Service() {
                 main.post { if (isCurrentSession(handle)) finishSession(disconnect = DisconnectOrigin.PEER) }
                 return
             }
-            if (stats.playbackFailed || stats.microphoneFailed) releaseFailedRoutes(stats)
+            syncCaptureTransport(handle, stats)
+            if (stats.playbackFailed || (stats.microphoneFailed && !stats.receiveOnly)) releaseFailedRoutes(stats)
             if (workerOpeningPlayback != null) refreshOpeningPlayback(handle)
             val showOpening = workerOpeningPlayback?.let { now - it.startedAt >= PLAYBACK_OPEN_NOTICE_MS } == true
             val showReopening = establishedSpeakerWaiting(handle, stats, now)
             if (stats.peer != null) {
-                if ((!hasConnected || transportLostAt != null) && workerPlan?.source != null) {
+                if (!stats.receiveOnly && (!hasConnected || transportLostAt != null) && workerPlan?.source != null) {
                     advertisePeerRoute(AudioRoute.RECEIVE, true, available = true)
                 }
                 hasConnected = true
@@ -1903,10 +1929,10 @@ class BridgeService : Service() {
                 val phase = if (stats.peer == null) Phase.WAITING else Phase.CONNECTED
                 val selected = activeLink?.takeIf { it === BridgeRuntime.desiredLink }
                 val current = mediaForTransport(BridgeRuntime.snapshot, phase, selected, handle, sampledMedia, lostAt)
-                if (phase == Phase.CONNECTED && selected?.agreed == true) {
+                if (phase == Phase.CONNECTED && !stats.receiveOnly && selected?.agreed == true) {
                     discovery?.let { connectionSelection.rememberAuthenticated(selected, it) }
                 }
-                if (selected?.observeTransport(now, phase == Phase.CONNECTED) == true) {
+                if (!stats.receiveOnly && selected?.observeTransport(now, phase == Phase.CONNECTED) == true) {
                     setClientError(selected, ClientErrorSource.LINK, null)
                     if (selected.plan.source != null && current.plan?.source == selected.plan.source) {
                         setClientError(selected, ClientErrorSource.SEND, null)
@@ -2449,6 +2475,7 @@ class BridgeService : Service() {
         workerOpeningPlayback = null
         workerPlaybackUnavailableAt = null
         workerPlan = null
+        transportCapturePaused = false
         if (nativeHandle != 0L) {
             try {
                 NativeBridge.stop(nativeHandle)

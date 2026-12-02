@@ -107,6 +107,7 @@ class NativeStats(
     val rxBitrateBps: Int = 0,
     val rxChannels: Int = 0,
     val peerSupportsCodecProfiles: Boolean = false,
+    val receiveOnly: Boolean = false,
 ) {
     internal val receiveLatency = AudioLatencyReading.fromNative(receiveObservation, LatencyDirection.RECEIVE)
     internal val sendLatency = AudioLatencyReading.fromNative(sendObservation, LatencyDirection.SEND)

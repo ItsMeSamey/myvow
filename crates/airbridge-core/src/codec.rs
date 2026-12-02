@@ -328,6 +328,7 @@ enum Delivery {
 }
 
 struct Block {
+    ingress: Option<crate::EvidenceTime>,
     delivery: Delivery,
     signal: bool,
     format: PrimaryFormat,
@@ -822,6 +823,7 @@ pub(crate) struct DecodeEvidence {
     #[cfg(test)]
     pub(crate) native_commits: Vec<(u64, Instant, Instant, Instant, u64, Option<usize>)>,
     pub(crate) received_encoding: ReceivedEncodingUpdate,
+    pub(crate) playback_original: Option<(u64, crate::EvidenceTime)>,
     pub(crate) upgraded_signal_packets: u64,
     pub(crate) standby_received_packets: u64,
     pub(crate) standby_received_signal_packets: u64,
@@ -1380,6 +1382,7 @@ impl Playback {
         self.ingest_record(body, now, tag, true, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn ingest_record(
         &mut self,
         body: &[u8],
@@ -1387,6 +1390,18 @@ impl Playback {
         tag: Option<AudioTag>,
         repeat: bool,
         capacity: Option<OutputCapacity>,
+    ) -> Arrival {
+        self.ingest_record_at(body, now, tag, repeat, capacity, None)
+    }
+
+    pub(crate) fn ingest_record_at(
+        &mut self,
+        body: &[u8],
+        now: Instant,
+        tag: Option<AudioTag>,
+        repeat: bool,
+        capacity: Option<OutputCapacity>,
+        ingress: Option<crate::EvidenceTime>,
     ) -> Arrival {
         let Some((header, bytes)) = body.split_at_checked(HEADER) else {
             return Arrival::Ignored;
@@ -1496,6 +1511,7 @@ impl Playback {
             let lifetime = age + crate::ACTIVE_RECEIVE_WAIT;
             let max_lifetime = FRAME_TIME * MAX_READY_SLOTS as u32;
             Block {
+                ingress,
                 signal,
                 delivery: if repeat {
                     Delivery::Repeat
@@ -2597,6 +2613,9 @@ impl Playback {
                 let b = &self.blocks[i];
                 b.slots == 1 && b.tag.is_none() && matches!(b.delivery, Delivery::Original)
             });
+            let direct_ingress = index
+                .filter(|&i| matches!(self.blocks[i].delivery, Delivery::Original))
+                .and_then(|i| self.blocks[i].ingress);
             let ordinary_missing = index.is_none()
                 && slots == 1
                 && staged.is_none()
@@ -3195,6 +3214,9 @@ impl Playback {
                     self.floor_participated = false;
                 }
                 if let Some(received) = native_receipt.filter(|_| timely_original) {
+                    if let Some(ingress) = direct_ingress.filter(|_| staged.is_none() && cue.is_none()) {
+                        self.decode_evidence.playback_original = Some((route, ingress));
+                    }
                     // A retained run can resume ordinary admission while its
                     // buffered-source flag stays set. Use this source's decision,
                     // including any early admission, as well as its real receipt.

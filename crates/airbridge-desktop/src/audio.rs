@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airbridge_core::{AudioRoute, CaptureTiming, Session, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{AudioRoute, CaptureTiming, PlaybackOwner, Session, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
 use libpulse_binding::{
     callbacks::ListResult,
     context::{
@@ -296,6 +296,8 @@ impl EndpointStatus {
 
 struct RouteControl {
     capture_revoked: bool,
+    playback_revoked: bool,
+    playback_owner: Option<std::sync::Weak<PlaybackOwner>>,
     route: Route,
     capture: EndpointStatus,
     playback: EndpointStatus,
@@ -306,6 +308,8 @@ impl RouteControl {
     fn new(route: Route) -> Self {
         Self {
             capture_revoked: false,
+            playback_revoked: false,
+            playback_owner: None,
             capture: EndpointStatus::pending(route.capture.as_ref()),
             playback: EndpointStatus::pending(route.playback.as_ref()),
             route,
@@ -384,10 +388,33 @@ impl Signals {
         }
     }
 
-    fn take_route(&self) -> (Route, bool) {
+    fn take_route(&self) -> (Route, bool, bool) {
         let mut control = self.control.lock().unwrap();
         self.route_changed.store(false, Release);
-        (control.route.clone(), std::mem::take(&mut control.capture_revoked))
+        (
+            control.route.clone(),
+            std::mem::take(&mut control.capture_revoked),
+            std::mem::take(&mut control.playback_revoked),
+        )
+    }
+
+    fn start_playback_owner(&self, session: &Session) -> Option<Arc<PlaybackOwner>> {
+        let mut control = self.control.lock().unwrap();
+        if self.stop.load(Acquire) || self.route_changed.load(Acquire)
+            || control.route.playback.is_none()
+        {
+            return None;
+        }
+        let owner = Arc::new(session.prepare_playback_owner()?);
+        owner.activate();
+        control.playback_owner = Some(Arc::downgrade(&owner));
+        Some(owner)
+    }
+
+    fn revoke_playback_owner(control: &mut RouteControl) {
+        if let Some(owner) = control.playback_owner.take().and_then(|owner| owner.upgrade()) {
+            owner.revoke();
+        }
     }
 
     fn publish(&self, capture: &Endpoint, playback: &Endpoint) {
@@ -539,6 +566,10 @@ impl Worker {
         if audio_endpoint(control.route.playback.as_ref())
             != audio_endpoint(route.playback.as_ref())
         {
+            if control.route.playback.is_some() {
+                control.playback_revoked = true;
+                Signals::revoke_playback_owner(&mut control);
+            }
             control.playback = EndpointStatus::pending(route.playback.as_ref());
         }
         control.stages = StageDiagnostics::default();
@@ -589,7 +620,8 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.signals.stop.store(true, Relaxed);
+        self.signals.stop.store(true, Release);
+        Signals::revoke_playback_owner(&mut self.signals.control.lock().unwrap());
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -607,8 +639,11 @@ fn run(session: &Session, signals: &Signals) -> io::Result<()> {
         }
         // The same authenticated session can migrate to a new remote address. Its
         // local audio streams only need reopening after an actual loss of the link.
-        let cancelled = || signals.stop.load(Relaxed) || !session.has_bound_peer();
-        let (route, capture_revoked) = signals.take_route();
+        let cancelled = || {
+            signals.stop.load(Acquire) || !session.has_bound_peer()
+                || (session.is_outgoing_paused() && !session.is_receive_only())
+        };
+        let (route, capture_revoked, _) = signals.take_route();
         if capture_revoked {
             session.retire_capture_source();
         }
@@ -753,6 +788,8 @@ fn run_paired(
     let mut pulse = Pulse::connect(cancelled)?;
     let mut capture = Endpoint::new(route.capture);
     let mut playback = Endpoint::new(route.playback);
+    let mut playback_owner: Option<Arc<PlaybackOwner>> = None;
+    let mut capture_paused = false;
     // Continue isolated capture after the return stream closes; the device may
     // still have its final frames queued.
     let mut isolate_monitors = playback.device.is_some();
@@ -769,11 +806,16 @@ fn run_paired(
     while !cancelled() {
         let mut changed = false;
         if route_superseded() {
-            let (route, capture_revoked) = signals.take_route();
+            let (route, capture_revoked, playback_revoked) = signals.take_route();
             // Even coalesced edits that end on the existing endpoint must
             // publish its current status for the most recent request.
             changed = true;
-            if playback.select(route.playback, &mut pulse.retiring) {
+            let playback_changed = playback.select(route.playback, &mut pulse.retiring);
+            if playback_revoked && !playback_changed {
+                playback.invalidate(&mut pulse.retiring);
+            }
+            if playback_changed || playback_revoked {
+                playback_owner = None;
                 preroll = playback
                     .device
                     .as_ref()
@@ -848,6 +890,7 @@ fn run_paired(
                 match route {
                     AudioRoute::Send => session.retire_capture_source(),
                     AudioRoute::Receive => {
+                        playback_owner = None;
                         preroll = Some(session.begin_playback_preroll());
                         session.invalidate_presentation_latency();
                     }
@@ -863,8 +906,21 @@ fn run_paired(
                 );
             }
         }
-        let capture_was_running = capture.status == EndpointStatus::Running;
         let previous_activity = capture.monitor_activity;
+        if session.is_outgoing_paused() {
+            if !capture_paused || capture.stream.is_some() || programs.is_some() || handoff.is_some() {
+                capture.invalidate(&mut pulse.retiring);
+                programs = None;
+                handoff = None;
+                sharing = Default::default();
+                session.retire_capture_source();
+                changed = true;
+            }
+            capture_paused = true;
+        } else {
+            capture_paused = false;
+        }
+        let capture_was_running = capture.status == EndpointStatus::Running;
         let inputs = std::mem::take(&mut *pulse.input_events.borrow_mut());
         if handoff.is_some() && !capture.can_stage_programs() {
             capture.invalidate(&mut pulse.retiring);
@@ -876,7 +932,7 @@ fn run_paired(
         let ordinary = capture
             .device
             .as_ref()
-            .filter(|device| isolate_monitors && program_monitor(device));
+            .filter(|device| !capture_paused && isolate_monitors && program_monitor(device));
         let was_staging = handoff.is_some();
         if !isolate_monitors && sharing.expire(Instant::now()) {
             programs = None;
@@ -981,14 +1037,17 @@ fn run_paired(
                 changed |= capture.set_status(result);
                 changed |= was_staging;
             }
-        } else {
+        } else if !capture_paused {
             let watch = !isolate_monitors && capture.device.as_ref().is_some_and(program_monitor);
             changed |= capture.drive(
                 &mut pulse,
                 playback.device.is_some(),
-                cancelled,
+                &|| cancelled() || session.is_outgoing_paused(),
                 &route_superseded,
                 |stream| {
+                    if session.is_outgoing_paused() {
+                        return Ok(());
+                    }
                     if !watch {
                         return stream.capture(session, signals);
                     }
@@ -1026,11 +1085,19 @@ fn run_paired(
             if handoff.is_some() || route_superseded() || cancelled() {
                 Ok(EndpointStatus::Opening)
             } else {
-                stream.playback(session, &mut preroll)?;
+                stream.playback(session, &mut preroll, || {
+                    !route_superseded() && !cancelled()
+                        && playback_owner.as_ref().is_none_or(|owner| owner.allows_handoff())
+                })?;
                 Ok(EndpointStatus::Running)
             }
         });
-        if playback.status != EndpointStatus::Running {
+        if playback.status == EndpointStatus::Running {
+            if playback_owner.is_none() {
+                playback_owner = signals.start_playback_owner(session);
+            }
+        } else {
+            playback_owner = None;
             if playback_was_running {
                 session.invalidate_presentation_latency();
             }
@@ -2052,6 +2119,7 @@ impl SoundStream {
         &mut self,
         session: &Session,
         preroll: &mut Option<airbridge_core::PlaybackPreroll>,
+        current: impl Fn() -> bool,
     ) -> Result<(), &'static str> {
         self.playback_startup
             .get_or_insert_with(|| session.begin_playback_startup());
@@ -2090,7 +2158,7 @@ impl SoundStream {
                 *target = sample.to_le_bytes();
             }
             let startup = &mut self.playback_startup;
-            let marker = submit_native_write(
+            let (submitted, marker) = submit_native_write(
                 timing.samples,
                 || {
                     if let Some(startup) = startup.as_mut() {
@@ -2101,12 +2169,18 @@ impl SoundStream {
                     let marker = self
                         .presentation
                         .write_marker(&mut self.stream, timing, len);
+                    if !current() {
+                        return Ok((false, None));
+                    }
                     self.stream
                         .write_copy(&bytes[..len], 0, SeekMode::Relative)
                         .map_err(|_| "Writing to the selected output failed")?;
-                    Ok::<_, &'static str>(marker)
+                    Ok::<_, &'static str>((true, marker))
                 },
             )?;
+            if !submitted {
+                return Ok(());
+            }
             remaining -= frames;
             self.playback_started = true;
             if has_source_audio {
@@ -2210,13 +2284,45 @@ mod tests {
         let signals = Arc::new(Signals::new(Route::default(), None));
         let worker = Worker { signals: Arc::clone(&signals), thread: None };
         worker.set_route(send.clone(), || panic!("idle capture has no incumbent"));
-        assert!(signals.take_route() == (send.clone(), false));
+        assert!(signals.take_route() == (send.clone(), false, false));
         let mut revoked = false;
         worker.set_route(Route::default(), || revoked = true);
         worker.set_route(send.clone(), || panic!("there is only one incumbent"));
         assert!(revoked);
-        assert!(signals.take_route() == (send, true));
+        assert!(signals.take_route() == (send, true, false));
         assert!(!signals.take_route().1);
+    }
+
+    #[test]
+    fn coalesced_output_off_and_on_cannot_reactivate_the_revoked_native_owner() {
+        let session = Session::start(airbridge_core::Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mode: airbridge_core::Mode::Host,
+            key: airbridge_core::PairingKey::generate().unwrap(),
+        }).unwrap();
+        session.enable_same_socket_continuation();
+        let route = Route {
+            capture: None,
+            playback: Some(Device {
+                name: "speaker".into(), label: "Speaker".into(),
+                kind: DeviceKind::Output, is_default: false,
+            }),
+        };
+        let signals = Arc::new(Signals::new(route.clone(), None));
+        let worker = Worker { signals: Arc::clone(&signals), thread: None };
+        let old = signals.start_playback_owner(&session).unwrap();
+        assert!(old.allows_handoff());
+        worker.set_route(Route::default(), || unreachable!());
+        worker.set_route(route.clone(), || unreachable!());
+        assert!(signals.start_playback_owner(&session).is_none());
+        old.activate();
+        assert!(!old.allows_handoff());
+        assert!(signals.take_route() == (route, false, true));
+        let successor = signals.start_playback_owner(&session).unwrap();
+        old.revoke();
+        assert!(successor.allows_handoff());
+        drop(worker);
+        assert!(!successor.allows_handoff());
     }
 
     #[test]
@@ -2269,7 +2375,7 @@ mod tests {
         signals.publish(&capture, &playback);
         assert!(!worker.route_running(AudioRoute::Receive));
         expect_wake(false);
-        assert!(signals.take_route() == (route, false));
+        assert!(signals.take_route() == (route, false, false));
         signals.publish(&capture, &playback);
         assert!(worker.route_running(AudioRoute::Receive));
         expect_wake(true);

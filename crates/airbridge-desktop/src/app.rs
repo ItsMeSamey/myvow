@@ -4910,6 +4910,11 @@ impl Engine {
         if stats.remote_disconnected {
             return self.finish_remote_disconnect();
         }
+        if stats.receive_only {
+            // Keep the selected live view and output worker without crediting
+            // a newly confirmed send path.
+            return changed;
+        }
         if stats.peer.is_some() {
             let first = !live.has_connected;
             live.has_connected = true;

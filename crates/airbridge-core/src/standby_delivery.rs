@@ -178,7 +178,7 @@ impl StagedSlot {
         }
     }
     fn live_on(self, shared: &Shared) -> bool {
-        shared.connected.load(Ordering::Acquire)
+        shared.playback_live()
             && !shared.stopped.load(Ordering::Acquire)
             && (shared.playout.playing_route() == Some(self.route)
                 || self.prefilled && shared.standby_route_exists(self.route))
@@ -203,7 +203,7 @@ impl Shared {
         let floor = self.playback_floor.load(Ordering::Acquire);
         let prefilled = self.playback.output_depths(floor).1 >= FRAME_SAMPLES && self.standby_route_exists(route);
         if self.stopped.load(Ordering::Acquire)
-            || !self.connected.load(Ordering::Acquire)
+            || !self.playback_live()
             || !prefilled && self.playout.playing_route() != Some(route)
             || self.playback_reading.load(Ordering::Acquire)
             || self.playback.len() > playout::BUFFER_SAMPLES - FRAME_SAMPLES
@@ -242,7 +242,7 @@ impl StandbyOutput for Shared {
     }
 
     fn standby_route_exists(&self, route: u64) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.playback_live()
             && !self.stopped.load(Ordering::Acquire)
             && self.playout.demand_output_receipt().is_some_and(|receipt| receipt.route == route)
     }
@@ -312,7 +312,8 @@ impl StandbyOutput for Shared {
     ) -> Option<u64> {
         let _publication = self.playback_publication.lock().unwrap();
         let gate = self.playback.standby()?;
-        if self.playout.recovery_epoch() != slot.route
+        if (self.playback_owner.retained() && !self.playback_live())
+            || self.playout.recovery_epoch() != slot.route
             || self.playout.device_generation() != slot.device_generation
         {
             return None;

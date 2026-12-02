@@ -23,12 +23,12 @@ internal class CaptureInput private constructor(
     private var prepared = false
 
     fun start() {
+        NativeBridge.setRecordCaptureEnabled(handle, true)
+        prepared = true
         record.startRecording()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             throw IOException("Android did not start audio capture")
         }
-        NativeBridge.setRecordCaptureEnabled(handle, true)
-        prepared = true
         reader.start()
     }
 

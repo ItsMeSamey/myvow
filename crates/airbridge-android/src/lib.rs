@@ -507,6 +507,9 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
         if active.microphone.is_some() {
             return Ok(());
         }
+        if active.session.is_outgoing_paused() {
+            return Err(BridgeError::Io("Outgoing audio is paused".into()));
+        }
         active.input_transition = true;
         active.session.invalidate_receive_burst_scope();
         (Arc::clone(&active.session), active.record_capture.clone())
@@ -528,13 +531,17 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
         {
             Some(active) => {
                 active.input_transition = false;
-                if let Some(stream) = stream.take() {
-                    active.microphone = Some(stream);
-                    if let Some(target) = &mut framework_input {
-                        target.take();
+                if active.session.is_outgoing_paused() {
+                    Err(BridgeError::Io("Outgoing audio is paused".into()))
+                } else {
+                    if let Some(stream) = stream.take() {
+                        active.microphone = Some(stream);
+                        if let Some(target) = &mut framework_input {
+                            target.take();
+                        }
                     }
+                    failure.map_or(Ok(()), Err)
                 }
-                failure.map_or(Ok(()), Err)
             }
             None => {
                 if let Some(target) = &mut framework_input {
@@ -562,6 +569,9 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startMicropho
 fn update_record_capture(handle: jlong, enabled: bool) -> Result<(), BridgeError> {
     let _transition = input_transition();
     if let Some(active) = sessions().active.get_mut(&handle) {
+        if enabled && active.session.is_outgoing_paused() {
+            return Err(BridgeError::Io("Outgoing audio is paused".into()));
+        }
         if active.record_capture.is_some() != enabled {
             active.session.invalidate_receive_burst_scope();
             if !enabled && active.microphone.is_none() {
@@ -1207,7 +1217,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
         Ok(env
             .new_object(
                 "app/smallthings/airbridge/NativeStats",
-                "(Ljava/lang/String;JJJJJJJJJFIZZZLjava/lang/String;[J[JIIIIIZ)V",
+                "(Ljava/lang/String;JJJJJJJJJFIZZZLjava/lang/String;[J[JIIIIIZZ)V",
                 &[
                     JValue::Object(&peer),
                     count(stats.sent_packets),
@@ -1233,6 +1243,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                     JValue::Int(rx_bitrate_bps),
                     JValue::Int(rx_channels),
                     JValue::Bool(u8::from(peer_supports_codec_profiles)),
+                    JValue::Bool(u8::from(stats.receive_only)),
                 ],
             )?
             .into_raw())

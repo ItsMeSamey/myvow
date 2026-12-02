@@ -3,12 +3,13 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use airbridge_core::{
-    monotonic_ns, DeviceFrameTime, PlaybackPreroll, PlaybackTiming, Session, CHANNELS, SAMPLE_RATE,
+    monotonic_ns, DeviceFrameTime, PlaybackOwner, PlaybackPreroll, PlaybackTiming, Session,
+    CHANNELS, SAMPLE_RATE,
 };
 
 use crate::aaudio_device::{
@@ -129,6 +130,7 @@ struct StreamState {
     started: AtomicBool,
     failure: OnceLock<io::Error>,
     buffer_frames: AtomicI32,
+    playback_owner: Mutex<Option<Arc<PlaybackOwner>>>,
     device_xruns: DeviceXrunCache,
     device_sample: DeviceSampleCache,
     timing_diagnostics: TimingDiagnosticCache,
@@ -225,6 +227,9 @@ impl AudioStream {
 
     pub(crate) fn request_stop(&self) {
         self.state.stopping.store(true, Ordering::Release);
+        if let Some(owner) = self.state.playback_owner.lock().unwrap().take() {
+            owner.revoke();
+        }
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
@@ -313,6 +318,7 @@ struct CallbackState {
     error: AtomicI32,
     worker: Thread,
     route_id: u64,
+    playback_owner: Option<Arc<PlaybackOwner>>,
     opening_pcm: OnceLock<PlaybackPreroll>,
     opening_pcm_checked: AtomicBool,
     output_frames: AtomicU64,
@@ -347,6 +353,9 @@ impl CallbackState {
     }
 
     fn fail(&self, error: i32) {
+        if let Some(owner) = &self.playback_owner {
+            owner.revoke();
+        }
         self.state.device_xruns.fail_route(self.route_id);
         self.state.device_sample.fail_route(self.route_id);
         if self
@@ -550,6 +559,16 @@ impl Stream {
         let builder = Builder(
             NonNull::new(builder).ok_or_else(|| io::Error::other("Missing AAudio builder"))?,
         );
+        let playback_owner = if matches!(route, Route::Output) {
+            let mut slot = state.playback_owner.lock().unwrap();
+            if state.stopping.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            *slot = session.prepare_playback_owner().map(Arc::new);
+            slot.clone()
+        } else {
+            None
+        };
         let callback = Arc::new(CallbackState {
             session: Arc::downgrade(session),
             state: Arc::clone(state),
@@ -557,6 +576,7 @@ impl Stream {
             error: AtomicI32::new(AAUDIO_OK),
             worker: thread::current(),
             route_id: NEXT_DEVICE_ROUTE.fetch_add(1, Ordering::Relaxed),
+            playback_owner,
             opening_pcm: OnceLock::new(),
             opening_pcm_checked: AtomicBool::new(false),
             output_frames: AtomicU64::new(0),
@@ -642,6 +662,9 @@ impl Stream {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if is_input {
+                if session.is_outgoing_paused() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 // Android can call the new input before requestStart returns.
                 // Retire the previous source while its producer is stopped.
                 session.retire_capture_source();
@@ -649,6 +672,9 @@ impl Stream {
                 opening.maintain();
                 // requestStart may invoke the callback before returning.
                 let _ = callback.opening_pcm.set(opening);
+            }
+            if is_input && session.is_outgoing_paused() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
             check_result("AAudio start failed", AAudioStream_requestStart(raw))?;
             wait_for_started(stream.raw, &callback, start_waits)?;
@@ -670,6 +696,9 @@ impl Stream {
         } else {
             session.set_burst_output_route(callback.route_id, false);
             stream.burst_output_route = true;
+            if let Some(owner) = &callback.playback_owner {
+                owner.activate();
+            }
         }
         Ok(stream)
     }
@@ -841,6 +870,9 @@ impl Drop for Stream {
     fn drop(&mut self) {
         if let Some(callback) = &self.callback {
             callback.closing.store(true, Ordering::Release);
+            if let Some(owner) = &callback.playback_owner {
+                owner.revoke();
+            }
             if let Some(session) = callback.session.upgrade() {
                 if self.burst_output_route {
                     session.set_burst_output_route(callback.route_id, true);
@@ -1074,6 +1106,11 @@ unsafe extern "C" fn render(
     // already-started callback look newer when its result gets published.
     let window_start = callback.output_shortfall.window_start();
     let (timing, shortfall) = session.pull_playback_timed_for_output(output, callback.route_id);
+    if callback.playback_owner.as_ref().is_some_and(|owner| !owner.allows_handoff()) {
+        output.fill(0);
+        callback.finish_output(frames as u64, false);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     if opening && timing.samples > 0 {
         callback.opening_pcm_checked.store(true, Ordering::Relaxed);
     }
