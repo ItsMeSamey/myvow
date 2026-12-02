@@ -1696,7 +1696,9 @@ class BridgeService : Service() {
                 return
             } catch (error: LinkageError) {
                 gaps.readFailed(System.nanoTime())
-                throw error
+                if (!hasConnected) throw error
+                onStatsReadFailure(handle)
+                return
             }
             statsUnavailableSince = null
             val now = SystemClock.elapsedRealtime()
@@ -1729,7 +1731,7 @@ class BridgeService : Service() {
                     NativeBridge.keepSocketAfterSoftTimeout(handle)
                 } catch (error: Throwable) {
                     if (error !is Exception && error !is LinkageError) throw error
-                    postStatusRecheck(handle, lostAt + SOFT_RECOVERY_MS, statsPollDelay(), statsPoll)
+                    postStatusRecheck(handle, lostAt + SOFT_RECOVERY_MS, statsPollDelay(), statsPoll, established = true)
                     return
                 }
                 if (!keep) {
@@ -1793,14 +1795,15 @@ class BridgeService : Service() {
             statsUnavailableSince = it
             diagnostics.event(DiagnosticEvent.STATS_UNAVAILABLE, diagnosticSession)
         }
-        val deadline = if (hasConnected) (transportLostAt ?: since) + SOFT_RECOVERY_MS else connectionDeadline
-        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retryStatsRead)
+        val established = hasConnected
+        val deadline = if (established) (transportLostAt ?: since) + SOFT_RECOVERY_MS else connectionDeadline
+        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retryStatsRead, established)
     }
 
-    private fun postStatusRecheck(handle: Long, deadline: Long, retryDelay: Long, poll: Runnable) {
+    private fun postStatusRecheck(handle: Long, deadline: Long, retryDelay: Long, poll: Runnable, established: Boolean) {
         main.post {
             val remaining = deadline - SystemClock.elapsedRealtime()
-            val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining) {
+            val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining, established) {
                 NativeBridge.softTimeoutState(handle)
             }
             when (action) {

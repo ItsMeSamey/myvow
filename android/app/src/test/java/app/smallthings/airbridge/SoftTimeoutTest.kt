@@ -103,10 +103,10 @@ class SoftTimeoutTest {
     @Test
     fun missingStatsRetainAConfirmedSocketAndHonorPeerGoodbyeAtAnyDeadline() {
         for (remaining in listOf(Long.MAX_VALUE, 1_800L, 1L, 0L, -5_000L, Long.MIN_VALUE)) {
-            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, remaining) { 0 })
-            assertEquals(SoftTimeoutAction.REMOTE_DISCONNECTED, recheckFailedStatsRead(41, 41, remaining) { 2 })
+            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, remaining, established = true) { 0 })
+            assertEquals(SoftTimeoutAction.REMOTE_DISCONNECTED, recheckFailedStatsRead(41, 41, remaining, established = true) { 2 })
             for ((expected, current) in listOf(41L to 0L, 41L to 42L, 0L to 0L, 0L to 41L)) {
-                assertEquals(SoftTimeoutAction.IGNORE, recheckFailedStatsRead(expected, current, remaining) {
+                assertEquals(SoftTimeoutAction.IGNORE, recheckFailedStatsRead(expected, current, remaining, established = true) {
                     throw AssertionError("Retired handle must not be read")
                 })
             }
@@ -119,7 +119,7 @@ class SoftTimeoutTest {
         var reads = 0
         for (remaining in listOf(1_800L, 0L, -350L, -700L, -1_050L, -1_400L)) {
             val expected = if (states.first() == 1) SoftTimeoutAction.REPLACE else SoftTimeoutAction.DEFER
-            assertEquals(expected, recheckFailedStatsRead(41, 41, remaining) {
+            assertEquals(expected, recheckFailedStatsRead(41, 41, remaining, established = true) {
                 reads++
                 states.removeFirst()
             })
@@ -128,21 +128,48 @@ class SoftTimeoutTest {
     }
 
     @Test
-    fun missingStatsGiveAnUnconfirmedOrUnreadableTransportItsRemainingGrace() {
+    fun openingLinkStillReplacesWhenItsDeadlineExpiresWithoutReadableStatus() {
         val unavailable = listOf<() -> Int>(
             { 1 }, { -1 }, { 4 }, { Int.MIN_VALUE }, { Int.MAX_VALUE },
             { throw IllegalStateException() }, { throw UnsatisfiedLinkError() },
         )
         for (probe in unavailable) {
-            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, 1, probe))
-            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, 0, probe))
-            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, -5_000, probe))
+            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, 1, established = false, readState = probe))
+            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, 0, established = false, readState = probe))
+            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, -5_000, established = false, readState = probe))
         }
+    }
+
+    @Test
+    fun establishedLinkKeepsRetryingUnknownStatusUntilAnActualTransportResult() {
+        val probes = listOf<() -> Int>(
+            { throw IllegalStateException() }, { throw UnsatisfiedLinkError() }, { -1 },
+            { 3 }, { 0 }, { 1 },
+        )
+        val expected = List(5) { SoftTimeoutAction.DEFER } + SoftTimeoutAction.REPLACE
+        assertEquals(expected, probes.mapIndexed { index, probe ->
+            recheckFailedStatsRead(41, 41, -350L * index, established = true, readState = probe)
+        })
+    }
+
+    @Test
+    fun establishedSoftTimeoutDefersUnreadableStatusAndCanResumeOrExpireLater() {
+        assertEquals(SoftTimeoutAction.DEFER, recheckSoftTimeout(41, 41) { throw IllegalStateException() })
+        assertEquals(SoftTimeoutAction.DEFER, recheckSoftTimeout(41, 41) { throw UnsatisfiedLinkError() })
+        assertEquals(SoftTimeoutAction.DEFER, recheckSoftTimeout(41, 41) { -1 })
+        assertEquals(SoftTimeoutAction.RESUME, recheckSoftTimeout(41, 41) { 0 })
+        assertEquals(SoftTimeoutAction.REPLACE, recheckSoftTimeout(41, 41) { 1 })
+        assertEquals(SoftTimeoutAction.REMOTE_DISCONNECTED, recheckSoftTimeout(41, 41) { 2 })
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun openingTimeoutKeepsItsExistingReadFailureFallback() {
+        recheckSoftTimeout(41, 41, opening = true) { throw IllegalStateException() }
     }
 
     @Test(expected = AssertionError::class)
     fun missingStatsDoNotHideFatalErrorsFromTheIndependentRead() {
-        recheckFailedStatsRead(41, 41, -5_000) { throw AssertionError("fatal read") }
+        recheckFailedStatsRead(41, 41, -5_000, established = true) { throw AssertionError("fatal read") }
     }
 
     private class QueuedTimeout {
