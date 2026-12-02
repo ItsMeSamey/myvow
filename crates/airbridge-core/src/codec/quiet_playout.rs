@@ -151,8 +151,18 @@ impl Playback {
         self.apply_startup_silence(span.first, span.end);
         self.expire_pair_for_restart(now);
         self.quality.omit_silence(span.first, span.end, now);
-        self.provisional
-            .retain(|p| !(span.first..span.end).contains(&p.sequence));
+        self.provisional.retain(|p| {
+            if let Some(key) = p.repeat_rate {
+                let rate = self.repeat_rates[usize::from(key)].as_mut().unwrap();
+                if p.packet < span.end && span.first < p.packet.saturating_add(u64::from(rate.slots)) {
+                    // Silence cannot redeem a previously proven transmitted repeat.
+                    rate.live = false;
+                }
+                true
+            } else {
+                !(span.first..span.end).contains(&p.sequence)
+            }
+        });
         self.unconfirmed_tail
             .retain(|&(source, _)| !(span.first..span.end).contains(&source));
         if let Some((first, end)) = self.deadline_misses.pending {

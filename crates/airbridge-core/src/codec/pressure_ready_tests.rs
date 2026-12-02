@@ -503,6 +503,7 @@ fn learned_measurement_at_zero_preference_leaves_ordinary_pressure_receipts() {
     rx.highest_received = Some(4);
     for (sequence, received) in [(1, start), (3, second)] {
         rx.provisional.push_back(MissingSlot {
+            repeat_rate: None,
             sequence, packet: sequence, expires: expiry,
             confirmed_by_repeat: false, near_deadline_repair: None,
             missed_original: Some(MissedOriginal {

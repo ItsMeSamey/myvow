@@ -398,7 +398,67 @@ pub(crate) enum Arrival {
     Late,
 }
 
+// The repeat already settled playout, quality and packet finalization. Only
+// native rate feedback remains open until the ordinary loss grace expires.
+const REPEAT_RATE_CAPACITY: usize = 16;
+
+// An observation without an identity makes its rate interval unavailable. Only overflow uses
+// 1 ms bins, rounded upward relative to its first decision on the local clock.
+const OVERFLOW_BINS: usize = LATE_GRACE.as_millis() as usize + 1;
+struct UntrackedRateObservations {
+    origin: Option<Instant>,
+    first_due: Option<Instant>,
+    bins: [Option<Instant>; OVERFLOW_BINS],
+}
+impl Default for UntrackedRateObservations {
+    fn default() -> Self {
+        Self { origin: None, first_due: None, bins: [None; OVERFLOW_BINS] }
+    }
+}
+impl UntrackedRateObservations {
+    fn record(&mut self, decision: Instant) {
+        let origin = *self.origin.get_or_insert(decision);
+        let expiry = decision + LATE_GRACE;
+        let nanos = expiry.duration_since(origin).as_nanos();
+        let tick = nanos.div_ceil(1_000_000);
+        let due = expiry + Duration::from_nanos((tick * 1_000_000 - nanos) as u64);
+        let index = (tick % OVERFLOW_BINS as u128) as usize;
+        // drain_admitted expires old loss before deciding any group. At most
+        // 41 future integer boundaries exist within this 40 ms local horizon.
+        let prior = self.bins[index].get_or_insert(due);
+        debug_assert_eq!(*prior, due);
+        self.first_due = Some(self.first_due.map_or(due, |at| at.min(due)));
+    }
+
+    fn mature(&mut self, now: Instant) -> bool {
+        if self.first_due.is_none_or(|at| at > now) { return false }
+        self.first_due = None;
+        for bin in &mut self.bins {
+            if let Some(due) = *bin {
+                if due <= now {
+                    *bin = None;
+                } else {
+                    self.first_due = Some(self.first_due.map_or(due, |at| at.min(due)));
+                }
+            }
+        }
+        true
+    }
+}
+
+struct RepeatRateObservation {
+    format: PrimaryFormat,
+    slots: u8,
+    next_slots: u8,
+    tag: Option<AudioTag>,
+    valid_slots: u32,
+    primary: [u8; MAX_PACKET],
+    len: usize,
+    live: bool,
+}
+
 struct MissingSlot {
+    repeat_rate: Option<u8>,
     confirmed_by_repeat: bool,
     near_deadline_repair: Option<PublishedRepair>,
     sequence: u64,
@@ -703,10 +763,15 @@ pub(crate) struct Playback {
     concealed: u8,
     good: u32,
     missing: u32,
+    // Preserve the original playout-adversity interval independently of rate maturity.
+    hold_observed_loss: bool,
     feedback_at: Instant,
     fade_in: bool,
     // Allow reordered packets to settle before classifying a concealed slot as lost.
     provisional: VecDeque<MissingSlot>,
+    repeat_rates: [Option<RepeatRateObservation>; REPEAT_RATE_CAPACITY],
+    untracked_rate: UntrackedRateObservations,
+    rate_sample_incomplete: bool,
     finalized_packets: u64,
     decode_evidence: DecodeEvidence,
     #[cfg(test)]
@@ -817,9 +882,13 @@ impl Playback {
             concealed: 0,
             good: 0,
             missing: 0,
+            hold_observed_loss: false,
             feedback_at: now + FEEDBACK_INTERVAL,
             fade_in: true,
             provisional: VecDeque::with_capacity(16),
+            repeat_rates: std::array::from_fn(|_| None),
+            untracked_rate: UntrackedRateObservations::default(),
+            rate_sample_incomplete: false,
             finalized_packets: 0,
             decode_evidence: DecodeEvidence::default(),
             #[cfg(test)]
@@ -860,9 +929,13 @@ impl Playback {
         self.concealed = 0;
         self.good = 0;
         self.missing = 0;
+        self.hold_observed_loss = false;
         self.feedback_at = now + FEEDBACK_INTERVAL;
         self.fade_in = true;
         self.provisional.clear();
+        self.repeat_rates = std::array::from_fn(|_| None);
+        self.untracked_rate = UntrackedRateObservations::default();
+        self.rate_sample_incomplete = false;
         self.finalized_packets = 0;
         self.decode_evidence = DecodeEvidence::default();
         self.quality = crate::quality::SourceQuality::default();
@@ -1015,13 +1088,25 @@ impl Playback {
         }
     }
 
+    fn retire_repeat_rate_scope(&mut self) {
+        for rate in self.repeat_rates.iter_mut().flatten() {
+            rate.live = false;
+        }
+    }
+
     fn finalize_missing(&mut self, now: Instant) {
+        self.rate_sample_incomplete |= self.untracked_rate.mature(now);
         while self
             .provisional
             .front()
             .is_some_and(|slot| slot.expires <= now)
         {
             let slot = self.provisional.pop_front().unwrap();
+            if let Some(key) = slot.repeat_rate {
+                let rate = self.repeat_rates[usize::from(key)].take().unwrap();
+                self.missing = self.missing.saturating_add(u32::from(rate.slots));
+                continue;
+            }
             // Concealment continues briefly when capture stops. A later sequence
             // must prove that media crossed the gap before either metric counts it.
             if slot.confirmed_by_repeat || self
@@ -1033,12 +1118,13 @@ impl Playback {
                     .near_deadline_repair
                     .max(slot.near_deadline_repair);
                 self.missing = self.missing.saturating_add(1);
+                self.hold_observed_loss = true;
                 self.quality
                     .resolve(slot.packet, crate::quality::Outcome::Error);
                 if self
                     .provisional
                     .front()
-                    .is_none_or(|next| next.packet != slot.packet)
+                    .is_none_or(|next| next.repeat_rate.is_some() || next.packet != slot.packet)
                 {
                     self.finalized_packets += 1;
                 }
@@ -1072,6 +1158,7 @@ impl Playback {
         self.quality
             .missing_range(first, first + slots, packet_slots);
         self.missing = self.missing.saturating_add(slots as u32);
+        self.hold_observed_loss |= slots != 0;
         // A missing packet has no header. Use the preceding packet's duration
         // announcement for the number of datagrams in an unobserved interval.
         self.finalized_packets += slots.div_ceil(u64::from(packet_slots));
@@ -1454,7 +1541,8 @@ impl Playback {
                 self.record_gap(boundary.next, restart_at, self.expected_slots);
             }
             self.unconfirmed_tail.clear();
-            self.provisional.retain(|slot| slot.sequence < sequence);
+            self.retire_repeat_rate_scope();
+            self.provisional.retain(|slot| slot.repeat_rate.is_some() || slot.sequence < sequence);
         }
         if sequence < next && self.receive_pair_original(
             sequence, format, slots, signal, repeat, tag, parts.primary(), now,
@@ -1466,9 +1554,24 @@ impl Playback {
                 self.observe_missed_original(sequence, slots, format, parts.primary(), now, route);
             }
         }
+        // Match the same packet identity and primary bytes as an in-queue
+        // repeat-to-original upgrade, without re-decoding or changing playout.
+        let matched_rate = if !repeat && signal && sequence < next {
+            self.provisional.iter().position(|slot| slot.packet == sequence
+                && slot.repeat_rate.and_then(|k| self.repeat_rates[usize::from(k)].as_ref()).is_some_and(|r| r.live && r.format == format
+                    && r.slots == slots && r.next_slots == next_slots
+                    && !matches!((tag, r.tag), (Some(a), Some(b)) if a != b)
+                    && &r.primary[..r.len] == parts.primary()))
+        } else { None };
+        if let Some(i) = matched_rate {
+            let key = self.provisional.remove(i).unwrap().repeat_rate.unwrap();
+            let rate = self.repeat_rates[usize::from(key)].take().unwrap();
+            self.good += rate.valid_slots;
+            self.missing += u32::from(rate.slots) - rate.valid_slots;
+        }
         let before = self.provisional.len();
-        self.provisional
-            .retain(|slot| !(sequence..sequence + u64::from(slots)).contains(&slot.sequence));
+        self.provisional.retain(|slot| slot.repeat_rate.is_some()
+            || !(sequence..sequence + u64::from(slots)).contains(&slot.sequence));
         let recovered = before - self.provisional.len();
         // After inactivity the sender can resume at a slot we concealed during
         // silence. There is no live sender timeline to classify that as late.
@@ -1730,6 +1833,7 @@ impl Playback {
     }
 
     fn restart_decode(&mut self, start: u64, deadline: Instant) {
+        self.retire_repeat_rate_scope();
         self.reset_measured_hold();
         self.decode_evidence.received_encoding = ReceivedEncodingUpdate::Reset;
         self.finish_startup_prefix();
@@ -1991,6 +2095,7 @@ impl Playback {
     }
 
     fn restart_after_discard(&mut self, end: u64, now: Instant, accepted_floor: bool) {
+        self.retire_repeat_rate_scope();
         self.reset_measured_hold();
         self.next = Some(end);
         self.schedule = OutputSchedule {
@@ -2564,6 +2669,7 @@ impl Playback {
                     self.decode_evidence.original_frames += source_frames;
                     self.good += original_slots;
                     self.missing += lost_slots;
+                    self.hold_observed_loss |= lost_slots != 0;
                 } else {
                     self.decode_evidence.fec_frames += source_frames;
                     self.decode_evidence.repeat_frames += source_frames;
@@ -2574,7 +2680,35 @@ impl Playback {
                         self.decode_evidence.repair_after_deadline_frames += source_frames;
                     }
                     if unplayed_native.is_none() {
-                        self.missing += u32::from(block.slots);
+                        self.hold_observed_loss = true;
+                        if matches!(block.delivery, Delivery::RepeatThenOriginal(_)) {
+                            // Intake already matched the late native to these decoded bytes.
+                            self.good += original_slots;
+                            self.missing += lost_slots;
+                        } else if let Some(key) = self.repeat_rates.iter().position(Option::is_none) {
+                            let mut payload = [0; MAX_PACKET];
+                            payload[..primary.len()].copy_from_slice(primary);
+                            self.repeat_rates[key] = Some(RepeatRateObservation {
+                                format: block.format,
+                                slots: block.slots,
+                                next_slots: block.next_slots,
+                                tag: block.tag,
+                                valid_slots: original_slots,
+                                primary: payload,
+                                len: primary.len(),
+                                live: true,
+                            });
+                            self.provisional.push_back(MissingSlot {
+                                repeat_rate: Some(key as u8),
+                                confirmed_by_repeat: true, near_deadline_repair: None,
+                                sequence, packet: sequence, expires: now + LATE_GRACE,
+                                missed_original: None,
+                            });
+                        } else {
+                            // The group's late native cannot be identified. At maturity
+                            // suppress its rate sample while preserving quality feedback.
+                            self.untracked_rate.record(now);
+                        }
                     }
                 }
                 if !valid || (original_at.is_none() && unplayed_native.is_none()) {
@@ -3040,6 +3174,7 @@ impl Playback {
             } else if index.is_none() && (staged.is_none() || published_route.is_some()) {
                 for slot in sequence..sequence + u64::from(slots) {
                     self.provisional.push_back(MissingSlot {
+                        repeat_rate: None,
                         confirmed_by_repeat: missed_repeat,
                         near_deadline_repair: repair,
                         sequence: slot,
@@ -3119,6 +3254,7 @@ impl Playback {
                 self.schedule.deferred_pressure = None;
                 self.schedule.paid_pressure = None;
                 self.invalidate_cue();
+                self.retire_repeat_rate_scope();
                 self.decoder.reset();
                 return;
             }
@@ -3180,10 +3316,10 @@ impl Playback {
             // subsequent decode, after the repaired source has been published.
             self.target_extra = self.target_extra.max(LATE_HOLD_STEP);
         }
-        if self.missing != 0 || recent_repair {
+        if self.hold_observed_loss || recent_repair {
             self.retain_hold_after_adversity(now);
         } else if now >= self.decay_at
-            && self.provisional.is_empty()
+            && self.provisional.iter().all(|slot| slot.repeat_rate.is_some())
             && self.unconfirmed_tail.is_empty()
             && self.hold_recovery.healthy(now)
         {
@@ -3213,9 +3349,11 @@ impl Playback {
         }
         self.hold_recovery.clear();
         let total = u64::from(self.good) + u64::from(self.missing);
-        let loss = (total >= 10).then(|| (u64::from(self.missing) * 1000 / total).min(1000) as u16);
+        let complete = !std::mem::take(&mut self.rate_sample_incomplete);
+        let loss = (complete && total >= 10).then(|| (u64::from(self.missing) * 1000 / total).min(1000) as u16);
         self.good = 0;
         self.missing = 0;
+        self.hold_observed_loss = false;
         loss
     }
 }
@@ -4179,3 +4317,6 @@ mod adjacent_native_cadence_tests;
 
 #[cfg(all(test, feature = "audio-latency"))]
 mod startup_output_tests;
+
+#[cfg(test)]
+mod loss_maturation_tests;

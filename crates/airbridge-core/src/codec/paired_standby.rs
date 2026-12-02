@@ -156,7 +156,7 @@ impl Playback {
             self.good += PAIR_SLOTS as u32;
             for sequence in pair.first..pair.first + PAIR_SLOTS as u64 {
                 self.quality.resolve(sequence, crate::quality::Outcome::Received);
-                self.provisional.retain(|slot| slot.sequence != sequence);
+                self.provisional.retain(|slot| slot.repeat_rate.is_some() || slot.sequence != sequence);
             }
         } else {
             sink.standby_seal(pair.slot);
@@ -171,7 +171,7 @@ impl Playback {
                         );
                     }
                     let before = self.provisional.len();
-                    self.provisional.retain(|slot| slot.sequence != sequence);
+                    self.provisional.retain(|slot| slot.repeat_rate.is_some() || slot.sequence != sequence);
                     if before != self.provisional.len() {
                         self.credit_late_native(sequence, 1, 1, original.received);
                         self.decode_evidence.standby_late_packets += 1;
