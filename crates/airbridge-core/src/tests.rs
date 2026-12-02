@@ -756,13 +756,7 @@ fn decoded_marker_requires_the_matching_presented_frame_and_live_route() {
 
 #[test]
 fn audio_callback_contention_is_distinct_from_queue_starvation() {
-    let session = Session::start(Config {
-        bind: bind(),
-        mode: Mode::Host,
-        key: PairingKey::generate().unwrap(),
-    })
-    .unwrap();
-    session.shutdown();
+    let session = workerless_session();
     let s = &session.inner;
     let _capture = s.capture_writing.lock().unwrap();
     let _playback = CallbackGuard::acquire(&s.playback_reading).unwrap();
@@ -1246,13 +1240,7 @@ fn timing_only_selects_pcm_from_the_current_output_route() {
 
 #[test]
 fn playback_gain_follows_the_authenticated_session_and_leaves_capture_untouched() {
-    let session = Session::start(Config {
-        bind: bind(),
-        mode: Mode::Host,
-        key: PairingKey::generate().unwrap(),
-    })
-    .unwrap();
-    session.shutdown();
+    let session = workerless_session();
     let s = &session.inner;
     let first = Peer {
         addr: ([127, 0, 0, 1], 41000).into(),
@@ -2537,7 +2525,7 @@ fn a_twenty_millisecond_capture_callback_delivers_both_packets() {
     assert_eq!(host.stats().dropped_capture_frames, 0);
 }
 
-fn paused_capture_sender() -> Session {
+fn workerless_session() -> Session {
     let session = Session::start(Config {
         bind: bind(),
         mode: Mode::Host,
@@ -2545,9 +2533,46 @@ fn paused_capture_sender() -> Session {
     })
     .unwrap();
     session.shutdown();
-    // Exercise the real capture and sender read paths with the worker paused.
+    assert!(session.workers.lock().unwrap().is_none());
+    assert!(session.inner.stopped.load(Ordering::Acquire));
+    // Only this test fixture restores live private state after both workers
+    // have joined. Public shutdown remains terminal; no worker is restarted.
+    session.inner.stopped.store(false, Ordering::Release);
+    session
+}
+
+fn paused_capture_sender() -> Session {
+    let session = workerless_session();
+    // Exercise capture and sender reads without a concurrent transport consumer.
     session.inner.connected.store(true, Ordering::Release);
     session
+}
+
+#[test]
+fn shutdown_rejects_capture_even_if_connection_flag_is_stale() {
+    let session = Session::start(Config {
+        bind: bind(),
+        mode: Mode::Host,
+        key: PairingKey::generate().unwrap(),
+    })
+    .unwrap();
+    session.shutdown();
+    let s = &session.inner;
+    assert!(s.stopped.load(Ordering::Acquire));
+    s.connected.store(true, Ordering::Release);
+
+    assert_eq!(session.push_capture(&[900; 120 * CHANNELS]), 0);
+    assert_eq!(
+        session.push_capture_with::<1>(&[900; 120], Instant::now, |_, _| {
+            panic!("stopped capture published samples")
+        }),
+        0
+    );
+    assert_eq!(s.capture.len(), 0);
+    let _capture = s.capture_writing.lock().unwrap();
+    assert_eq!(session.push_capture(&[900; 120 * CHANNELS]), 0);
+    assert_eq!(session.audio_evidence().capture_callback_conflict_frames, 0);
+    assert_eq!(session.stats().dropped_capture_frames, 0);
 }
 
 // Model the start of a rejection interval without sleeping the capture thread.
