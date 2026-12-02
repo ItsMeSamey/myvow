@@ -1,11 +1,15 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     Arc, Weak,
 };
 
 use std::time::Instant;
 
 use super::{EvidenceTime, Shared, LINK_TIMEOUT};
+
+const READING: u8 = 1;
+const CLOSED: u8 = 2;
+const OLD_READER: u8 = 4;
 
 /// Native ownership of a selected playback instance, including its startup.
 pub struct PlaybackOwner {
@@ -74,25 +78,37 @@ pub(super) struct State {
     retained_route: AtomicU64,
     retained_active_limit: AtomicU64,
     retained_age_limit: AtomicU64,
-    completed_readers: AtomicU64,
-    successor_after_reader: AtomicU64,
+    reader: AtomicU8,
 }
 
 impl State {
-    pub(super) fn completed_reader_counter(&self) -> &AtomicU64 {
-        &self.completed_readers
+    pub(super) fn has_owner_history(&self) -> bool {
+        self.next.load(Ordering::Acquire) != 0
     }
 
-    pub(super) fn fence_readers(&self, reading: &AtomicBool) {
-        let completed = self.completed_readers.load(Ordering::Acquire);
-        if reading.load(Ordering::Acquire) {
-            self.successor_after_reader.store(completed.saturating_add(1), Ordering::Release);
+    pub(super) fn try_enter_reader(&self) -> bool {
+        self.reader.compare_exchange(0, READING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(super) fn leave_reader(&self) {
+        self.reader.fetch_and(!(READING | OLD_READER), Ordering::Release);
+    }
+
+    pub(super) fn close_readers(&self) {
+        // Atomically identify the callback, if any, that passed admission.
+        // While CLOSED is set no successor can acquire this old-reader bit.
+        let prior = self.reader.fetch_or(CLOSED | OLD_READER, Ordering::AcqRel);
+        if prior & READING == 0 {
+            self.reader.fetch_and(!OLD_READER, Ordering::Release);
         }
     }
 
+    pub(super) fn open_readers(&self) {
+        self.reader.fetch_and(!CLOSED, Ordering::Release);
+    }
+
     pub(super) fn publication_ready(&self) -> bool {
-        self.completed_readers.load(Ordering::Acquire)
-            >= self.successor_after_reader.load(Ordering::Acquire)
+        self.reader.load(Ordering::Acquire) & (CLOSED | OLD_READER) == 0
     }
 
     pub(super) fn active(&self) -> Option<u64> {

@@ -40,6 +40,26 @@ pub(crate) fn before_playback_read(s: &Shared) {
     if let Some(hook) = hook { hook(s); }
 }
 
+thread_local! {
+    static EVIDENCE_TIME: Cell<Option<EvidenceTime>> = const { Cell::new(None) };
+}
+
+pub(crate) fn test_evidence_time() -> Option<EvidenceTime> {
+    EVIDENCE_TIME.with(Cell::get)
+}
+
+pub(crate) fn with_evidence_time<T>(evidence: EvidenceTime, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EVIDENCE_TIME.with(|state| state.set(None));
+        }
+    }
+    EVIDENCE_TIME.with(|state| assert!(state.replace(Some(evidence)).is_none()));
+    let _reset = Reset;
+    f()
+}
+
 pub(crate) fn control_time() -> Option<Instant> {
     HOOKS.with(|slot| slot.borrow().as_ref()?.at)
 }

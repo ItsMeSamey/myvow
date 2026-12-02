@@ -804,3 +804,51 @@ fn rebind_before_retained_callback_read_defers_successor_publication_once() {
     drop(next_callback);
     assert!(session.pull_playback(&mut pcm) != 0);
 }
+
+#[test]
+fn predeadline_quiet_ingress_cannot_restore_receive_after_suspend_during_dispatch() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    continue_on_socket(&mut rx, &session, base, false);
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    feed_current_audio(&session, &remote, &mut rx, peer, base, 7100, 0, 0..23,
+        &mut codec::PrimaryEncoder::new().unwrap());
+    rx.return_tick_with(s, t(7350), || t(7350));
+    assert!(session.is_receive_only());
+
+    let last = rx.returns.last.unwrap();
+    let ingress = EvidenceTime::model(last.active + crate::LINK_TIMEOUT - Duration::from_millis(2));
+    let handled = EvidenceTime::model(ingress.active + Duration::from_millis(1))
+        .with_age(EvidenceTime::model(last.active + crate::LINK_TIMEOUT + Duration::from_millis(20)).age.unwrap());
+    let mut packet = seal(&remote, Kind::Ping, &0u64.to_le_bytes());
+    let frame = s.wire.open(&mut packet).unwrap();
+    crate::tests::primary_return_blackout::with_evidence_time(handled, || {
+        rx.handle_with_ingress(s, peer.addr, frame, ingress);
+    });
+    assert!(session.stats().peer.is_none());
+    assert!(!session.is_receive_only());
+}
+
+#[test]
+fn ordinary_output_reset_fences_the_callback_that_replaced_the_previous_reader() {
+    let (session, _remote, _rx, _peer, _base) = bound();
+    session.enable_same_socket_continuation();
+    let s = &session.inner;
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+
+    let earlier = crate::CallbackGuard::acquire_playback(s).unwrap();
+    drop(earlier);
+    let old = crate::CallbackGuard::acquire_playback(s).unwrap();
+    session.reset_playback();
+    assert!(!s.playback_owner.publication_ready());
+    assert!(crate::CallbackGuard::acquire_playback(s).is_none());
+    assert_eq!(s.enqueue_playback(&[1400; codec::FRAME_SAMPLES]), 0);
+    drop(old);
+    let successor = crate::CallbackGuard::acquire_playback(s).unwrap();
+    assert!(s.playback_owner.publication_ready());
+    assert_eq!(s.enqueue_playback(&[1400; codec::FRAME_SAMPLES]), codec::FRAME_SAMPLES);
+    drop(successor);
+}

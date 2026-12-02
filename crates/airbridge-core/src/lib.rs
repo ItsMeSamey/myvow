@@ -1754,6 +1754,10 @@ impl Session {
         let s = &self.inner;
         let device_generation = s.playout.device_generation();
         let Some(_guard) = CallbackGuard::acquire_playback(s) else {
+            if s.playback_owner.has_owner_history() {
+                samples.fill(0);
+                return None;
+            }
             if samples.len() >= CHANNELS {
                 s.invalidate_standby();
                 if rendering && !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
@@ -1773,9 +1777,10 @@ impl Session {
         };
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let route = s.playout.recovery_epoch();
+        let owned = s.playback_owner.has_owner_history();
         let retained = s.playback_owner.retained_id();
         if !s.playback_live() {
-            if retained != 0 || !s.playback_owner.publication_ready() {
+            if owned || retained != 0 || !s.playback_owner.publication_ready() {
                 samples.fill(0);
                 return Some(finish(playout::Rendered::default(), false));
             }
@@ -1810,9 +1815,9 @@ impl Session {
             .render_with_support::<TRACE>(&s.playback, samples, s.playout_target_frames(), support);
         // An owner may be revoked while the callback is rendering.
         let current = s.playback_owner.retained_id();
-        if (retained != 0 && (s.playback_owner.active() != Some(retained)
-            || binding != s.audio_evidence.link_generation.load(Ordering::Acquire)
-            || route != s.playout.recovery_epoch() || !s.playback_live()))
+        if (owned && (binding != s.audio_evidence.link_generation.load(Ordering::Acquire)
+            || route != s.playout.recovery_epoch() || !s.playback_owner.publication_ready()))
+            || (retained != 0 && (s.playback_owner.active() != Some(retained) || !s.playback_live()))
             || (current != 0 && !s.retained_playback_live())
         {
             s.playback.end_demand_callback();
@@ -2090,7 +2095,7 @@ impl Drop for Session {
     }
 }
 
-struct CallbackGuard<'a>(&'a AtomicBool, Option<&'a AtomicU64>);
+struct CallbackGuard<'a>(&'a AtomicBool, Option<&'a playback_owner::State>);
 
 impl<'a> CallbackGuard<'a> {
     fn acquire(flag: &'a AtomicBool) -> Option<Self> {
@@ -2101,15 +2106,18 @@ impl<'a> CallbackGuard<'a> {
 
     fn acquire_playback(s: &'a Shared) -> Option<Self> {
         let mut guard = Self::acquire(&s.playback_reading)?;
-        guard.1 = Some(s.playback_owner.completed_reader_counter());
+        if !s.playback_owner.try_enter_reader() {
+            return None;
+        }
+        guard.1 = Some(&s.playback_owner);
         Some(guard)
     }
 }
 
 impl Drop for CallbackGuard<'_> {
     fn drop(&mut self) {
-        if let Some(completed) = self.1 {
-            completed.fetch_add(1, Ordering::Release);
+        if let Some(owner) = self.1 {
+            owner.leave_reader();
         }
         self.0.store(false, Ordering::Release);
     }
@@ -2519,17 +2527,23 @@ impl Shared {
             self.peer_quality_report.store(0, Ordering::Relaxed);
             address.bind(peer, ages);
             drop(writer);
-            reset_after_publication = !self.playback_owner.retained();
-            if !reset_after_publication {
-                // Fence the old device before the new ordinary binding can
-                // read from the same physical output queue.
-                self.playback_owner.fence_readers(&self.playback_reading);
+            reset_after_publication = !self.playback_owner.has_owner_history();
+            let output = (!reset_after_publication)
+                .then(|| self.playback_publication.lock().unwrap());
+            if output.is_some() {
+                self.playback_owner.close_readers();
+                self.reset_playback_locked();
+            }
+            if self.playback_owner.retained() {
                 self.playback_owner.clear_retained();
-                self.reset_playback();
                 self.routes.set_starts_paused(false);
             }
             self.return_path.clear();
             self.connected.store(peer.is_some(), Ordering::Release);
+            if output.is_some() {
+                self.playback_owner.open_readers();
+            }
+            drop(output);
             // New PCM can now be queued. Its generation cannot dequeue until
             // the host's Established handoff, and stale readers cannot consume it.
             announce();
@@ -2551,6 +2565,17 @@ impl Shared {
         #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
         let _shortfall_change = self.output_shortfall_fence.change();
         let _publication = self.playback_publication.lock().unwrap();
+        let scoped = self.playback_owner.has_owner_history();
+        if scoped {
+            self.playback_owner.close_readers();
+        }
+        self.reset_playback_locked();
+        if scoped {
+            self.playback_owner.open_readers();
+        }
+    }
+
+    fn reset_playback_locked(&self) {
         self.invalidate_standby();
         self.playback_floor
             .store(self.playback.write_cursor(), Ordering::Release);
@@ -4508,7 +4533,7 @@ impl Receiver {
         #[cfg(test)]
         let handled_at = received_at.map(EvidenceTime::model).unwrap_or_else(return_probe::now);
         #[cfg(not(test))]
-        let handled_at = if self.returns.episode.is_some() {
+        let handled_at = if self.returns.receive_only || self.returns.episode.is_some() {
             return_probe::now()
         } else {
             EvidenceTime { active: Instant::now(), ..feedback_ingress }
@@ -4531,7 +4556,17 @@ impl Receiver {
                 frame.kind,
                 Kind::Hello | Kind::Challenge | Kind::Confirm | Kind::Established
             ) {
-                let accepted_at = if let Some(episode) = self.returns.episode {
+                let accepted_at = if self.returns.receive_only {
+                    #[cfg(test)]
+                    let accepted = received_at.map(EvidenceTime::model).unwrap_or_else(return_probe::now);
+                    #[cfg(not(test))]
+                    let accepted = return_probe::now();
+                    if !s.retained_playback_live_at(accepted) {
+                        self.return_tick(s, accepted);
+                        return;
+                    }
+                    accepted
+                } else if let Some(episode) = self.returns.episode {
                     #[cfg(test)]
                     let accepted=received_at.map(EvidenceTime::model).unwrap_or_else(return_probe::now);
                     #[cfg(not(test))]

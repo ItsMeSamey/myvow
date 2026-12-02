@@ -34,6 +34,10 @@ use std::{
 
 pub(super) fn now() -> EvidenceTime {
     #[cfg(test)]
+    if let Some(sample) = crate::tests::primary_return_blackout::test_evidence_time() {
+        return sample;
+    }
+    #[cfg(test)]
     if let Some(at) = crate::tests::primary_return_blackout::control_time() {
         return EvidenceTime::model(at);
     }
