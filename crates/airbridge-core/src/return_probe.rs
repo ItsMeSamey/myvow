@@ -313,7 +313,9 @@ mod tests {
             deadline_age: t(5000).deadline_age,
             ..unpaired(0)
         };
-        assert!(Episode::new(scope(), 9, delayed_anchor, t(8000)).is_none());
+        // Five seconds suspended and three awake since the original event.
+        let resumed = t(3000).with_age(t(8000).age.unwrap());
+        assert!(Episode::new(scope(), 9, delayed_anchor, resumed).is_none());
         sender.primary(scope(), unpaired(2990));
         assert!(!sender.qualifies(scope(), unpaired(3000)));
         sender.primary(scope(), t(2990));
