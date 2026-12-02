@@ -1,6 +1,6 @@
 //! Stateful Opus encoder and decoder for the negotiated primary format.
 use super::{Rate, CHANNELS, FRAME_SAMPLES, MAX_PACKET, MAX_SAMPLES, SAMPLE_RATE};
-use crate::{OpusSignal, SendChannels};
+use crate::{lc3::MonoMix, OpusSignal, SendChannels};
 use libopus_sys as opus;
 use std::ffi::CStr;
 use std::io;
@@ -31,6 +31,7 @@ pub(crate) struct Encoder {
     handle: NonNull<opus::OpusEncoder>,
     configured: Option<Rate>,
     input: Option<(SendChannels, OpusSignal)>,
+    mono: MonoMix,
     pub(super) lookahead: usize,
     zero_slots: u8,
     silk: bool,
@@ -57,6 +58,7 @@ impl Encoder {
             handle: allocated(raw, error)?,
             configured: None,
             input: None,
+            mono: MonoMix::default(),
             lookahead: 0,
             zero_slots: 0,
             silk: false,
@@ -100,12 +102,16 @@ impl Encoder {
             };
             self.setting(opus::OPUS_SET_FORCE_CHANNELS_REQUEST, force)?;
             self.setting(opus::OPUS_SET_SIGNAL_REQUEST, hint)?;
+            if channels != SendChannels::Mono {
+                self.mono = MonoMix::default();
+            }
             self.input = Some((channels, signal));
         }
         Ok(())
     }
 
     pub(super) fn reset(&mut self) {
+        self.mono = MonoMix::default();
         self.zero_slots = 0;
         self.silk = false;
         // SAFETY: RESET_STATE takes no argument and preserves configured CTLs.
@@ -147,6 +153,30 @@ impl Encoder {
         let frames = interleaved.len() / CHANNELS;
         let nominal_bytes = rate.bitrate as usize * frames / (SAMPLE_RATE as usize * 8);
         let limit = (nominal_bytes + nominal_bytes / 5 + 1).min(output.len());
+        // libopus averages its two input lanes when forced to mono. Supply the
+        // same protected mix on both lanes while retaining native codec history.
+        // Silence detection above always observes the original capture samples.
+        let mut mixed;
+        let interleaved = if self
+            .input
+            .is_some_and(|(channels, _)| channels == SendChannels::Mono)
+        {
+            mixed = [0; MAX_SAMPLES];
+            let target = &mut mixed[..interleaved.len()];
+            let mut mono = [0; FRAME_SAMPLES / CHANNELS];
+            for (block, out) in interleaved
+                .chunks_exact(FRAME_SAMPLES)
+                .zip(target.chunks_exact_mut(FRAME_SAMPLES))
+            {
+                self.mono.mix(block, &mut mono);
+                for (frame, &sample) in out.chunks_exact_mut(CHANNELS).zip(&mono) {
+                    frame.fill(sample);
+                }
+            }
+            &*target
+        } else {
+            interleaved
+        };
         // SAFETY: buffers cover the declared lengths and the encoder is exclusive.
         let length = checked(unsafe {
             opus::opus_encode(
@@ -161,6 +191,10 @@ impl Encoder {
         Ok(length)
     }
 }
+
+#[cfg(test)]
+#[path = "forced_mono_tests.rs"]
+mod forced_mono_tests;
 
 impl Drop for Encoder {
     fn drop(&mut self) {
