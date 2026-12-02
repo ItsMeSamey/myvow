@@ -2451,10 +2451,12 @@ impl Shared {
         let mut reader = self.capture_reader.lock().unwrap();
         let mut writer = self.capture_writing.lock().unwrap();
         reader.clear(&self.capture);
-        let samples = self.capture.discard(usize::MAX);
+        let before = self.capture.read_position();
+        self.capture.discard(usize::MAX);
+        let samples = self.capture.read_position().wrapping_sub(before);
         *writer = CaptureWriteState::default();
         self.capture_expired.store(false, Ordering::Release);
-        self.dropped_capture.fetch_add((samples / CHANNELS) as u64, Ordering::Relaxed);
+        self.dropped_capture.fetch_add(samples / CHANNELS as u64, Ordering::Relaxed);
     }
 
     fn publish_peer(&self, peer: Option<Peer>, ages: TransitionAges, announce: impl FnOnce()) {

@@ -2,7 +2,7 @@
 //! liveness. The application and the replay window each consume their own state.
 use super::*;
 use crate::tests::primary_return_blackout::with_control_clock;
-use crate::{codec, wire, Config, EvidenceTime, Mode, PairingKey, Peer, Receiver, Session, Wire};
+use crate::{codec, wire, Config, EvidenceTime, Mode, PairingKey, Peer, Receiver, Session, Wire, CHANNELS};
 use std::sync::atomic::Ordering;
 
 fn seal(remote: &Wire, kind: Kind, body: &[u8]) -> Vec<u8> {
@@ -567,12 +567,13 @@ fn current_native_output_keeps_receiving_after_outgoing_grant_expires() {
     let floor = s.playback_floor.load(Ordering::Acquire);
     let first_counter = rx.first_counter;
     let media_scope = session.remote_media_with_peer_revision().0.unwrap();
-    let pcm = [100; codec::FRAME_SAMPLES];
+    let pcm = [100; codec::FRAME_SAMPLES - 2 * CHANNELS];
     s.return_path.primary(scope, t(7349));
     with_control_clock(t(7349).active, || assert_eq!(session.push_capture(&pcm), pcm.len()));
     let before = s.audio_evidence.original_frames.load(Ordering::Acquire);
     let mut output = [0; 240 * CHANNELS];
     let write = s.playback.write_cursor();
+    let prior_dropped = s.dropped_capture.load(Ordering::Acquire);
 
     rx.return_tick_with(s, t(7350), || t(7350));
     let stats = session.stats();
@@ -587,6 +588,8 @@ fn current_native_output_keeps_receiving_after_outgoing_grant_expires() {
     assert_eq!(s.playback.write_cursor(), write);
     assert_eq!(session.remote_media_with_peer_revision().0, Some(media_scope));
     assert_eq!(s.capture.read_position(), s.capture.write_position());
+    assert_eq!(s.dropped_capture.load(Ordering::Acquire) - prior_dropped,
+        (pcm.len() / CHANNELS) as u64);
     assert_eq!(session.push_capture(&pcm), 0);
     assert!(session.request_audio_route(AudioRoute::Send, AudioRouteIntent::StartLive).is_err());
 
