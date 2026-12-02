@@ -19,7 +19,7 @@ mod latency;
 #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
 mod sender_stage;
 #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
-pub use sender_stage::SenderStageObservation;
+pub use sender_stage::{SenderSourceOrder, SenderStageObservation};
 mod lc3;
 mod liveness_queue;
 mod transition_activity;
@@ -1589,12 +1589,22 @@ impl Session {
     /// This observer neither extends nor changes the qualified peer receipt.
     #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
     pub fn sender_stage_snapshot(&self) -> Option<SenderStageObservation> {
+        self.sender_stage_snapshot_before_publish(|| {})
+    }
+
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    fn sender_stage_snapshot_before_publish(&self, before_publish: impl FnOnce()) -> Option<SenderStageObservation> {
         let s=&self.inner;
         if s.stopped.load(Ordering::Acquire) || !s.connected.load(Ordering::Acquire) {return None;}
         let scope=sender_stage::Scope::current(s);
         let peer=self.latest_peer_presentation_snapshot();
         let result=s.sender_stages.join(peer,scope,s.timing_now(),s.timing_origin)?;
-        (sender_stage::Scope::current(s)==scope && self.latest_peer_presentation_snapshot()==peer).then_some(result)
+        if self.latest_peer_presentation_snapshot()!=peer {return None;}
+        before_publish();
+        let now=s.timing_origin.checked_add(s.timing_now())?;
+        (now<result.expires_at_ns && !s.stopped.load(Ordering::Acquire)
+            && s.connected.load(Ordering::Acquire)
+            && sender_stage::Scope::current(s)==scope).then_some(result)
     }
 
     #[cfg(feature = "audio-latency")]
@@ -2810,13 +2820,13 @@ fn transmit_with_clock(
                     // Diagnostic contention may omit a local stage receipt,
                     // never the incumbent capture mark or wire timing tag.
                     if let Some(mark) = s.latency.capture.load() {
-                        #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
-                        let captured_stage=s.latency.capture.load_staged()
-                            .filter(|(saved,_)| *saved==mark).and_then(|(_,stage)|stage);
                         let cutoff = s.latency.capture_after.load(Ordering::Acquire);
                         if let Some(offset) =
                             mark.packet_offset(start, captured, epoch, cutoff)
                         {
+                            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                            let captured_stage=s.latency.capture.load_staged()
+                                .filter(|(saved,_)| *saved==mark).and_then(|(_,stage)|stage);
                             let offset = layout.as_ref().map_or(offset, |layout| layout.codec_offset(offset));
                             let upper = s.timing_now();
                             if let Some(timing) = mark.origin.resolve(
@@ -3016,6 +3026,8 @@ fn transmit_with_clock(
                     ));
                 };
                 #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                // Conservative bracket of the guarded call, including sealing
+                // and any allowed retry; not an exact UDP syscall timestamp.
                 let handoff_lower = std::cell::Cell::new(None);
                 #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
                 let handoff_upper = std::cell::Cell::new(None);

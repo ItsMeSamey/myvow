@@ -11,7 +11,13 @@ enum ResultMode {
     Short,
 }
 
-fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>) {
+fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>, Vec<Vec<u8>>) {
+    transmit_marked_shifted(mode, 0)
+}
+fn transmit_marked_shifted(
+    mode: ResultMode,
+    source_shift: u64,
+) -> (FeedbackRelay, Vec<latency::AudioTag>, Vec<Vec<u8>>) {
     let ticks = TestClock::new(1000 * MS);
     let relay = FeedbackRelay::new();
     let s = &relay.session.inner;
@@ -25,6 +31,7 @@ fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>) 
     let slot = Cell::new(0u64);
     let at = Cell::new(base);
     let tags = RefCell::new(Vec::new());
+    let bodies = RefCell::new(Vec::new());
     let attempted = Cell::new(0usize);
     let input: [i16; codec::FRAME_SAMPLES] = std::array::from_fn(|i| {
         (7000.0 * ((i / CHANNELS) as f64 * std::f64::consts::TAU / 97.0).sin()) as i16
@@ -42,7 +49,10 @@ fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>) 
             relay.session.push_capture_timed(
                 &input[400 * CHANNELS..],
                 CaptureTiming {
-                    time_ns: s.timing_origin + first + 400 * 1_000_000_000 / SAMPLE_RATE as u64,
+                    time_ns: s.timing_origin
+                        + first
+                        + 400 * 1_000_000_000 / SAMPLE_RATE as u64
+                        + source_shift,
                     uncertainty_ns: 100_000,
                 }
             ),
@@ -71,6 +81,7 @@ fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>) 
                 Ok(packet.len())
             });
             if tagged && accepted {
+                bodies.borrow_mut().push(body.to_vec());
                 tags.borrow_mut()
                     .push(latency::AudioTag::decode(&body[..latency::TAG_BYTES]).unwrap());
             }
@@ -97,7 +108,7 @@ fn transmit_marked(mode: ResultMode) -> (FeedbackRelay, Vec<latency::AudioTag>) 
     );
     let tags = tags.into_inner();
     assert_eq!(tags.len(), if mode == ResultMode::Accepted { 2 } else { 1 });
-    (relay, tags)
+    (relay, tags, bodies.into_inner())
 }
 
 fn send_receipt(relay: &mut FeedbackRelay, source: u64, now: u64) {
@@ -111,7 +122,7 @@ fn send_receipt(relay: &mut FeedbackRelay, source: u64, now: u64) {
 
 #[test]
 fn older_authenticated_receipt_joins_its_own_carried_tag_after_newer_primary() {
-    let (mut relay, tags) = transmit_marked(ResultMode::Accepted);
+    let (mut relay, tags, bodies) = transmit_marked(ResultMode::Accepted);
     let ticks = TestClock::new(1530 * MS);
     assert_eq!(tags[0].frame, 40);
     assert_eq!(tags[1].frame, 40);
@@ -126,11 +137,26 @@ fn older_authenticated_receipt_joins_its_own_carried_tag_after_newer_primary() {
     assert_eq!(joined.source_time_ns, tags[0].timing.time_ns);
     assert_eq!(joined.staged_ns, 1210 * MS);
     assert_eq!(joined.encode_entry_ns, 1210 * MS);
-    assert_eq!(joined.handoff_lower_ns, 1220 * MS);
-    assert_eq!(joined.handoff_upper_ns, 1221 * MS);
+    assert_eq!(joined.send_call_lower_ns, 1220 * MS);
+    assert_eq!(joined.send_call_upper_ns, 1221 * MS);
     assert_eq!(joined.stage_to_encode_ns, 0);
-    assert!(joined.capture_to_handoff.upper_ns < 14 * MS);
-    assert!(joined.remainder.lower_ns > 280 * MS);
+    assert!(joined.capture_to_handoff.unwrap().upper_ns < 14 * MS);
+    assert!(joined.remainder.unwrap().lower_ns > 280 * MS);
+    // Even an accepted whole tagged copy through the real sealing/handoff
+    // entrypoint cannot refresh the first-primary record or peer receipt.
+    ticks.set(1580 * MS);
+    let s = &relay.session.inner;
+    assert!(s.send_with_retry(
+        relay.peer.addr,
+        Kind::TaggedLc3Repeat,
+        &bodies[0],
+        None,
+        |packet| {
+            ticks.set(1581 * MS);
+            Ok(packet.len())
+        }
+    ));
+    assert_eq!(relay.session.sender_stage_snapshot(), Some(joined));
     // A Keep is not a new local handoff and cannot refresh either evidence age.
     relay.send(Timing::Keep(7), 0, 1600 * MS);
     ticks.set(1600 * MS);
@@ -143,7 +169,7 @@ fn older_authenticated_receipt_joins_its_own_carried_tag_after_newer_primary() {
 #[test]
 fn failed_or_short_primary_cannot_supply_a_stage_receipt() {
     for mode in [ResultMode::Refused, ResultMode::Short] {
-        let (mut relay, tags) = transmit_marked(mode);
+        let (mut relay, tags, _) = transmit_marked(mode);
         let _ticks = TestClock::new(1530 * MS);
         let absent = tags[0].timing.time_ns - 200 * MS;
         send_receipt(&mut relay, absent, 1530 * MS);
@@ -159,7 +185,7 @@ fn failed_or_short_primary_cannot_supply_a_stage_receipt() {
 #[test]
 fn current_binding_capture_cutoff_and_withdrawal_fence_saved_sender_records() {
     for change in 0..4 {
-        let (mut relay, tags) = transmit_marked(ResultMode::Accepted);
+        let (mut relay, tags, _) = transmit_marked(ResultMode::Accepted);
         let ticks = TestClock::new(1530 * MS);
         send_receipt(&mut relay, tags[0].timing.time_ns, 1530 * MS);
         assert!(relay.session.sender_stage_snapshot().is_some());
@@ -182,5 +208,72 @@ fn current_binding_capture_cutoff_and_withdrawal_fence_saved_sender_records() {
         if change != 3 {
             assert_ne!(Scope::current(&relay.session.inner), old);
         }
+    }
+}
+
+#[test]
+fn modeled_overlapping_or_later_source_keeps_raw_endpoints_and_original_peer_expiry() {
+    for (shift, order, partitioned) in [
+        (1_666_667, SenderSourceOrder::OverlapsStaging, true),
+        (400 * MS, SenderSourceOrder::AfterStaging, false),
+    ] {
+        let (mut relay, tags, _) = transmit_marked_shifted(ResultMode::Accepted, shift);
+        let ticks = TestClock::new(1930 * MS);
+        send_receipt(&mut relay, tags[0].timing.time_ns, 1930 * MS);
+        let peer = relay.session.latest_peer_presentation_snapshot();
+        let joined = relay
+            .session
+            .sender_stage_snapshot()
+            .expect("matched modeled-origin evidence retained as raw endpoints");
+        assert_eq!(joined.peer, peer);
+        assert_eq!(joined.source_order, order);
+        assert_eq!(joined.source_uncertainty_ns, 100_000);
+        if !partitioned {
+            assert!(joined.source_time_ns > joined.send_call_upper_ns);
+        }
+        assert_eq!(joined.capture_to_stage.is_some(), partitioned);
+        assert_eq!(joined.capture_to_handoff.is_some(), partitioned);
+        assert_eq!(joined.remainder.is_some(), partitioned);
+        assert_eq!(joined.staged_ns, 1210 * MS);
+        assert_eq!(joined.encode_entry_ns, 1210 * MS);
+        assert_eq!(joined.send_call_lower_ns, 1220 * MS);
+        assert_eq!(joined.send_call_upper_ns, 1221 * MS);
+        assert_eq!(
+            joined.expires_at_ns,
+            peer.observation.unwrap().reading.expires_at_ns
+        );
+        relay.send(Timing::Keep(7), 0, 2000 * MS);
+        ticks.set(2000 * MS);
+        assert_eq!(relay.session.sender_stage_snapshot(), Some(joined));
+        let expiry = joined.expires_at_ns - relay.session.inner.timing_origin;
+        if !partitioned {
+            assert!(expiry > joined.send_call_upper_ns + 2_000 * MS);
+        }
+        ticks.set(expiry - 1);
+        assert_eq!(relay.session.sender_stage_snapshot(), Some(joined));
+        ticks.set(expiry);
+        assert!(relay.session.sender_stage_snapshot().is_none());
+    }
+}
+
+#[test]
+fn final_state_scope_and_expiry_are_checked_after_peer_snapshot_read() {
+    for change in 0..4 {
+        let (mut relay, tags, _) = transmit_marked(ResultMode::Accepted);
+        let ticks = TestClock::new(1530 * MS);
+        send_receipt(&mut relay, tags[0].timing.time_ns, 1530 * MS);
+        let joined = relay.session.sender_stage_snapshot().unwrap();
+        let session = &relay.session;
+        assert!(session
+            .sender_stage_snapshot_before_publish(|| match change {
+                0 => session.inner.stopped.store(true, Ordering::Release),
+                1 => session.inner.connected.store(false, Ordering::Release),
+                2 => {
+                    session.inner.capture_source.fetch_add(1, Ordering::AcqRel);
+                }
+                3 => ticks.set(joined.expires_at_ns - session.inner.timing_origin),
+                _ => unreachable!(),
+            })
+            .is_none());
     }
 }

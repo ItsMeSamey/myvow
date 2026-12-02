@@ -4,7 +4,6 @@ use crate::{CaptureTiming, LatencyBounds, LatencySnapshot, Shared};
 use std::sync::atomic::{fence, AtomicU64, Ordering::*};
 
 const SLOTS: usize = 32;
-const MAX_AGE_NS: u64 = 2_000_000_000;
 const WORDS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,16 +180,11 @@ impl Receipts {
         upper: u64,
         scope: Scope,
     ) -> bool {
-        let Some(capture_lo) = timing.time_ns.checked_sub(timing.uncertainty_ns) else {
-            return false;
-        };
         if stage.capture.scope != scope
             || !timing.supports_capture_after(scope.cutoff)
-            || stage.capture.staged < capture_lo
             || stage.capture.staged > stage.encode
             || stage.encode > lower
             || lower > upper
-            || timing.time_ns > upper
         {
             return false;
         }
@@ -251,44 +245,50 @@ impl Receipts {
             }
         }
         let record = found?;
-        let own_expiry = record.upper.checked_add(MAX_AGE_NS)?;
-        if record.upper > now || now >= own_expiry {
+        if record.upper > now {
             return None;
         }
-        let capture_lo = record
-            .timing
-            .time_ns
-            .checked_sub(record.timing.uncertainty_ns)?;
-        let capture_hi = record
-            .timing
-            .time_ns
-            .checked_add(record.timing.uncertainty_ns)?;
-        let local = LatencyBounds {
-            lower_ns: record.lower.saturating_sub(capture_hi),
-            upper_ns: record.upper.checked_sub(capture_lo)?,
+        let capture_lo =
+            i128::from(record.timing.time_ns) - i128::from(record.timing.uncertainty_ns);
+        let capture_hi =
+            i128::from(record.timing.time_ns) + i128::from(record.timing.uncertainty_ns);
+        let staged = i128::from(record.stage.capture.staged);
+        let source_order = if capture_hi <= staged {
+            SenderSourceOrder::BeforeStaging
+        } else if capture_lo <= staged {
+            SenderSourceOrder::OverlapsStaging
+        } else {
+            SenderSourceOrder::AfterStaging
         };
+        let interval = |lo: u64, hi: u64| -> Option<LatencyBounds> {
+            if source_order == SenderSourceOrder::AfterStaging {
+                return None;
+            }
+            let lower_ns = u64::try_from((i128::from(lo) - capture_hi).max(0)).ok()?;
+            let upper_ns = u64::try_from(i128::from(hi) - capture_lo).ok()?;
+            (lower_ns <= upper_ns).then_some(LatencyBounds { lower_ns, upper_ns })
+        };
+        let local = interval(record.lower, record.upper);
         let total = observation.reading.bounds;
-        if total.lower_ns > total.upper_ns
-            || local.lower_ns > local.upper_ns
-            || local.lower_ns > total.upper_ns
-        {
+        if total.lower_ns > total.upper_ns {
             return None;
         }
-        let remainder = LatencyBounds {
-            lower_ns: total.lower_ns.saturating_sub(local.upper_ns),
-            upper_ns: total.upper_ns.checked_sub(local.lower_ns)?,
-        };
+        let remainder = local.and_then(|local| {
+            Some(LatencyBounds {
+                lower_ns: total.lower_ns.saturating_sub(local.upper_ns),
+                upper_ns: total.upper_ns.checked_sub(local.lower_ns)?,
+            })
+        });
         Some(SenderStageObservation {
             peer,
             source_time_ns: record.timing.time_ns,
+            source_uncertainty_ns: record.timing.uncertainty_ns,
+            source_order,
             staged_ns: record.stage.capture.staged,
             encode_entry_ns: record.stage.encode,
-            handoff_lower_ns: record.lower,
-            handoff_upper_ns: record.upper,
-            capture_to_stage: LatencyBounds {
-                lower_ns: record.stage.capture.staged.saturating_sub(capture_hi),
-                upper_ns: record.stage.capture.staged.checked_sub(capture_lo)?,
-            },
+            send_call_lower_ns: record.lower,
+            send_call_upper_ns: record.upper,
+            capture_to_stage: interval(record.stage.capture.staged, record.stage.capture.staged),
             stage_to_encode_ns: record
                 .stage
                 .encode
@@ -299,11 +299,26 @@ impl Receipts {
             },
             capture_to_handoff: local,
             remainder,
-            expires_at_ns: observation
-                .reading
-                .expires_at_ns
-                .min(origin.checked_add(own_expiry)?),
+            expires_at_ns: observation.reading.expires_at_ns,
         })
+    }
+}
+
+/// Relationship of the modeled source interval to the local staging tick.
+/// This labels observations, not a backend diagnosis or negative physical delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderSourceOrder {
+    BeforeStaging,
+    OverlapsStaging,
+    AfterStaging,
+}
+impl SenderSourceOrder {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BeforeStaging => "source_before_staging",
+            Self::OverlapsStaging => "source_overlaps_staging",
+            Self::AfterStaging => "source_after_staging",
+        }
     }
 }
 
@@ -314,25 +329,34 @@ impl Receipts {
 pub struct SenderStageObservation {
     pub peer: LatencySnapshot,
     pub source_time_ns: u64,
+    pub source_uncertainty_ns: u64,
+    pub source_order: SenderSourceOrder,
     pub staged_ns: u64,
     /// Encode entry of the marked source, preserved through codec lookahead.
     pub encode_entry_ns: u64,
-    pub handoff_lower_ns: u64,
-    pub handoff_upper_ns: u64,
-    pub capture_to_stage: LatencyBounds,
+    /// Lower sample immediately before the guarded send call, including seal/retries.
+    pub send_call_lower_ns: u64,
+    /// Upper sample immediately after that call accepted one complete UDP primary.
+    pub send_call_upper_ns: u64,
+    pub capture_to_stage: Option<LatencyBounds>,
     pub stage_to_encode_ns: u64,
     pub encode_to_handoff: LatencyBounds,
-    pub capture_to_handoff: LatencyBounds,
-    pub remainder: LatencyBounds,
+    pub capture_to_handoff: Option<LatencyBounds>,
+    pub remainder: Option<LatencyBounds>,
     pub expires_at_ns: u64,
 }
 impl std::fmt::Display for SenderStageObservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f,"sender_stage=first_tagged_primary_handoff source_time_ns={} staged_ns={} encode_entry_ns={} handoff_lower_ns={} handoff_upper_ns={} capture_stage_lower_ns={} capture_stage_upper_ns={} stage_encode_ns={} encode_handoff_lower_ns={} encode_handoff_upper_ns={} capture_handoff_lower_ns={} capture_handoff_upper_ns={} remainder_lower_ns={} remainder_upper_ns={} expires_at_ns={}",
-            self.source_time_ns,self.staged_ns,self.encode_entry_ns,self.handoff_lower_ns,self.handoff_upper_ns,
-            self.capture_to_stage.lower_ns,self.capture_to_stage.upper_ns,self.stage_to_encode_ns,
-            self.encode_to_handoff.lower_ns,self.encode_to_handoff.upper_ns,self.capture_to_handoff.lower_ns,self.capture_to_handoff.upper_ns,
-            self.remainder.lower_ns,self.remainder.upper_ns,self.expires_at_ns)
+        let observation = self.peer.observation.ok_or(std::fmt::Error)?;
+        let lower = |v: Option<LatencyBounds>| v.map_or(-1, |v| i128::from(v.lower_ns));
+        let upper = |v: Option<LatencyBounds>| v.map_or(-1, |v| i128::from(v.upper_ns));
+        write!(f,"sender_stage=first_tagged_primary_handoff peer_event_id={} peer_session={} peer_epoch={} peer_route={} peer_total_lower_ns={} peer_total_upper_ns={} source_time_ns={} source_uncertainty_ns={} source_order={} staged_ns={} encode_entry_ns={} send_call_lower_ns={} send_call_upper_ns={} capture_stage_lower_ns={} capture_stage_upper_ns={} stage_encode_ns={} encode_handoff_lower_ns={} encode_handoff_upper_ns={} capture_handoff_lower_ns={} capture_handoff_upper_ns={} remainder_lower_ns={} remainder_upper_ns={} expires_at_ns={}",
+            observation.event.id,self.peer.scope.session,self.peer.scope.epoch,self.peer.scope.route,
+            observation.reading.bounds.lower_ns,observation.reading.bounds.upper_ns,
+            self.source_time_ns,self.source_uncertainty_ns,self.source_order.label(),self.staged_ns,self.encode_entry_ns,self.send_call_lower_ns,self.send_call_upper_ns,
+            lower(self.capture_to_stage),upper(self.capture_to_stage),self.stage_to_encode_ns,
+            self.encode_to_handoff.lower_ns,self.encode_to_handoff.upper_ns,lower(self.capture_to_handoff),upper(self.capture_to_handoff),
+            lower(self.remainder),upper(self.remainder),self.expires_at_ns)
     }
 }
 
@@ -421,10 +445,10 @@ mod tests {
         );
         assert_eq!(
             first.capture_to_handoff,
-            LatencyBounds {
+            Some(LatencyBounds {
                 lower_ns: 290,
                 upper_ns: 410
-            }
+            })
         );
         assert!(receipts.record(stage(), timing, 600, 700, scope()));
         assert_eq!(
@@ -438,7 +462,11 @@ mod tests {
             lower_ns: 0,
             upper_ns: 1,
         };
-        assert!(receipts.join(impossible, scope(), 1000, 0).is_none());
+        assert!(receipts
+            .join(impossible, scope(), 1000, 0)
+            .unwrap()
+            .remainder
+            .is_none());
         assert!(receipts.record(
             stage(),
             CaptureTiming {
