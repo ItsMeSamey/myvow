@@ -4777,6 +4777,10 @@ impl Engine {
                 .unwrap_or_default();
             let capture_holes = live.worker.as_ref().map_or(0, Worker::capture_hole_frames);
             let _ = writeln!(io::stderr().lock(), "VOWAudio {event} pulse_capture_drop_frames_total={dropped_frames} pulse_capture_hole_frames_total={capture_holes} route_failed={route_failed} playback_open={playback_open} {pulse}");
+            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+            if let Some(stage)=live.session.sender_stage_snapshot() {
+                let _=writeln!(io::stderr().lock(),"VOWSenderStage {stage}");
+            }
         }
         let media_action_status = live.session.media_action_status();
         let (revision, media) = read_media(&live.session);

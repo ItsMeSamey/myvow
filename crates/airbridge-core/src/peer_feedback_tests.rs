@@ -387,3 +387,7 @@ fn reset_and_feedback_offer_observe_one_coherent_output_scope() {
         Timing::Unavailable
     );
 }
+
+#[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+#[path = "sender_stage_tests.rs"]
+mod sender_stage_tests;

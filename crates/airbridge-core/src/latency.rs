@@ -224,6 +224,8 @@ pub(crate) struct LocatedTag {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingTag {
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub(crate) stage: Option<crate::sender_stage::EncodeStage>,
     pub(crate) decoded_frame: u64,
     pub(crate) timing: CaptureTiming,
     pub(crate) epoch: u64,
@@ -232,11 +234,15 @@ pub(crate) struct PendingTag {
 
 #[derive(Clone, Copy)]
 pub(crate) struct PacketTag {
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub(crate) stage: Option<crate::sender_stage::EncodeStage>,
     audio: AudioTag,
     native_route: Option<NonZeroU64>,
 }
 
 impl PacketTag {
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub(crate) fn timing(self) -> CaptureTiming { self.audio.timing }
     pub(crate) fn encode_current(self, active_route: u64, cutoff: u64) -> Option<[u8; TAG_BYTES]> {
         if self
             .native_route
@@ -267,6 +273,8 @@ impl PendingTag {
         }
         let mark = pending.take()?;
         Some(PacketTag {
+            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+            stage: mark.stage,
             audio: AudioTag {
                 frame: mark.decoded_frame.checked_sub(first)? as usize,
                 timing: mark.timing,
@@ -401,7 +409,7 @@ impl PlaybackTags {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptureMark {
     pub(crate) cursor: usize,
     pub(crate) epoch: u64,
@@ -435,7 +443,7 @@ impl CaptureMark {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureOrigin {
     Timed(CaptureTiming),
     Since { before_ns: u64, route: NonZeroU64 },
@@ -489,10 +497,20 @@ impl CaptureOrigin {
 }
 
 #[derive(Default)]
-pub(crate) struct CaptureSlot(TagSlot);
+pub(crate) struct CaptureSlot(
+    TagSlot,
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))] AtomicU64,
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))] crate::sender_stage::AtomicWords<7>,
+);
 
 impl CaptureSlot {
     pub(crate) fn store(&self, mark: CaptureMark) {
+        #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+        { self.store_staged(mark, None); }
+        #[cfg(not(all(feature = "sender-stage-diagnostics", not(target_os = "android"))))]
+        self.store_mark(mark);
+    }
+    fn store_mark(&self, mark: CaptureMark) {
         let (timing, route) = match mark.origin {
             CaptureOrigin::Timed(timing) => (timing, 0),
             CaptureOrigin::Since { before_ns, route } => (
@@ -512,6 +530,31 @@ impl CaptureSlot {
         });
     }
 
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub(crate) fn store_staged(&self, mark: CaptureMark, stage: Option<crate::sender_stage::CaptureStage>) {
+        let sequence=self.1.load(Relaxed);
+        if sequence>u64::MAX-2 {
+            self.1.store(u64::MAX,Release);
+            self.store_mark(mark);
+            return;
+        }
+        self.1.store(sequence+1,Relaxed); fence(Release);
+        self.store_mark(mark);
+        if !self.2.store(stage.filter(|_|matches!(mark.origin,CaptureOrigin::Timed(_))).map_or([0;7],|stage|stage.words())) {
+            self.1.store(u64::MAX,Release);
+            return;
+        }
+        self.1.store(sequence+2,Release);
+    }
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub(crate) fn load_staged(&self) -> Option<(CaptureMark,Option<crate::sender_stage::CaptureStage>)> {
+        let sequence=self.1.load(Acquire);
+        if sequence==0 || sequence%2!=0 {return None;}
+        let mark=self.load()?;
+        let stage=self.2.load().and_then(crate::sender_stage::CaptureStage::from_words);
+        fence(Acquire);
+        (self.1.load(Relaxed)==sequence).then_some((mark,stage))
+    }
     pub(crate) fn load(&self) -> Option<CaptureMark> {
         let tag = self.0.load()?;
         Some(CaptureMark {
@@ -2695,6 +2738,8 @@ mod tests {
             route,
         };
         let mut pending = Some(PendingTag {
+            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+            stage: None,
             decoded_frame: 500,
             timing: original.resolve(7, 25 * MS).unwrap(),
             epoch: 1,
@@ -3282,6 +3327,8 @@ mod tests {
     #[test]
     fn pending_marker_crosses_variable_packet_boundary_once() {
         let mut mark = Some(PendingTag {
+            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+            stage: None,
             decoded_frame: 712,
             timing: source(),
             epoch: 2,
