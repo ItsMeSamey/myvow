@@ -139,6 +139,22 @@ pub(super) enum QuietPoll {
     Rendered,
 }
 
+// playback_capacity supplies a stable device generation and size only on the
+// current playing route with no active recovery. Keep both identities.
+fn quiet_reserve(capacity: Option<OutputCapacity>) -> Option<(u64, u64, usize)> {
+    let capacity = capacity?;
+    let route = capacity.playing_route?;
+    let (device, callback) = capacity.stable_callback?;
+    if callback != capacity.callback_frames
+        || !(1..=FRAME_SAMPLES / CHANNELS).contains(&callback)
+        || capacity.staging_advance != 0
+    {
+        return None;
+    }
+    let reserve = crate::PLAYOUT_TARGET_FRAMES.max(crate::playout::paired_callback_reserve(callback));
+    (capacity.route_frames >= reserve).then_some((route, device, callback))
+}
+
 impl Playback {
     pub(crate) fn note_silence(&mut self, span: SilenceSpan, now: Instant) {
         if span.first >= span.end
@@ -322,11 +338,10 @@ impl Playback {
         decoder: &mut PrimaryDecoder,
         span: SilenceSpan,
         pcm: &mut [i16; FRAME_SAMPLES],
-    ) {
+    ) -> bool {
         if span.format == PrimaryFormat::Opus {
             let (packet, length) = opus_quiet_packet(span.unit_bytes).expect("validated Opus profile");
-            decoder.decode_original(span.format, &packet[..length], pcm);
-            return;
+            return decoder.decode_original(span.format, &packet[..length], pcm) == 1;
         }
         let mut encoded = [0; MAX_PACKET];
         let minimum = span
@@ -335,7 +350,7 @@ impl Playback {
             .expect("validated LC3 silence profile");
         let size = silence::expand(&[span.unit_bytes], minimum, &mut encoded)
             .expect("validated canonical LC3 unit size");
-        decoder.decode_original(span.format, &encoded[..size], pcm);
+        decoder.decode_original(span.format, &encoded[..size], pcm) == 1
     }
 
     /// A scheduler or output device may have slept through a long certified
@@ -419,6 +434,23 @@ impl Playback {
         // Catch-up ends on the real capture clock. Punctual tagged quiet and
         // a rest received ahead in a burst keep their scheduled cadence.
         deadline.max((received + self.hold()).min(first.expires))
+    }
+
+    fn overdue_opus_quiet(&self, proof: Proof, deadline: Instant, now: Instant) -> bool {
+        if proof.span.format != PrimaryFormat::Opus || self.quiet.padding.is_some()
+            || deadline + FRAME_TIME > now || proof.refreshed + self.hold() > now
+        {
+            return false;
+        }
+        self.blocks.iter().min_by_key(|b| b.sequence).is_some_and(|first| {
+            first.sequence == proof.span.end
+                && first.format == PrimaryFormat::Opus && first.slots == 1
+                && first.signal && matches!(first.delivery, Delivery::Original)
+                // A closure received ahead of the source cadence can describe
+                // an intentional rest, even if this decode worker wakes late.
+                && deadline + FRAME_TIME <= first.first_received && now <= first.expires
+                && Decoder::valid_repeat_packet(first.parts().primary())
+        })
     }
 
     pub(super) fn render_quiet<Owner>(
@@ -520,10 +552,20 @@ impl Playback {
             self.schedule.wake = Some(now + crate::ACTIVE_RECEIVE_WAIT);
             return QuietPoll::Wait;
         }
-        self.quiet.last_output = Some(now);
         let mut pcm = [0i16; FRAME_SAMPLES];
+        let mut elapsed = false;
         if !padding {
-            Self::decode_quiet(&mut self.decoder, span, &mut pcm);
+            let decoded = Self::decode_quiet(&mut self.decoder, span, &mut pcm);
+            // Keep every Opus predictor step. An exact dictionary packet can
+            // still contain overlap or comfort noise from the preceding note.
+            elapsed = decoded && self.overdue_opus_quiet(proof, deadline, now)
+                && pcm.iter().all(|&sample| sample == 0)
+                && quiet_reserve(capacity).is_some_and(|scope| {
+                    // A callback can drain the reserve or a new device can
+                    // take over during decode. An ordinary write still uses
+                    // the original publication owner if this check fails.
+                    quiet_reserve(snapshot().1) == Some(scope)
+                });
             self.next = Some(next + 1);
             self.fade_in = false;
         } else {
@@ -552,21 +594,27 @@ impl Playback {
             padded.count += 1;
             self.quiet.padding = Some(padded);
         }
-        output(
-            owner,
-            &pcm,
-            // An unverified future interval is fallback audio. It counts as
-            // neither received data nor a proven packet loss.
-            padding,
-            0,
-            None,
-            OutputState {
-                buffered: false,
-                interrupts_clean_playback: padding,
-                measured_recovery: None,
-                timing_recovery: 0,
-            },
-        );
+        if elapsed {
+            self.quiet.catchup_run = Some(span.first);
+            self.decode_evidence.retired_silent_frames += frames as u64;
+        } else {
+            self.quiet.last_output = Some(now);
+            output(
+                owner,
+                &pcm,
+                // An unverified future interval is fallback audio. It counts as
+                // neither received data nor a proven packet loss.
+                padding,
+                0,
+                None,
+                OutputState {
+                    buffered: false,
+                    interrupts_clean_playback: padding,
+                    measured_recovery: None,
+                    timing_recovery: 0,
+                },
+            );
+        }
         self.schedule.protection = None;
         self.schedule.original_frontier = None;
         self.concealed = 0;
@@ -582,10 +630,14 @@ impl Playback {
 }
 
 #[cfg(test)]
+#[path = "opus_quiet_retirement_tests.rs"]
+mod opus_quiet_retirement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn packet(
+    pub(super) fn packet(
         sequence: u64,
         signal: bool,
         plan: PrimaryEncoding,
@@ -607,7 +659,7 @@ mod tests {
         .concat()
     }
 
-    fn render(playback: &mut Playback, now: Instant) -> Vec<i16> {
+    pub(super) fn render(playback: &mut Playback, now: Instant) -> Vec<i16> {
         let mut samples = Vec::new();
         playback.drain(now, |pcm, _| samples.extend_from_slice(pcm));
         samples
