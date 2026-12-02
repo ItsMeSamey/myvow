@@ -164,8 +164,9 @@ mod tests {
     use super::*;
     use std::time::Instant;
     fn point(base: Instant, active_ms: u64, age_ms: u64) -> Time {
+        let age = Stamp::from_ns(age_ms * 1_000_000);
         Time { active: base + Duration::from_millis(active_ms),
-            age: Stamp::from_ns(age_ms * 1_000_000), uncertainty: Duration::ZERO }
+            age, deadline_age: age, uncertainty: Duration::ZERO }
     }
     #[test]
     fn suspend_rejects_old_ping_but_fresh_post_resume_probe_recovers() {

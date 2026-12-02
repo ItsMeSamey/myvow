@@ -3809,7 +3809,7 @@ impl Receiver {
         if self.returns.receive_only {
             if s.retained_playback_live_at(now) {
                 let evidence = self.returns.receive_only_confirmation
-                    .or_else(|| s.rtt_evidence.fence().zip(now.age));
+                    .or_else(|| s.rtt_evidence.fence().zip(now.deadline_age));
                 self.returns.receive_only_confirmation = evidence;
                 if let Some((echo, rtt)) = evidence.and_then(|(fence, entered)| {
                     s.rtt_evidence.confirmed_after(generation, fence, entered, now)
@@ -3821,7 +3821,7 @@ impl Receiver {
                             && stop_deadline.is_none_or(|end| committed.active >= end)
                             && committed.active >= echo.active
                             && echo.age.is_some_and(|age| {
-                                committed.age_since(age).is_some_and(|age| age <= Duration::from_millis(750))
+                                committed.deadline_since(age).is_some_and(|age| age <= Duration::from_millis(750))
                             })
                     }) {
                         self.returns.receive_only = false;
@@ -3851,7 +3851,7 @@ impl Receiver {
                 let Some(fence) = s.rtt_evidence.fence() else { return; };
                 let Some(address) = s.try_peer_address() else { return; };
                 let committed = commit();
-                if let Some(age) = committed.age.filter(|_|live(&address) && !episode.expired(committed)) {
+                if let Some(age) = committed.deadline_age.filter(|_|live(&address) && !episode.expired(committed)) {
                     episode.scope = scope;
                     episode.fence = fence;
                     episode.entered = age;
@@ -3944,7 +3944,7 @@ impl Receiver {
                     && !episode.expired(committed)
                     && s.return_path.qualifies(scope, committed)
                 {
-                    episode.entered = committed.age.unwrap();
+                    episode.entered = committed.deadline_age.unwrap();
                     episode.original_entry = committed;
                     self.returns.episode = Some(episode);
                     s.return_path.enter(episode);
@@ -3961,7 +3961,7 @@ impl Receiver {
                 if let Some(native) = self.current_native_output(s, committed).filter(|native| {
                     self.returns.episode.is_some_and(|episode| {
                         episode.expired(committed) && native.received.active > episode.original_entry.active
-                            && native.received.age.zip(episode.original_entry.age)
+                            && native.received.age.zip(episode.original_entry.deadline_age)
                                 .is_some_and(|(received, entered)| received > entered)
                     })
                 }) {
@@ -3974,7 +3974,7 @@ impl Receiver {
                     self.returns.episode = None;
                     self.returns.receive_only = true;
                     self.returns.last = Some(native.received);
-                    self.returns.receive_only_confirmation = s.rtt_evidence.fence().zip(committed.age);
+                    self.returns.receive_only_confirmation = s.rtt_evidence.fence().zip(committed.deadline_age);
                     drop(address);
                     s.wake_sender();
                     return;
@@ -4614,7 +4614,8 @@ impl Receiver {
                         && self.returns.last.is_some_and(|last| {
                             feedback_ingress.active > last.active && feedback_ingress.age > last.age
                         })
-                        && feedback_ingress.age.is_some_and(|at| accepted_at.fresh(at, LINK_TIMEOUT))
+                        && feedback_ingress.age.and_then(|at| accepted_at.deadline_since(at))
+                            .is_some_and(|age| age < LINK_TIMEOUT)
                         && accepted_at.active.checked_duration_since(feedback_ingress.active)
                             .is_some_and(|age| age < LINK_TIMEOUT)
                     {

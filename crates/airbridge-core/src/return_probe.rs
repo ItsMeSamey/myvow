@@ -47,12 +47,17 @@ pub(super) fn now() -> EvidenceTime {
 // Checking already-witnessed absolute cutoffs needs no receipt bracket.
 pub(super) fn deadline_now() -> EvidenceTime {
     #[cfg(test)]
+    if let Some(sample) = crate::tests::primary_return_blackout::test_evidence_time() {
+        return sample;
+    }
+    #[cfg(test)]
     if let Some(at) = crate::tests::primary_return_blackout::control_time() {
         return EvidenceTime::model(at);
     }
     EvidenceTime {
         active: Instant::now(),
-        age: super::evidence_time::age_now(),
+        age: None,
+        deadline_age: super::evidence_time::age_now(),
         uncertainty: Duration::MAX,
     }
 }
@@ -119,7 +124,7 @@ impl Tx {
             .try_lock()
             .ok()
             .and_then(|slot| *slot)
-            .is_some_and(|(s, at)| s == scope && now.fresh(at, HEARTBEAT))
+            .is_some_and(|(s, at)| s == scope && now.deadline_since(at).is_some_and(|age| age < HEARTBEAT))
     }
     pub fn enter(&self, episode: Episode) {
         let generation = episode.scope.generation;
@@ -209,7 +214,7 @@ pub(super) struct Episode {
 }
 impl Episode {
     pub fn new(scope: Scope, fence: u64, anchor: EvidenceTime, now: EvidenceTime) -> Option<Self> {
-        let age = now.age_since(anchor.age?)?;
+        let age = now.deadline_since(anchor.age?)?;
         let active = now.active.checked_duration_since(anchor.active)?;
         if active < LINK_TIMEOUT || active >= FINAL || age < LINK_TIMEOUT || age >= FINAL {
             return None;
@@ -218,7 +223,7 @@ impl Episode {
             scope,
             original_scope: scope,
             fence,
-            entered: now.age?,
+            entered: now.deadline_age?,
             original_entry: now,
             anchor,
             recovered: None,
@@ -243,7 +248,9 @@ impl Episode {
         now.active
             .checked_duration_since(self.anchor.active)
             .is_none_or(|age| age >= limit)
-            || self.anchor.age.is_none_or(|stamp| !now.fresh(stamp, limit))
+            || self.anchor.age
+                .and_then(|stamp| now.deadline_since(stamp))
+                .is_none_or(|age| age >= limit)
     }
 }
 #[derive(Default)]
@@ -277,11 +284,8 @@ impl State {
             || ingress.active > handled.active
             || episode.expired(handled)
             || ingress.age.is_some_and(|stamp| {
-                episode
-                    .original_entry
-                    .age
-                    .is_some_and(|entry| stamp < entry)
-                    || handled.age.is_some_and(|end| stamp > end)
+                episode.original_entry.age.is_some_and(|entry| stamp < entry)
+                    || handled.deadline_age.is_some_and(|end| stamp > end)
             })
         {
             return false;
@@ -331,7 +335,10 @@ mod tests {
         let extension = episode.continuation(t(4050)).unwrap();
         tx.continue_on_socket(extension, Some(scope));
         tx.primary(scope, t(7349));
+        let unpaired = |ms| EvidenceTime { age: None, ..t(ms) };
         assert!(tx.permits_capture(scope, || t(7349)));
+        assert!(tx.permits_capture(scope, || unpaired(7349)));
+        assert!(!tx.permits_capture(scope, || unpaired(7350)));
         assert!(!tx.permits_capture(scope, || t(7350)));
         assert!(!tx.permits_capture(scope, || t(7349).with_age(t(7350).age.unwrap())));
         assert!(!tx.recovery_live(scope.generation, t(7350)));
@@ -395,8 +402,9 @@ mod tests {
             age: None,
             ..t(3500)
         };
-        assert!(!state.ordinary(no_age, no_age)); // strict commit still needs a known hard cutoff
-        assert!(state.ordinary(no_age, t(3501)));
+        let unreadable = EvidenceTime { deadline_age: None, ..no_age };
+        assert!(!state.ordinary(no_age, unreadable));
+        assert!(state.ordinary(no_age, no_age));
         assert!(state.ordinary(t(3499), t(3502)));
         assert!(!state.poll_before_drain(t(6502)));
         let unknown = EvidenceTime {
@@ -417,11 +425,51 @@ mod tests {
             t(0),
             EvidenceTime {
                 age: None,
+                deadline_age: None,
                 ..t(3000)
             }
         )
         .is_none());
     }
+    #[test]
+    fn wide_measurement_brackets_do_not_expire_a_known_grace_deadline() {
+        let base = Instant::now();
+        let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+        let unpaired = |ms| EvidenceTime {
+            age: None,
+            uncertainty: Duration::MAX,
+            ..t(ms)
+        };
+        let sender = Tx::default();
+        let delayed_anchor = EvidenceTime {
+            deadline_age: t(5000).deadline_age,
+            ..unpaired(0)
+        };
+        // Five seconds suspended and three awake since the original event.
+        let resumed = t(3000).with_age(t(8000).age.unwrap());
+        assert!(Episode::new(scope(), 9, delayed_anchor, resumed).is_none());
+        sender.primary(scope(), unpaired(2990));
+        assert!(!sender.qualifies(scope(), unpaired(3000)));
+        sender.primary(scope(), t(2990));
+        assert!(sender.qualifies(scope(), unpaired(3000)));
+        let episode = Episode::new(scope(), 9, t(0), unpaired(3000)).unwrap();
+
+        assert!(!episode.expired(unpaired(4049)));
+        assert!(episode.expired(unpaired(4050)));
+        assert!(episode.expired(EvidenceTime {
+            deadline_age: t(4050).deadline_age,
+            ..unpaired(3200)
+        }));
+        assert!(episode.expired(EvidenceTime {
+            deadline_age: None,
+            ..unpaired(3200)
+        }));
+        assert!(episode.expired(EvidenceTime {
+            deadline_age: t(4049).deadline_age,
+            ..unpaired(4050)
+        }));
+    }
+
     #[test]
     fn only_a_unique_exact_echo_with_a_confirmed_post_fence_send_can_restore_return() {
         use crate::rtt_evidence::Evidence;

@@ -289,6 +289,38 @@ fn spent_receive_with_unknown_age_preserves_stock_timer_but_cannot_confirm_the_e
 }
 
 #[test]
+fn admitted_pong_keeps_the_link_when_only_the_measurement_bracket_failed() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    enter(&mut rx, s, base);
+    let unpaired = EvidenceTime {
+        age: None,
+        uncertainty: Duration::MAX,
+        ..t(3500)
+    };
+    let generation = rx.returns.generation;
+    rx.return_tick_with(s, unpaired, || unpaired);
+    assert_eq!(s.current_peer(), Some(peer));
+    assert!(!rx.returns.episode.unwrap().has_recovered());
+
+    let pong = seal(&remote, Kind::Pong, &u64::MAX.to_le_bytes());
+    receive(&mut rx, s, peer, unpaired, pong.clone());
+    assert!(rx.returns.episode.unwrap().has_recovered());
+    assert_eq!(rx.last_seen, t(3500).active);
+    assert!(session.stats().return_unconfirmed);
+    assert!(session.stats().rtt_ms.is_none());
+
+    // Fresh ordinary ingress renewed the active timer. This replay cannot.
+    receive(&mut rx, s, peer, t(6200), pong);
+    rx.return_tick_with(s, t(6499), || t(6499));
+    assert_eq!(s.current_peer(), Some(peer));
+    assert_eq!(rx.returns.generation, generation);
+    rx.return_tick_with(s, t(6500), || t(6500));
+    assert!(s.current_peer().is_none());
+}
+
+#[test]
 fn explicit_stop_or_retirement_wins_a_pending_timeout_publication() {
     for stopped in [false, true] {
         let (session, _remote, mut rx, peer, base) = bound();
@@ -742,8 +774,12 @@ fn quiet_current_ingress_retains_receive_and_fresh_echo_restores_transport_in_pl
     let span = crate::silence_run::SilenceSpan {
         first: 23, end: 30, format: codec::PrimaryEncoding::new(64_000, 1).format, unit_bytes: 80,
     };
-    with_control_clock(t(8_000).active, || {
-        receive(&mut rx, s, peer, t(8_000), seal(&remote, Kind::SilenceSpan, &span.bytes()));
+    let mut quiet = seal(&remote, Kind::SilenceSpan, &span.bytes());
+    let quiet_frame = s.wire.open(&mut quiet).unwrap();
+    let handled = EvidenceTime { age: None, ..t(8_000) };
+    crate::tests::primary_return_blackout::with_evidence_time(handled, || {
+        rx.handle_with_ingress(s, peer.addr, quiet_frame, t(8_000));
+        assert!(session.is_receive_only());
     });
     assert_eq!(rx.returns.last.unwrap().active, t(8_000).active);
     for tick in [9_500, 11_000, 12_500] {

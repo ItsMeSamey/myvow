@@ -177,7 +177,7 @@ impl State {
         let owner = self.retained_id();
         owner != 0 && self.active() == Some(owner)
             && self.retained_route.load(Ordering::Relaxed) == route
-            && now.age.is_some_and(|age| age.ns() < self.retained_age_limit.load(Ordering::Acquire))
+            && now.deadline_age.is_some_and(|age| age.ns() < self.retained_age_limit.load(Ordering::Acquire))
             && active_ns(now.active, start) < self.retained_active_limit.load(Ordering::Relaxed)
             && self.retained_id() == owner
     }
@@ -196,7 +196,8 @@ pub(super) struct NativeOriginal {
 
 impl NativeOriginal {
     pub(super) fn fresh(self, now: EvidenceTime) -> bool {
-        self.received.age.is_some_and(|age| now.fresh(age, LINK_TIMEOUT))
+        self.received.age.and_then(|age| now.deadline_since(age))
+            .is_some_and(|age| age < LINK_TIMEOUT)
             && now.active.checked_duration_since(self.received.active)
                 .is_some_and(|age| age < LINK_TIMEOUT)
     }
