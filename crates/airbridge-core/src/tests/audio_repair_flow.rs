@@ -208,7 +208,9 @@ fn generated_from_pcm(
                     }
                 }
             },
-            false,
+            // This fixture advances an injected Instant; evidence and wire
+            // timestamps must use the same deterministic clock domain.
+            true,
         );
     }
     s.set_peer(None);
