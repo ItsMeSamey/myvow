@@ -75,6 +75,61 @@ fn audio_worker_observes_committed_peer_and_pcm_during_peer_publication() {
 }
 
 #[test]
+fn unbound_retirement_loses_to_a_binding_published_after_the_stats_sample() {
+    let session = paused_capture_sender();
+    let shared = &session.inner;
+    shared.stopped.store(false, Ordering::Release);
+    let peer = Peer { addr: bind(), epoch: [6; 16] };
+    shared.set_peer(Some(peer));
+    shared.set_peer(None);
+    assert!(session.stats().peer.is_none());
+    // Authenticated publication holds the same lock at its final handoff.
+    shared.publish_peer(Some(peer), TransitionAges::default(), || {
+        assert_eq!(session.try_retire_if_unbound(), None);
+    });
+    assert_eq!(
+        session.try_retire_if_unbound(),
+        Some(UnboundRetirement::Bound(peer.addr))
+    );
+    assert!(session.has_bound_peer());
+    assert!(!shared.stopped.load(Ordering::Acquire));
+}
+
+#[test]
+fn terminal_unbound_retirement_excludes_a_late_binding_and_its_announcement() {
+    for goodbye in [false, true] {
+        let session = paused_capture_sender();
+        let shared = &session.inner;
+        shared.stopped.store(false, Ordering::Release);
+        let peer = Peer { addr: bind(), epoch: [7; 16] };
+        shared.set_peer(Some(peer));
+        shared.set_peer(None);
+        shared.same_socket_retry_until.store(u64::MAX, Ordering::Release);
+        assert!(session.keep_socket_after_soft_timeout());
+        assert!(session.stats().peer.is_none());
+        shared.remote_disconnected.store(goodbye, Ordering::Release);
+        let expected = if goodbye {
+            UnboundRetirement::RemoteDisconnected
+        } else {
+            UnboundRetirement::Retired
+        };
+        assert_eq!(session.try_retire_if_unbound(), Some(expected));
+        // Put publication on the other side of the retirement boundary.
+        let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+        shared.publish_peer(Some(peer), TransitionAges::default(), || {
+            panic!("retired session announced a binding")
+        });
+        assert_eq!(shared.current_peer(), None);
+        assert!(!session.has_bound_peer());
+        assert!(shared.stopped.load(Ordering::Acquire));
+        assert_eq!(
+            shared.audio_evidence.link_generation.load(Ordering::Acquire),
+            generation
+        );
+    }
+}
+
+#[test]
 fn only_a_bound_peers_own_ping_advertises_its_decoder() {
     let session = Session::start(Config {
         bind: bind(),

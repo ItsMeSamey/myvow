@@ -22,7 +22,7 @@ use airbridge_core::{
     AudioPreferences, AudioRoute, AudioRouteRequest, AudioRouteResult, AudioRouteStatus, Config,
     LatencyObservation, LatencyOrigin, LatencyScope, LatencySnapshot, MediaAction,
     MediaActionStatus, MediaPlayback, MediaPlayer, MediaSeek, MediaSnapshot, OpusSignal,
-    SendChannels, SendCodec, Session, SoftTimeoutState, Stats, PLAYBACK_GAIN_MAX_PERCENT,
+    SendChannels, SendCodec, Session, SoftTimeoutState, Stats, UnboundRetirement, PLAYBACK_GAIN_MAX_PERCENT,
     PLAYBACK_GAIN_MIN_PERCENT, SEND_CODEC_BITRATES_KBPS,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -4698,6 +4698,14 @@ impl Engine {
     }
 
     fn poll_link_transport(&mut self, now: Instant) -> bool {
+        self.poll_link_transport_with(now, Session::try_retire_if_unbound)
+    }
+
+    fn poll_link_transport_with(
+        &mut self,
+        now: Instant,
+        retire_if_unbound: impl FnOnce(&Session) -> Option<UnboundRetirement>,
+    ) -> bool {
         let Some(live) = &mut self.live else {
             return false;
         };
@@ -4706,6 +4714,42 @@ impl Engine {
         if opening_timed_out && sampled.peer.is_none() && !sampled.remote_disconnected {
             // Authentication can finish while diagnostics and audio state are read.
             live.view.stats = live.session.stats();
+        }
+        let selected_elsewhere = self.desired.as_ref().is_some_and(|desired| {
+            desired.view.id != live.view.id
+                || !live.view.peer.as_ref().is_some_and(|peer| peer.id == desired.view.peer.id)
+        });
+        let pending_elsewhere = self.state.pending.as_ref().is_some_and(|pending| {
+            pending.id != live.view.session_id
+                || !live.view.peer.as_ref().is_some_and(|peer| peer.id == pending.device.id)
+        });
+        let superseded = selected_elsewhere || pending_elsewhere;
+        let remembered = self.desired.as_ref().is_some_and(|desired| desired.remembered);
+        if live.has_connected && sampled.peer.is_none() && (!remembered || superseded) {
+            // The earlier stats predate media and worker polling. Claim terminal
+            // absence against peer publication before removing anything it owns.
+            match retire_if_unbound(&live.session) {
+                None => return false,
+                Some(UnboundRetirement::Bound(peer)) => {
+                    live.view.stats.peer = Some(peer);
+                    live.view.stats.remote_disconnected = false;
+                    if superseded {
+                        return true;
+                    }
+                }
+                Some(retired) => {
+                    if superseded {
+                        self.live = None;
+                    } else if retired == UnboundRetirement::RemoteDisconnected {
+                        return self.finish_remote_disconnect();
+                    } else {
+                        let peer = live.view.peer.clone();
+                        self.clear_connection();
+                        self.set_peer_notice(peer, Notice::Error("Peer disconnected.".into()));
+                    }
+                    return true;
+                }
+            }
         }
         let stats = live.view.stats;
         let changed = stats != sampled;
@@ -4743,16 +4787,6 @@ impl Engine {
             return changed;
         }
 
-        let recoverable = self
-            .desired
-            .as_ref()
-            .is_some_and(|desired| desired.remembered);
-        if !recoverable {
-            let peer = live.view.peer.clone();
-            self.clear_connection();
-            self.set_peer_notice(peer, Notice::Error("Peer disconnected.".into()));
-            return true;
-        }
         match live.soft_recovery_deadline {
             None => {
                 // The authenticated session can resume on the same route without a new offer.
@@ -8444,6 +8478,86 @@ mod tests {
             engine.incoming_offer_action(&offer),
             IncomingOfferAction::RecoveryUnavailable
         );
+    }
+
+    fn unsaved_established_link() -> Engine {
+        let mut engine = Engine {
+            state: DaemonSnapshot {
+                direction: Direction::Paused,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        start_host(&mut engine, PairingKey::generate().unwrap());
+        let live = engine.live.as_mut().unwrap();
+        live.has_connected = true;
+        assert!(live.view.stats.peer.is_none());
+        engine.desired = Some(ConnectionIntent::new(
+            live.view.id.clone(),
+            live.view.peer.clone().unwrap(),
+            true,
+            false,
+        ));
+        engine
+    }
+
+    #[test]
+    fn unsaved_link_defers_a_busy_confirmation_and_keeps_the_current_binding() {
+        let mut engine = unsaved_established_link();
+        let owner = Arc::clone(&engine.live.as_ref().unwrap().session);
+        let now = Instant::now();
+        assert!(!engine.poll_link_transport_with(now, |session| {
+            assert!(std::ptr::eq(session, owner.as_ref()));
+            None
+        }));
+        assert!(engine.poll_link_transport_with(now, |session| {
+            assert!(std::ptr::eq(session, owner.as_ref()));
+            Some(UnboundRetirement::Bound(LOOPBACK))
+        }));
+        let live = engine.live.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&owner, &live.session));
+        assert_eq!(live.view.stats.peer, Some(LOOPBACK));
+        assert!(live.soft_recovery_deadline.is_none());
+        assert!(!engine.desired.as_ref().unwrap().remembered);
+        assert!(engine.state.peer_notice.is_none());
+    }
+
+    #[test]
+    fn unsaved_link_retires_confirmed_absence_without_a_recovery_window() {
+        let mut engine = unsaved_established_link();
+        assert!(engine.poll_link_transport(Instant::now()));
+        assert!(engine.live.is_none() && engine.desired.is_none());
+        assert_eq!(
+            engine.state.peer_notice.unwrap().message,
+            Notice::Error("Peer disconnected.".into())
+        );
+
+        let mut engine = unsaved_established_link();
+        assert!(engine.poll_link_transport_with(Instant::now(), |_| {
+            Some(UnboundRetirement::RemoteDisconnected)
+        }));
+        assert!(engine.live.is_none() && engine.desired.is_none());
+        assert_eq!(
+            engine.state.peer_notice.unwrap().message,
+            Notice::Info("Peer disconnected.".into())
+        );
+    }
+
+    #[test]
+    fn superseded_unsaved_link_cannot_clear_another_selection_or_pending_offer() {
+        let mut engine = unsaved_established_link();
+        let desired = engine.desired.as_mut().unwrap();
+        desired.view.id = "replacement".into();
+        engine.state.pending = Some(Pending {
+            id: "replacement-offer".into(),
+            device: desired.view.peer.clone(),
+            direction: OfferDirection::Outgoing,
+        });
+        assert!(engine.poll_link_transport(Instant::now()));
+        assert!(engine.live.is_none());
+        assert_eq!(engine.desired.unwrap().view.id, "replacement");
+        assert_eq!(engine.state.pending.unwrap().id, "replacement-offer");
+        assert!(engine.state.peer_notice.is_none());
     }
 
     #[test]

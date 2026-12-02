@@ -241,6 +241,14 @@ pub enum SoftTimeoutState {
     RemoteDisconnected,
 }
 
+/// Result of attempting to retire a session whose previous peer went away.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnboundRetirement {
+    Bound(SocketAddr),
+    Retired,
+    RemoteDisconnected,
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -335,6 +343,7 @@ struct Peer {
 
 #[derive(Default)]
 struct PeerAddress {
+    retired_unbound: bool,
     transition_ages: TransitionAges,
     current: Option<Peer>,
     last_confirmed: Option<Peer>,
@@ -906,6 +915,31 @@ impl Session {
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         Some(s.soft_timeout_state(&peer))
+    }
+
+    /// Retire this session only if the native peer is still absent. A pending
+    /// same-socket retry is not a binding. Contention defers the decision.
+    /// Ordinary shutdown joins the workers separately, outside the peer lock.
+    pub fn try_retire_if_unbound(&self) -> Option<UnboundRetirement> {
+        let s = &self.inner;
+        let mut address = match s.peer.try_lock() {
+            Ok(peer) => peer,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if let Some(peer) = address.current {
+            return Some(UnboundRetirement::Bound(peer.addr));
+        }
+        address.retired_unbound = true;
+        s.stopped.store(true, Ordering::Release);
+        let goodbye = s.remote_disconnected.load(Ordering::Acquire);
+        drop(address);
+        s.wake_sender();
+        Some(if goodbye {
+            UnboundRetirement::RemoteDisconnected
+        } else {
+            UnboundRetirement::Retired
+        })
     }
 
     /// Discard audio queued for an old output route before starting a replacement device.
@@ -2196,6 +2230,9 @@ impl Shared {
         let mut wake_routes = false;
         {
             let mut address = self.peer.lock().unwrap();
+            if peer.is_some() && address.retired_unbound {
+                return;
+            }
             let mut reader = self.capture_reader.lock().unwrap();
             reader.clear(&self.capture);
             // Retire only the old binding's published input. The producer uses
