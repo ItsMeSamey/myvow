@@ -5166,15 +5166,25 @@ impl Engine {
     }
 
     fn offer(&mut self, peer_id: &str) -> io::Result<()> {
-        let Some(discovery) = &self.discovery else {
-            return Err(stale_action("VOW discovery is unavailable."));
+        // The frontend may still show Connect while this peer's link or request
+        // is being published. An outstanding incoming consent prompt still
+        // requires its own Respond command.
+        let already_selected = match &self.state.pending {
+            Some(pending) => self.state.approved && pending.device.id == peer_id,
+            None => self.connection_peer().is_some_and(|peer| peer.id == peer_id),
         };
+        if already_selected {
+            return Ok(());
+        }
         if self.live.is_some() || self.state.pending.is_some() || self.desired.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "A connection or request is already active.",
             ));
         }
+        let Some(discovery) = &self.discovery else {
+            return Err(stale_action("VOW discovery is unavailable."));
+        };
         let peer = self
             .state
             .peers
@@ -8285,6 +8295,88 @@ mod tests {
     }
 
     #[test]
+    fn repeated_connect_keeps_the_same_approved_request_and_recovery_schedule() {
+        let peer = Peer {
+            id: TEST_PREFERENCE_PEER_ID.into(),
+            name: "Phone".into(),
+            kind: PeerKind::Android,
+        };
+        let other = Peer {
+            id: "other".into(),
+            ..peer.clone()
+        };
+        let connect = |peer: &Peer| DaemonCommand::Connect {
+            peer_id: peer.id.clone(),
+        };
+        let desired = ConnectionIntent::new("original-link".into(), peer.clone(), true, true);
+        let mut engine = Engine {
+            desired: Some(desired),
+            ..Default::default()
+        };
+        for direction in [OfferDirection::Outgoing, OfferDirection::Incoming] {
+            engine.state.pending = Some(Pending {
+                id: "original-offer".into(),
+                device: peer.clone(),
+                direction,
+            });
+            engine.state.approved = true;
+            let pending = engine.state.pending.clone();
+            engine.apply(connect(&peer)).unwrap();
+            assert!(engine.state.pending == pending);
+            assert!(engine.state.approved);
+            assert_eq!(
+                engine.apply(connect(&other)).unwrap_err().kind(),
+                io::ErrorKind::ResourceBusy
+            );
+            assert!(engine.state.pending == pending);
+        }
+
+        engine.state.pending = None;
+        engine.state.approved = false;
+        let desired = engine.desired.as_mut().unwrap();
+        desired.accepted_by_both = true;
+        desired.schedule(Instant::now(), Duration::ZERO);
+        let schedule = (desired.retry_at, desired.retry_delay);
+        engine.apply(connect(&peer)).unwrap();
+        assert!(engine.state.pending.is_none());
+        let desired = engine.desired.as_ref().unwrap();
+        assert_eq!(desired.view.id, "original-link");
+        assert_eq!((desired.retry_at, desired.retry_delay), schedule);
+        assert!(desired.accepted_by_both);
+    }
+
+    #[test]
+    fn connect_does_not_consent_to_a_same_peer_incoming_prompt() {
+        let peer = Peer {
+            id: TEST_PREFERENCE_PEER_ID.into(),
+            name: "Phone".into(),
+            kind: PeerKind::Android,
+        };
+        let mut engine = Engine {
+            state: DaemonSnapshot {
+                pending: Some(Pending {
+                    id: "incoming".into(),
+                    device: peer.clone(),
+                    direction: OfferDirection::Incoming,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pending = engine.state.pending.clone();
+        assert_eq!(
+            engine
+                .apply(DaemonCommand::Connect { peer_id: peer.id })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert!(engine.state.pending == pending);
+        assert!(!engine.state.approved);
+        assert!(engine.desired.is_none());
+    }
+
+    #[test]
     fn incoming_recovery_preserves_a_live_link_and_allows_crossed_attempts() {
         let peer = Peer {
             id: TEST_PREFERENCE_PEER_ID.into(),
@@ -8316,6 +8408,13 @@ mod tests {
             engine.incoming_offer_action(&offer),
             IncomingOfferAction::Busy
         );
+        let session = Arc::clone(&engine.live.as_ref().unwrap().session);
+        engine
+            .apply(DaemonCommand::Connect {
+                peer_id: peer.id.clone(),
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&engine.live.as_ref().unwrap().session, &session));
         assert_eq!(engine.live.as_ref().unwrap().view.session_id, "test-link");
         let mut other = offer.clone();
         other.device.id = "different-peer".into();
