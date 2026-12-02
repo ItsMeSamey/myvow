@@ -83,7 +83,7 @@ pub(crate) fn playback_conflict(stage: ConflictStage, s: &Shared) {
     if let Some((_, hook)) = hook { hook(s); }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackReadPath {
     NoRender,
     Priming,
@@ -106,6 +106,14 @@ struct WatchedRead {
     cached_loads: std::collections::BTreeSet<usize>,
     path: PlaybackReadPath,
     source_frames: std::ops::Range<usize>,
+    untouched_frames: std::ops::Range<usize>,
+    buffered: Vec<BufferedContribution>,
+}
+
+struct BufferedContribution {
+    input: usize,
+    output: usize,
+    value: i16,
 }
 
 thread_local! {
@@ -120,10 +128,32 @@ pub(crate) fn observed_playback_path(path: PlaybackReadPath) {
     });
 }
 
-pub(crate) fn observed_playback_smoothing(source_frames: std::ops::Range<usize>) {
+pub(crate) fn observed_playback_smoothing(
+    source_frames: std::ops::Range<usize>,
+    untouched_frames: std::ops::Range<usize>,
+) {
     WATCHED_READ.with(|slot| {
         if let Some(read) = slot.borrow_mut().as_mut() {
             read.source_frames = source_frames;
+            read.untouched_frames = untouched_frames;
+        }
+    });
+}
+
+pub(crate) fn watching_playback_source(ring: &ring::SampleRing, cursor: Option<usize>) -> bool {
+    WATCHED_READ.with(|slot| slot.borrow().as_ref().is_some_and(|read| {
+        std::ptr::eq(read.ring, ring) && match cursor {
+            Some(cursor) => cursor < read.nominal_end
+                && read.ranges.iter().any(|range| range.contains(&cursor)),
+            None => !read.ranges.is_empty(),
+        }
+    }))
+}
+
+pub(crate) fn observed_buffered_contribution(input: usize, output: usize, value: i16) {
+    WATCHED_READ.with(|slot| {
+        if let Some(read) = slot.borrow_mut().as_mut() {
+            read.buffered.push(BufferedContribution { input, output, value });
         }
     });
 }
@@ -159,6 +189,7 @@ fn watch_playback<T>(
             ring, ranges, nominal_end: ring.nominal_write_cursor(),
             nominal_loads: Default::default(), overlay_loads: Default::default(), extra_loads: Default::default(), cached_loads: Default::default(),
             path: PlaybackReadPath::NoRender, source_frames: 0..0,
+            untouched_frames: 0..0, buffered: Vec::new(),
         }).is_none());
     });
     let output = f();
@@ -204,6 +235,7 @@ struct WatchedCallback {
     binding: u64,
     dropped: usize,
     exact_support: Vec<std::ops::Range<usize>>,
+    buffered_support: Vec<usize>,
     callback_accepted: bool,
     observed: WatchedRead,
 }
@@ -901,6 +933,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 let floor = r.playback_floor.load(Ordering::Acquire);
                 let route = r.playout.recovery_epoch();
                 let binding = r.audio_evidence.link_generation.load(Ordering::Acquire);
+                let owner = r.playback_owner.active();
                 let mut tentative = Vec::new();
                 let pull = || rx.consume_playback_supported::<true, _>(
                     &mut pcm, true, entry,
@@ -911,6 +944,7 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 let ((supplied, dropped, callback_accepted), observed) =
                     watch_playback(&r.playback, ranges, pull);
                 let callback_accepted = callback_accepted
+                    && r.playback_owner.active() == owner
                     && r.playout.recovery_epoch() == route
                     && r.audio_evidence.link_generation.load(Ordering::Acquire) == binding;
                 let mut custody = custody.borrow_mut();
@@ -930,12 +964,25 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
                 } else {
                     Vec::new()
                 };
+                let buffered_support = if callback_accepted && observed.path == PlaybackReadPath::Buffered {
+                    observed.buffered.iter().filter_map(|contribution| {
+                        let output = contribution.output;
+                        // The model uses default unity gain. Require the real
+                        // scalar to be unchanged by the remaining callback.
+                        (output < supplied
+                            && observed.untouched_frames.contains(&(output / CHANNELS))
+                            && pcm[output] == contribution.value).then_some(contribution.input)
+                    }).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 custody.rendered.extend(exact_support.iter().cloned().map(|range| (tick, range)));
+                custody.rendered.extend(buffered_support.iter().map(|&cursor| (tick, cursor..cursor + 1)));
                 if !observed.ranges.is_empty() {
                     custody.watched_reads.push(WatchedCallback {
                         at: tick, read_before, read_after: r.playback.read_cursor(),
                         write_before, floor, route, binding, supplied, dropped, exact_support,
-                        callback_accepted, observed,
+                        buffered_support, callback_accepted, observed,
                     });
                 }
                 supplied
@@ -1165,16 +1212,17 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                     let exact_support = callback.exact_support.iter()
                         .flat_map(|range| range.start.max(fifo.start)..range.end.min(fifo.end))
                         .collect::<BTreeSet<_>>().len();
+                    let buffered_support = callback.buffered_support.iter().filter(|cursor| fifo.contains(*cursor)).count();
                     let overlaps_fifo = callback.read_before < fifo.end && callback.write_before > fifo.start;
-                    if !overlaps_fifo && exact_support + nominal_loads + overlay_loads + extra_loads + cached_loads == 0 {
+                    if !overlaps_fifo && exact_support + buffered_support + nominal_loads + overlay_loads + extra_loads + cached_loads == 0 {
                         continue;
                     }
                     eprintln!(
-                        "retained callback read at_ms={} rx_generation={} route={} read={}..{} write={} floor={} supplied_scalars={} trim_frames={} callback_accepted={} path={:?} source_frames={:?} exact_supported_scalars={} nominal_loads={} overlay_loads={} extra_loads={} cached_loads={}",
+                        "retained callback read at_ms={} rx_generation={} route={} read={}..{} write={} floor={} supplied_scalars={} trim_frames={} callback_accepted={} path={:?} source_frames={:?} direct_supported_scalars={} buffered_supported_scalars={} nominal_loads={} overlay_loads={} extra_loads={} cached_loads={}",
                         callback.at, callback.binding, callback.route, callback.read_before,
                         callback.read_after, callback.write_before, callback.floor, callback.supplied,
                         callback.dropped, callback.callback_accepted, observed.path, observed.source_frames, exact_support,
-                        nominal_loads, overlay_loads, extra_loads, cached_loads,
+                        buffered_support, nominal_loads, overlay_loads, extra_loads, cached_loads,
                     );
                 }
                 assert!(exact_supported != 0, "retained source did not reach the callback");

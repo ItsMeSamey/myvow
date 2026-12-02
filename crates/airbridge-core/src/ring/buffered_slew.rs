@@ -95,14 +95,20 @@ impl BufferedReader {
                 |frame| {
                     if frame < plan.first_extra_output { plan.nominal_frames } else { available }
                 },
+                #[cfg(test)]
+                false,
             )
         } else if input.overlay.is_some() {
             self.render(
                 queue, start, &plan, output, phase, rate, |p| input.sample(p), |_| available,
+                #[cfg(test)]
+                false,
             )
         } else {
             self.render(
                 queue, start, &plan, output, phase, rate, |p| queue.raw_sample(p), |_| available,
+                #[cfg(test)]
+                true,
             )
         }
     }
@@ -148,6 +154,8 @@ impl BufferedReader {
         };
         Some(self.render(
             queue, start, &plan, output, phase, rate, |p| input.sample(p), |_| available,
+            #[cfg(test)]
+            false,
         ))
     }
 
@@ -161,6 +169,7 @@ impl BufferedReader {
         clock: Rate,
         source_sample: impl Fn(usize) -> i16,
         source_limit: impl Fn(usize) -> usize,
+        #[cfg(test)] trace_nominal: bool,
     ) -> (ResampledRead, u32) {
         let available = plan.usable_frames;
         let Rate {
@@ -187,6 +196,13 @@ impl BufferedReader {
             std::array::from_fn(|c| self.history[i][c].load(Ordering::Relaxed))
         });
         let contiguous = self.end.load(Ordering::Relaxed) == start;
+        #[cfg(test)]
+        use crate::tests::primary_return_blackout::{
+            observed_buffered_contribution, watching_playback_source,
+        };
+        #[cfg(test)]
+        let custody = (trace_nominal && watching_playback_source(queue, None))
+            .then(|| (std::cell::Cell::new(None), std::cell::RefCell::new(Vec::new())));
         let sample = |at: isize, c: usize, support: usize| {
             if at < 0 && contiguous {
                 #[cfg(test)]
@@ -196,7 +212,16 @@ impl BufferedReader {
                 return previous[(HALF as isize + at) as usize][c];
             }
             let at = at.clamp(0, support as isize - 1) as usize;
-            source_sample(start.wrapping_add(at * CHANNELS + c))
+            let cursor = start.wrapping_add(at * CHANNELS + c);
+            #[cfg(test)]
+            if let Some((replaced, inputs)) = &custody {
+                match replaced.get() {
+                    Some(target) if target == cursor => return 0,
+                    None if watching_playback_source(queue, Some(cursor)) => inputs.borrow_mut().push(cursor),
+                    _ => {}
+                }
+            }
+            source_sample(cursor)
         };
         let filtered = |center: isize, offset: u64, c: usize, support: usize| {
             let row = ((offset * PHASES as u64 + u64::from(RESAMPLE_UNIT / 2))
@@ -234,14 +259,33 @@ impl BufferedReader {
             let ordinary = (position % unit + unit - extra) % unit;
             let center = left - isize::from(ordinary + extra >= unit);
             for (c, dst) in frame.iter_mut().enumerate() {
-                let first = filtered(center, extra, c, support);
-                let value = if ordinary == 0 {
-                    first
-                } else {
-                    let second = filtered(center + 1, extra, c, support);
-                    first + (second - first) * ordinary as i64 / i64::from(RESAMPLE_UNIT)
+                let evaluate = || {
+                    let first = filtered(center, extra, c, support);
+                    let value = if ordinary == 0 {
+                        first
+                    } else {
+                        let second = filtered(center + 1, extra, c, support);
+                        first + (second - first) * ordinary as i64 / i64::from(RESAMPLE_UNIT)
+                    };
+                    value as i16
                 };
-                *dst = value as i16;
+                *dst = evaluate();
+                #[cfg(test)]
+                if let Some((replaced, inputs)) = &custody {
+                    // Replace all uses of one scalar coherently, including
+                    // clamped edge taps and both filters of the interpolant.
+                    // A raw load alone cannot satisfy the custody assertion.
+                    let mut inputs = inputs.borrow_mut();
+                    inputs.sort_unstable();
+                    inputs.dedup();
+                    for input in inputs.drain(..) {
+                        replaced.set(Some(input));
+                        if evaluate() != *dst {
+                            observed_buffered_contribution(input, read.samples + c, *dst);
+                        }
+                    }
+                    replaced.set(None);
+                }
             }
             let step = extra_step.unsigned_abs().min(extra_budget - added);
             added += step;
