@@ -59,6 +59,16 @@ class BridgeService : Service() {
                 else DiagnosticEvent.MEDIA_SESSION_WITHOUT_COVER, diagnosticSession)
         })
     }
+    private val systemMediaPublication = SystemMediaPublication(
+        update = { state ->
+            diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
+            val changed = systemMedia.update(state)
+            diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
+            if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
+        },
+        discard = { systemMedia.discardPresentation() },
+        reportFailure = { Log.w(TAG, "Could not update Android system media controls.") },
+    )
     private val coverPost = MediaCardDiagnostic()
     private var lastNotificationDetail = ""
     private var foregroundType = 0
@@ -142,12 +152,7 @@ class BridgeService : Service() {
         super.onCreate()
         BridgeRuntime.changeAudioPreference = preferenceAction
         BridgeRuntime.forgetAudioPreferences = forgetPreferenceAction
-        BridgeRuntime.systemMediaChanged = { state ->
-            diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
-            val changed = systemMedia.update(state)
-            diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
-            if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
-        }
+        BridgeRuntime.systemMediaChanged = systemMediaPublication::publish
         diagnostics.serviceStarted()
         notifications = requireNotNull(getSystemService(NotificationManager::class.java))
         notifications.createNotificationChannel(
@@ -1696,7 +1701,9 @@ class BridgeService : Service() {
                 return
             } catch (error: LinkageError) {
                 gaps.readFailed(System.nanoTime())
-                throw error
+                if (!hasConnected) throw error
+                onStatsReadFailure(handle)
+                return
             }
             statsUnavailableSince = null
             val now = SystemClock.elapsedRealtime()
@@ -1729,7 +1736,7 @@ class BridgeService : Service() {
                     NativeBridge.keepSocketAfterSoftTimeout(handle)
                 } catch (error: Throwable) {
                     if (error !is Exception && error !is LinkageError) throw error
-                    postStatusRecheck(handle, lostAt + SOFT_RECOVERY_MS, statsPollDelay(), statsPoll)
+                    postStatusRecheck(handle, lostAt + SOFT_RECOVERY_MS, statsPollDelay(), statsPoll, established = true)
                     return
                 }
                 if (!keep) {
@@ -1793,14 +1800,15 @@ class BridgeService : Service() {
             statsUnavailableSince = it
             diagnostics.event(DiagnosticEvent.STATS_UNAVAILABLE, diagnosticSession)
         }
-        val deadline = if (hasConnected) (transportLostAt ?: since) + SOFT_RECOVERY_MS else connectionDeadline
-        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retryStatsRead)
+        val established = hasConnected
+        val deadline = if (established) (transportLostAt ?: since) + SOFT_RECOVERY_MS else connectionDeadline
+        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retryStatsRead, established)
     }
 
-    private fun postStatusRecheck(handle: Long, deadline: Long, retryDelay: Long, poll: Runnable) {
+    private fun postStatusRecheck(handle: Long, deadline: Long, retryDelay: Long, poll: Runnable, established: Boolean) {
         main.post {
             val remaining = deadline - SystemClock.elapsedRealtime()
-            val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining) {
+            val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining, established) {
                 NativeBridge.softTimeoutState(handle)
             }
             when (action) {
@@ -2458,15 +2466,19 @@ class BridgeService : Service() {
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(detail)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentIntent(open)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-        systemMedia.decorate(builder, open)
+        val builder = systemMediaPublication.notificationBuilder(
+            base = {
+                Notification.Builder(this, CHANNEL_ID)
+                    .setContentTitle(getString(R.string.app_name))
+                    .setContentText(detail)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentIntent(open)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+            },
+            decorate = { systemMedia.decorate(it, open) },
+        )
         return builder.build()
     }
 

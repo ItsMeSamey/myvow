@@ -10,20 +10,27 @@ internal inline fun recheckSoftTimeout(
     readState: () -> Int,
 ): SoftTimeoutAction {
     if (expectedHandle == 0L || expectedHandle != currentHandle) return SoftTimeoutAction.IGNORE
-    return when (readState()) {
+    val state = try {
+        readState()
+    } catch (error: Throwable) {
+        if (opening || (error !is Exception && error !is LinkageError)) throw error
+        return SoftTimeoutAction.DEFER
+    }
+    return when (state) {
         0 -> if (opening) SoftTimeoutAction.DEFER else SoftTimeoutAction.RESUME
         1 -> SoftTimeoutAction.REPLACE
         2 -> SoftTimeoutAction.REMOTE_DISCONNECTED
         3 -> if (deferOnContention) SoftTimeoutAction.DEFER else SoftTimeoutAction.REPLACE
-        else -> error("Unrecognized native soft timeout state")
+        else -> if (opening) error("Unrecognized native soft timeout state") else SoftTimeoutAction.DEFER
     }
 }
 
-/** A missing full sample cannot advance transport state. Contention alone never proves expiry. */
+/** Preserve an established link until an actual transport decision is available. */
 internal inline fun recheckFailedStatsRead(
     expectedHandle: Long,
     currentHandle: Long,
     remainingGraceMs: Long,
+    established: Boolean,
     readState: () -> Int,
 ): SoftTimeoutAction {
     if (expectedHandle == 0L || expectedHandle != currentHandle) return SoftTimeoutAction.IGNORE
@@ -36,7 +43,7 @@ internal inline fun recheckFailedStatsRead(
     return when (state) {
         0, 3 -> SoftTimeoutAction.DEFER
         2 -> SoftTimeoutAction.REMOTE_DISCONNECTED
-        else ->
-            if (remainingGraceMs > 0) SoftTimeoutAction.DEFER else SoftTimeoutAction.REPLACE
+        1 -> if (remainingGraceMs > 0) SoftTimeoutAction.DEFER else SoftTimeoutAction.REPLACE
+        else -> if (established || remainingGraceMs > 0) SoftTimeoutAction.DEFER else SoftTimeoutAction.REPLACE
     }
 }

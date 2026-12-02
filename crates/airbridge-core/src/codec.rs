@@ -429,21 +429,29 @@ struct PublishedRepair {
     received: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoldOriginal {
+    received: Instant,
+    release_slack: Option<(usize, Duration)>,
+}
+
 // A loss report can be zero after late originals arrive, so it cannot establish
 // that the decoder's extra hold is no longer useful. Keep a bounded receipt
 // window independently of diagnostics and consume it at each feedback boundary.
 #[derive(Default)]
 struct HoldRecoveryEvidence {
-    originals: [Option<Instant>; 10],
+    originals: [Option<HoldOriginal>; 10],
     cursor: usize,
     adverse: bool,
     near_deadline_repair: Option<PublishedRepair>,
 }
 
 impl HoldRecoveryEvidence {
-    fn original(&mut self, received: Instant, slots: u8) {
+    fn original(&mut self, received: Instant, slots: u8, release_slack: Option<(usize, Duration)>) {
         for _ in 0..slots {
-            self.originals[self.cursor] = Some(received);
+            // A multi-slot primary must reach its earliest source deadline.
+            // Its later slots do not establish any room beyond that deadline.
+            self.originals[self.cursor] = Some(HoldOriginal { received, release_slack });
             self.cursor = (self.cursor + 1) % self.originals.len();
         }
     }
@@ -451,11 +459,40 @@ impl HoldRecoveryEvidence {
     fn healthy(&self, now: Instant) -> bool {
         !self.adverse
             && self.originals.iter().all(|received| {
-                received.is_some_and(|received| {
-                    now.checked_duration_since(received)
+                received.is_some_and(|original| {
+                    now.checked_duration_since(original.received)
                         .is_some_and(|age| age <= FEEDBACK_INTERVAL)
                 })
             })
+    }
+
+    fn can_reduce(&self, applied: usize, advance: Duration) -> bool {
+        if advance.is_zero() {
+            return true;
+        }
+        let Some(first) = self.originals[0] else {
+            return false;
+        };
+        let (mut earliest, mut latest) = (first.received, first.received);
+        for entry in self.originals {
+            let Some(source) = entry.filter(|source| {
+                source.release_slack.is_some_and(|(at_hold, slack)| {
+                    at_hold == applied && slack >= advance
+                })
+            }) else {
+                return false;
+            };
+            earliest = earliest.min(source.received);
+            latest = latest.max(source.received);
+        }
+        // Ten slots span 100 ms of media. Require real receipts to span at
+        // least half that even when the scheduler never identifies a batch.
+        latest.duration_since(earliest) >= Duration::from_millis(50)
+    }
+
+    fn reset_originals(&mut self) {
+        self.originals.fill(None);
+        self.cursor = 0;
     }
 
     fn clear(&mut self) {
@@ -850,6 +887,7 @@ impl Playback {
         let protection = protection.min(100);
         if self.protection_preference != protection {
             self.schedule.paid_pressure = None;
+            self.hold_recovery.reset_originals();
         }
         self.protection_preference = protection;
         self.seed_protection_floor();
@@ -939,6 +977,7 @@ impl Playback {
 
     fn reset_measured_hold(&mut self) {
         self.measured_hold = MeasuredHold::default();
+        self.hold_recovery.reset_originals();
         for slot in &mut self.provisional {
             slot.missed_original = None;
         }
@@ -1064,14 +1103,13 @@ impl Playback {
         self.hold_recovery.adverse = true;
     }
 
-    fn observe_original_timing(&mut self, received: Instant, slots: u8, deadline: Instant, now: Instant) {
+    fn observe_original_timing(&mut self, received: Instant, deadline: Instant, now: Instant) {
         if received > deadline {
             // Even if a delayed worker can decode the original, its lateness
             // does not qualify the route for faster reserve decay.
             self.retain_hold_after_adversity(now);
             return;
         }
-        self.hold_recovery.original(received, slots);
         if self.late_hold_until.is_some_and(|until| now < until)
             && self.applied_extra != 0
             && self.applied_extra <= LATE_HOLD_STEP
@@ -2500,7 +2538,7 @@ impl Playback {
                         Delivery::Repeat => None,
                     };
                     if let Some(received) = physical_original {
-                        self.observe_original_timing(received, block.slots, deadline, now);
+                        self.observe_original_timing(received, deadline, now);
                     }
                 }
                 // The next carrier may fund a copy even when this original was plain.
@@ -2834,7 +2872,7 @@ impl Playback {
                     self.applied_extra -= release;
                     base -= frame_duration(release);
                     if let Some(received) = native_receipt {
-                        self.observe_original_timing(received, slots, deadline, now);
+                        self.observe_original_timing(received, deadline, now);
                     }
                     Some(cue.route)
                 } else {
@@ -2906,7 +2944,7 @@ impl Playback {
             }
             if let (Some((sink, slot)), Some(received)) = (staged, native_receipt) {
                 if published_route == Some(slot.route) && sink.standby_route_current(slot) {
-                    self.observe_original_timing(received, slots, deadline, now);
+                    self.observe_original_timing(received, deadline, now);
                     let free_replacement = preserve_cadence && self.protection_preference == 0;
                     if !free_replacement && received > deadline && self.schedule.deferred_pressure.is_none_or(|prior| {
                         !sink.standby_route_current(prior.slot)
@@ -2951,6 +2989,18 @@ impl Playback {
                     self.floor_participated = false;
                 }
                 if let Some(received) = native_receipt.filter(|_| timely_original) {
+                    // A stored source can justify earlier scheduling only on its
+                    // ordinary cadence and with the full publication on this route.
+                    let release_slack = (staged.is_none()
+                        && cue.is_none()
+                        && self.schedule.protection.is_none()
+                        && !self.schedule.buffered_source
+                        && !waited
+                        && cadence == deadline
+                        && now >= deadline
+                        && self.applied_extra == applied_at_due)
+                        .then(|| (applied_at_due, deadline - received));
+                    self.hold_recovery.original(received, slots, release_slack);
                     #[cfg(test)]
                     if slots == 1 && !concealed {
                         let reserved_fifo_start = cue.map(|cue| cue.start)
@@ -3092,6 +3142,14 @@ impl Playback {
     }
 
     pub(crate) fn feedback_for_route(&mut self, now: Instant, route: u64) -> Option<u16> {
+        self.feedback_for_route_inner::<true>(now, route)
+    }
+
+    fn feedback_for_route_inner<const REQUIRE_SLACK: bool>(
+        &mut self,
+        now: Instant,
+        route: u64,
+    ) -> Option<u16> {
         if !self.feedback_due(now) {
             return None;
         }
@@ -3124,9 +3182,24 @@ impl Playback {
             } else {
                 0
             };
-            self.target_extra = self.target_extra.saturating_sub(FRAMES_PER_MS).max(floor);
-            self.measured_hold.decay(now);
-            self.decay_at = now + FEEDBACK_INTERVAL;
+            let ordinary = self.target_extra.saturating_sub(FRAMES_PER_MS).max(floor);
+            let measured = self.measured_hold.target_after_decay(now);
+            let target = self.protected_targets(ordinary, measured).max(self.floor_frames());
+            // Compare the combined target to the reserve actually applied to
+            // these sources. Internal decreases masked by the floor do not
+            // spend source slack or accelerate the next deadline.
+            let advance = if target < self.effective_target_extra() {
+                self.applied_extra.saturating_sub(target)
+            } else {
+                0
+            };
+            if !REQUIRE_SLACK
+                || self.hold_recovery.can_reduce(self.applied_extra, frame_duration(advance))
+            {
+                self.target_extra = ordinary;
+                self.measured_hold.target = measured;
+                self.decay_at = now + FEEDBACK_INTERVAL;
+            }
         }
         self.hold_recovery.clear();
         let total = u64::from(self.good) + u64::from(self.missing);

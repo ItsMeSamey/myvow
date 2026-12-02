@@ -653,6 +653,135 @@ fn lc3_hold_decay_counts_timely_physical_sources_once_across_packet_layouts() {
 }
 
 #[test]
+fn lc3_hold_release_respects_the_originals_deadline_slack() {
+    let start = Instant::now();
+    let units = encoded_units(1, 330);
+    let packets: Vec<_> = units.iter().enumerate()
+        .map(|(sequence, unit)| frame(sequence, 1, unit, None))
+        .collect();
+    let arrival = |sequence: usize, slack_us: u64| {
+        if sequence == 0 {
+            0
+        } else {
+            // After the first 22 ms deadline, native arrivals just before
+            // their own deadline drive the same existing +300 us cadence
+            // correction until either arm changes hold. Both arms receive
+            // these immutable arrival times, including after a release.
+            32_000 + (sequence as u64 - 1) * 10_300 - slack_us
+        }
+    };
+    let run = |require_slack, slack_us| {
+        let mut playback = playback_with_earned_hold(start);
+        let mut sequence = 0;
+        let mut concealed_frames = 0;
+        let mut zero_loss_before_release = false;
+        let mut clean_quality_before_release = false;
+        let end = arrival(packets.len() - 1, slack_us) + slack_us + 100;
+        for us in (0..=end).step_by(25) {
+            let now = start + Duration::from_micros(us);
+            if sequence < packets.len() && us == arrival(sequence, slack_us) {
+                playback.ingest(&packets[sequence], now);
+                sequence += 1;
+            }
+            playback.drain(now, |pcm, concealed| {
+                if concealed {
+                    concealed_frames += pcm.len() / CHANNELS;
+                }
+            });
+            if playback.feedback_due(now) {
+                if us == 2_000_000 {
+                    assert!(playback.hold_recovery.healthy(now));
+                    let originals = &playback.hold_recovery.originals;
+                    assert!(originals.iter().all(|source| {
+                        source.unwrap().release_slack == Some((
+                            14 * FRAMES_PER_MS,
+                            Duration::from_micros(slack_us),
+                        ))
+                    }));
+                }
+                let loss = if require_slack {
+                    playback.feedback_for_route(now, 0)
+                } else {
+                    playback.feedback_for_route_inner::<false>(now, 0)
+                };
+                let quality = playback.quality_sample(now);
+                if us == 2_000_000 {
+                    zero_loss_before_release = loss == Some(0);
+                    clean_quality_before_release = quality == Some(0);
+                }
+            }
+        }
+        assert_eq!(sequence, packets.len());
+        assert!(zero_loss_before_release && clean_quality_before_release);
+        let evidence = playback.take_decode_evidence();
+        (
+            playback.target_extra,
+            playback.applied_extra,
+            evidence.deadline_misses.slots,
+            evidence.plc_frames,
+            concealed_frames,
+        )
+    };
+
+    let old = run(false, 200);
+    let guarded = run(true, 200);
+    assert!(old.0 < 14 * FRAMES_PER_MS && old.1 < 14 * FRAMES_PER_MS, "{old:?}");
+    assert!(old.2 > 0 && old.3 > 0 && old.4 > 0, "{old:?}");
+    assert_eq!(guarded, (14 * FRAMES_PER_MS, 14 * FRAMES_PER_MS, 0, 0, 0));
+
+    let old = run(false, 8_000);
+    let guarded = run(true, 8_000);
+    assert_eq!(old, guarded);
+    assert!(guarded.0 < 14 * FRAMES_PER_MS && guarded.1 < 14 * FRAMES_PER_MS);
+    assert_eq!((guarded.2, guarded.3, guarded.4), (0, 0, 0));
+}
+
+#[test]
+fn lc3_one_native_intake_batch_cannot_authorize_hold_release() {
+    let start = Instant::now();
+    for slots in [1, 2] {
+        let mut playback = playback_with_earned_hold(start);
+        playback.decay_at = start;
+        let units = encoded_units(slots, 10 / usize::from(slots));
+        let received = start + Duration::from_millis(50);
+        for (packet, unit) in units.iter().enumerate() {
+            assert!(matches!(
+                playback.ingest(&frame(packet * usize::from(slots), slots, unit, None), received),
+                Arrival::Accepted { .. }
+            ));
+        }
+        // All ten slots were delivered and decoded. Use ordinary deadline
+        // polling so the negative result is not due to retained-source mode.
+        for ms in 72..172 {
+            playback.drain(start + Duration::from_millis(ms), |_, concealed| assert!(!concealed));
+            if playback.next == Some(10) {
+                break;
+            }
+        }
+        assert_eq!(playback.next, Some(10));
+        assert!(!playback.schedule.buffered_source);
+        let now = start + FEEDBACK_INTERVAL;
+        assert!(playback.hold_recovery.healthy(now));
+        assert!(playback.hold_recovery.originals.iter().all(|entry| {
+            entry.unwrap().release_slack.is_some_and(|(_, slack)| slack >= Duration::from_millis(1))
+        }));
+        assert_eq!(playback.feedback(now), Some(0));
+        assert_eq!(playback.target_extra, 14 * FRAMES_PER_MS);
+    }
+}
+
+#[test]
+fn lc3_hold_release_cannot_spend_originals_from_a_retired_output_route() {
+    let start = Instant::now();
+    let mut playback = lc3_recent_originals(start, 2, 5, false, false, 50);
+    let now = start + FEEDBACK_INTERVAL;
+    assert!(playback.hold_recovery.healthy(now));
+    assert!(playback.hold_recovery.can_reduce(playback.applied_extra, Duration::from_millis(1)));
+    assert_eq!(playback.feedback_for_route(now, 1), Some(0));
+    assert_eq!(playback.target_extra, 14 * FRAMES_PER_MS);
+}
+
+#[test]
 fn lc3_old_receipts_cannot_turn_a_feedback_gap_into_healthy_evidence() {
     let start = Instant::now();
     let mut playback = lc3_recent_originals(start, 1, 10, false, false, 50);

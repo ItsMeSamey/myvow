@@ -31,6 +31,19 @@ struct Span {
     first: usize,
     end: usize,
     sequence: u64,
+    intake_wait_us: u64,
+}
+
+#[derive(Debug, Default)]
+struct ActiveStallTrace {
+    input_hash: u64,
+    before_stall: Option<(u64, u64, usize)>, // callback ms, native sequence, output frame
+    maintenance_refused: bool,
+    resume: Option<(u64, usize, usize)>, // callback ms, ready slots, PCM frames
+    expiry_extension: Option<(u64, u64)>, // arrival ms, already queued original sequence
+    tail: Vec<(u64, u64, u64)>, // sequence, intake wait us, tagged output age us
+    ready_peak: usize,
+    pcm_peak: usize,
 }
 #[derive(Debug)]
 struct Outcome {
@@ -60,6 +73,7 @@ struct Outcome {
     clip_backed_stereo_frames: usize,
     prepare_spans: Vec<(u64, usize, usize, u64, u64)>,
     retained_branch: RetainedBranch,
+    active_stall: ActiveStallTrace,
 }
 
 fn run(extra_maintenance: bool, phase: u64, schedule: Schedule) -> Outcome {
@@ -90,6 +104,8 @@ fn run_with_delivery(
     let mut opening_live = true;
     let mut rx = Playback::new(PrimaryDecoder::new().unwrap(), origin).with_protection_floor(100);
     let route = p.recovery_epoch();
+    let device = p.device_generation();
+    let active_stall = matches!(schedule, Schedule::AfterSourceStall);
     let capacity = || shared.playback_capacity().1;
     let mut clip_pcm = None;
     let plan =
@@ -125,6 +141,7 @@ fn run_with_delivery(
         clip_backed_stereo_frames: 0,
         prepare_spans: Vec::new(),
         retained_branch: RetainedBranch::default(),
+        active_stall: ActiveStallTrace::default(),
     };
     let resume = 1900 + phase;
     let horizon = if matches!(schedule, Schedule::ShortClip) {
@@ -161,6 +178,12 @@ fn run_with_delivery(
             let n = encoder.encode(&pcm, plan, &mut encoded).unwrap();
             let mut packet = typed_header(seq, true, 1, plan.format, false).to_vec();
             packet.extend_from_slice(&encoded[..n]);
+            if active_stall {
+                for &byte in &packet {
+                    out.active_stall.input_hash = (out.active_stall.input_hash ^ u64::from(byte))
+                        .wrapping_mul(0x100000001b3);
+                }
+            }
             let tag = AudioTag {
                 frame: 240 + crate::lc3::DELAY_FRAMES,
                 timing: CaptureTiming {
@@ -169,11 +192,24 @@ fn run_with_delivery(
                 },
             };
             assert!(accepted_native.insert(seq));
+            let short_expiries: Vec<_> = if active_stall && (CLUSTER_ARRIVAL_MS..2000).contains(&ms)
+                && out.active_stall.expiry_extension.is_none() {
+                rx.blocks.iter().filter(|b| b.expires >= now
+                    && b.expires < b.first_received + FRAME_TIME * MAX_READY_SLOTS as u32)
+                    .map(|b| (b.sequence, b.first_received)).collect()
+            } else { Vec::new() };
             let arrival = rx.ingest_record(&packet, now, Some(tag), false, Some(capacity()));
             assert!(
                 matches!(arrival, Arrival::Accepted { .. }),
                 "{arrival:?} for capture {captured_ms} at {ms}"
             );
+            if active_stall {
+                out.active_stall.ready_peak = out.active_stall.ready_peak.max(rx.blocks.len());
+                if let Some(b) = rx.blocks.iter().find(|b| short_expiries.contains(&(b.sequence, b.first_received))
+                    && b.expires == b.first_received + FRAME_TIME * MAX_READY_SLOTS as u32) {
+                    out.active_stall.expiry_extension = Some((ms, b.sequence));
+                }
+            }
             let branch = &mut out.retained_branch;
             if CLUSTER_CAPTURES_MS.contains(&captured_ms) {
                 branch.arrivals.push((captured_ms, ms));
@@ -223,7 +259,11 @@ fn run_with_delivery(
                     first,
                     end: q.write_cursor(),
                     sequence,
+                    intake_wait_us: 0,
                 });
+                if active_stall {
+                    out.active_stall.pcm_peak = out.active_stall.pcm_peak.max(q.len() / CHANNELS);
+                }
                 out.published += pcm.len() / CHANNELS;
                 if sequence != u64::MAX {
                     assert!(
@@ -238,7 +278,9 @@ fn run_with_delivery(
                         } else {
                             capture_ms
                         };
-                    out.retained_branch.final_intake_wait_us = (ms - intake_ms) * 1000;
+                    let intake_wait_us = (ms - intake_ms) * 1000;
+                    spans.last_mut().unwrap().intake_wait_us = intake_wait_us;
+                    out.retained_branch.final_intake_wait_us = intake_wait_us;
                 }
                 if state.buffered {
                     out.retained_branch
@@ -265,8 +307,23 @@ fn run_with_delivery(
             }
             Schedule::Running | Schedule::ShortClip => ms >= phase && (ms - phase) % 4 == 0,
         };
-        if ms == resume {
+        if (!active_stall && ms == resume) || (active_stall && ms == 2000 + phase) {
             out.resume_ready = rx.blocks.len();
+            if active_stall {
+                assert!(active);
+                out.active_stall.resume = Some((ms, rx.blocks.len(), q.len() / CHANNELS));
+            }
+        }
+        if active_stall {
+            assert_eq!(p.recovery_epoch(), route);
+            assert_eq!(p.device_generation(), device);
+            if ms == 1000 {
+                assert!(!opening_live && shared.playback_source_claimed.load(Ordering::Acquire));
+                let before = q.read_cursor();
+                assert!(!startup.maintain(&mut opening));
+                assert_eq!(before, q.read_cursor());
+                out.active_stall.maintenance_refused = true;
+            }
         }
         if initial || active {
             let frames = if initial { 264 } else { 192 };
@@ -294,8 +351,8 @@ fn run_with_delivery(
             let mut samples = vec![0; frames * CHANNELS];
             let phase_before = p.playback_clock_for_test().0;
             // Same production reader as pull_playback_timed, retaining its
-            // source mapping solely for the finite-clip interpolation oracle.
-            let (result, source) = if matches!(schedule, Schedule::ShortClip) {
+            // source mapping for the finite clip and active-stall native markers.
+            let (result, source) = if matches!(schedule, Schedule::ShortClip) || active_stall {
                 let entry = q.demand_callback_entry(frames);
                 let (rendered, timing, observed) =
                     session.consume_timed_playback(&mut samples, p.recovery_epoch(), entry);
@@ -333,6 +390,19 @@ fn run_with_delivery(
                     let sequence = tag.timing.time_ns / 10_000_000;
                     let age_us =
                         ms * 1000 + frame as u64 * 1_000_000 / 48000 - tag.timing.time_ns / 1000;
+                    if active_stall && (ms < 100 || ms >= 5500) {
+                        let span = spans.iter().find(|s| s.first <= tag.cursor && tag.cursor < s.end)
+                            .expect("mapped native marker must belong to a published span");
+                        assert_eq!(span.sequence, sequence);
+                        assert_eq!(tag.route_epoch, route);
+                        assert_eq!(source.as_ref().unwrap().output_for(tag.cursor).unwrap().0, frame);
+                        assert!(frame * CHANNELS + 1 < result.samples);
+                        if ms < 100 {
+                            out.active_stall.before_stall.get_or_insert((ms, sequence, frame));
+                        } else {
+                            out.active_stall.tail.push((sequence, span.intake_wait_us, age_us));
+                        }
+                    }
                     out.first_age_us.get_or_insert(age_us);
                     out.late_age_us = Some(age_us);
                     if sequence == 3 {
@@ -618,4 +688,45 @@ fn production_live_join_cluster_phase_zero() {
 #[test]
 fn production_live_join_cluster_phase_three() {
     check_live_join_cluster(3);
+}
+
+#[test]
+fn delivery_cluster_after_native_playback_compares_tagged_tail_age() {
+    let regular = run_with_delivery(true, 0, Schedule::AfterSourceStall, false);
+    let clustered = run_with_delivery(true, 0, Schedule::AfterSourceStall, true);
+    assert_eq!(regular.retained_branch.arrivals, CLUSTER_CAPTURES_MS.map(|ms| (ms, ms)));
+    assert_eq!(clustered.retained_branch.arrivals, CLUSTER_CAPTURES_MS.map(|ms| (ms, CLUSTER_ARRIVAL_MS)));
+    assert_eq!(regular.active_stall.input_hash, clustered.active_stall.input_hash);
+    assert_eq!(regular.active_stall.before_stall, clustered.active_stall.before_stall);
+    for arm in [&regular, &clustered] {
+        let trace = &arm.active_stall;
+        assert!(trace.before_stall.is_some_and(|(ms, _, _)| ms < 100));
+        assert!(trace.maintenance_refused);
+        assert_eq!(arm.startup_discard, 0);
+        assert!(arm.prepare_spans.iter().all(|s| s.0 < arm.first_source_ms.unwrap()));
+        assert_eq!(trace.resume.unwrap().0, 2000);
+        assert!(trace.ready_peak <= MAX_READY_SLOTS && trace.pcm_peak <= OUTPUT_CEILING);
+        assert_eq!(arm.accepted_native, 601);
+        assert_eq!(arm.concealed, 0);
+        assert!(arm.expired <= arm.reorder_retired);
+    }
+    // Compare the same capture ordinals, after at least 3.5 s of resumed output.
+    let mut matched = Vec::new();
+    for &(seq, wait, age) in &clustered.active_stall.tail {
+        if let Some(&(_, regular_wait, regular_age)) = regular.active_stall.tail.iter().find(|x| x.0 == seq) {
+            matched.push((seq, regular_wait, regular_age, wait, age));
+        }
+    }
+    assert!(matched.last().zip(matched.first()).is_some_and(|(last, first)| last.0 >= first.0 + 10),
+        "insufficient source-matched tail evidence");
+    let branch = &clustered.retained_branch;
+    let triggered = branch.entered_at_ms == Some(CLUSTER_ARRIVAL_MS)
+        && clustered.active_stall.expiry_extension.is_some_and(|(ms, _)| ms >= CLUSTER_ARRIVAL_MS)
+        && branch.last_buffered_publication_ms.is_some_and(|ms| ms >= 5500);
+    let high = triggered && branch.final_intake_wait_us >= 200_000
+        && matched.iter().all(|row| row.3 >= 200_000 && row.4 >= 200_000);
+    let control_low = regular.retained_branch.final_intake_wait_us < 200_000
+        && matched.iter().all(|row| row.1 < 200_000 && row.2 < 200_000);
+    eprintln!("active-stall phase=0 sustained_cluster_only={} triggered={triggered} control_low={control_low} matched={matched:?}",
+        high && control_low);
 }
