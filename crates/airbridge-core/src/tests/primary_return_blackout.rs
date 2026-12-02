@@ -83,6 +83,80 @@ pub(crate) fn playback_conflict(stage: ConflictStage, s: &Shared) {
     if let Some((_, hook)) = hook { hook(s); }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlaybackReadPath {
+    NoRender,
+    Priming,
+    Ordinary,
+    Buffered,
+    PausedFraction,
+    Learned,
+    RecoverySplice,
+}
+
+// A raw load can be a probe, a cached value, or a tap later suppressed.
+// Only the existing direct support hook on an accepted callback earns credit.
+struct WatchedRead {
+    ring: *const ring::SampleRing,
+    ranges: Vec<std::ops::Range<usize>>,
+    nominal_end: usize,
+    nominal_loads: std::collections::BTreeSet<usize>,
+    overlay_loads: std::collections::BTreeSet<usize>,
+    extra_loads: std::collections::BTreeSet<usize>,
+    cached_loads: std::collections::BTreeSet<usize>,
+    path: PlaybackReadPath,
+}
+
+thread_local! {
+    static WATCHED_READ: RefCell<Option<WatchedRead>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn observed_playback_path(path: PlaybackReadPath) {
+    WATCHED_READ.with(|slot| {
+        if let Some(read) = slot.borrow_mut().as_mut() {
+            read.path = path;
+        }
+    });
+}
+
+pub(crate) fn observed_playback_operand(
+    ring: &ring::SampleRing, cursor: usize, overlaid: bool, cached: bool,
+) {
+    WATCHED_READ.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(read) = slot.as_mut() else { return; };
+        if !std::ptr::eq(read.ring, ring)
+            || !read.ranges.iter().any(|range| range.contains(&cursor))
+        {
+            return;
+        }
+        if overlaid {
+            read.overlay_loads.insert(cursor);
+        } else if cached {
+            read.cached_loads.insert(cursor);
+        } else if cursor >= read.nominal_end {
+            read.extra_loads.insert(cursor);
+        } else {
+            read.nominal_loads.insert(cursor);
+        }
+    });
+}
+
+fn watch_playback<T>(
+    ring: &ring::SampleRing, ranges: Vec<std::ops::Range<usize>>, f: impl FnOnce() -> T,
+) -> (T, WatchedRead) {
+    WATCHED_READ.with(|slot| {
+        assert!(slot.borrow_mut().replace(WatchedRead {
+            ring, ranges, nominal_end: ring.nominal_write_cursor(),
+            nominal_loads: Default::default(), overlay_loads: Default::default(), extra_loads: Default::default(), cached_loads: Default::default(),
+            path: PlaybackReadPath::NoRender,
+        }).is_none());
+    });
+    let output = f();
+    let observed = WATCHED_READ.with(|slot| slot.borrow_mut().take().unwrap());
+    (output, observed)
+}
+
 pub(crate) fn control_time() -> Option<Instant> {
     HOOKS.with(|slot| slot.borrow().as_ref()?.at)
 }
@@ -94,11 +168,35 @@ struct Custody {
     captured: Vec<std::ops::Range<u64>>,
     sent: Vec<PrimaryCustody>,
     admitted: Vec<(u64, u64)>,
-    decoded: Vec<(u64, std::ops::Range<usize>)>,
+    decoded: Vec<NativeCustody>,
     rendered: Vec<(u64, std::ops::Range<usize>)>,
+    watched_ranges: Vec<std::ops::Range<usize>>,
+    watched_reads: Vec<WatchedCallback>,
     host: Option<CommitCustody>,
     join: Option<CommitCustody>,
     reorder: Option<(u64, u64)>,
+}
+
+struct NativeCustody {
+    sequence: u64,
+    range: std::ops::Range<usize>,
+    binding: u64,
+    route: u64,
+}
+
+struct WatchedCallback {
+    at: u64,
+    read_before: usize,
+    read_after: usize,
+    write_before: usize,
+    floor: usize,
+    route: u64,
+    supplied: usize,
+    binding: u64,
+    dropped: usize,
+    exact_support: Vec<std::ops::Range<usize>>,
+    callback_accepted: bool,
+    observed: WatchedRead,
 }
 
 struct PrimaryCustody {
@@ -180,7 +278,24 @@ pub(crate) fn custody_publish(s: &Shared, cursor: usize, written: usize, source:
         let Some(hooks) = slot.as_ref() else { return; };
         if hooks.endpoints.get(1).is_some_and(|host| std::ptr::eq(host.as_ref(), s)) {
             if let Some(custody) = &hooks.custody {
-                custody.borrow_mut().decoded.push((source.sequence, cursor..cursor + written));
+                let mut custody = custody.borrow_mut();
+                let range = cursor..cursor + written;
+                if let Some(join) = &custody.join {
+                    let matching = custody.sent.iter().filter(|sent| {
+                        sent.sequence == source.sequence && sent.generation == join.new_generation
+                    });
+                    let mut matching = matching.filter_map(PrimaryCustody::input);
+                    if matching.next().is_some_and(|input| join.capture.contains(&input.start))
+                        && matching.next().is_none()
+                    {
+                        custody.watched_ranges.push(range.clone());
+                    }
+                }
+                custody.decoded.push(NativeCustody {
+                    sequence: source.sequence, range,
+                    binding: s.audio_evidence.link_generation.load(Ordering::Acquire),
+                    route: s.playout.recovery_epoch(),
+                });
             }
         }
     });
@@ -772,11 +887,45 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
             let observe = (REAUTH_RELEASE - 300..REAUTH_RELEASE + 1_100).contains(&tick);
             let supplied = if let Some(custody) = custody_trace.as_ref().filter(|_| observe) {
                 let entry = r.playback.demand_callback_entry(CALLBACK_FRAMES);
-                rx.consume_playback_supported::<true, _>(
+                let read_before = r.playback.read_cursor();
+                let write_before = r.playback.nominal_write_cursor();
+                let floor = r.playback_floor.load(Ordering::Acquire);
+                let route = r.playout.recovery_epoch();
+                let binding = r.audio_evidence.link_generation.load(Ordering::Acquire);
+                let mut tentative = Vec::new();
+                let mut pull = || rx.consume_playback_supported::<true, _>(
                     &mut pcm, true, entry,
-                    |start, written, _, _| custody.borrow_mut().rendered.push((tick, start..start + written)),
-                    |rendered, _| rendered.samples,
-                ).unwrap_or_default()
+                    |start, written, frame, _| tentative.push((frame, start..start + written)),
+                    |rendered, observed| (rendered.samples, rendered.dropped_frames, observed),
+                ).unwrap_or_default();
+                let ranges = custody.borrow().watched_ranges.clone();
+                let ((supplied, dropped, callback_accepted), watched) = if ranges.is_empty() {
+                    (pull(), None)
+                } else {
+                    let (result, watched) = watch_playback(&r.playback, ranges, pull);
+                    (result, Some(watched))
+                };
+                let callback_accepted = callback_accepted
+                    && r.playout.recovery_epoch() == route
+                    && r.audio_evidence.link_generation.load(Ordering::Acquire) == binding;
+                let mut custody = custody.borrow_mut();
+                let exact_support = if callback_accepted {
+                    tentative.into_iter().filter_map(|(frame, range)| {
+                        let count = supplied.saturating_sub(frame * CHANNELS).min(range.len());
+                        (count != 0).then(|| range.start..range.start + count)
+                    }).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                custody.rendered.extend(exact_support.iter().cloned().map(|range| (tick, range)));
+                if let Some(observed) = watched {
+                    custody.watched_reads.push(WatchedCallback {
+                        at: tick, read_before, read_after: r.playback.read_cursor(),
+                        write_before, floor, route, binding, supplied, dropped, exact_support,
+                        callback_accepted, observed,
+                    });
+                }
+                supplied
             } else {
                 rx.pull_playback(&mut pcm)
             };
@@ -984,11 +1133,38 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                 assert_eq!(*input, input_at..input_at + source_samples);
                 assert_eq!(custody.admitted.iter().filter(|entry| **entry == (primary.sequence, primary.nonce)).count(), 1);
                 let output: Vec<_> = custody.decoded.iter()
-                    .filter(|entry| entry.0 == primary.sequence)
+                    .filter(|entry| entry.sequence == primary.sequence)
                     .collect();
                 assert_eq!(output.len(), 1, "retained original must have one native publication");
-                assert!(output[0].1.clone().any(|sample| rendered.contains(&sample)),
-                    "retained source did not reach the callback");
+                let native = output[0];
+                let fifo = &native.range;
+                let exact_supported = fifo.clone().filter(|sample| rendered.contains(sample)).count();
+                eprintln!(
+                    "retained callback custody codec={codec:?} network={network:?} join_ms={} ordinal={} nonce={} tx_generation={} rx_generation={} route={} capture={input:?} fifo={fifo:?} exact_supported_scalars={exact_supported}",
+                    join.at, primary.sequence, primary.nonce, primary.generation, native.binding, native.route,
+                );
+                for callback in &custody.watched_reads {
+                    let observed = &callback.observed;
+                    let nominal_loads = observed.nominal_loads.range(fifo.clone()).count();
+                    let overlay_loads = observed.overlay_loads.range(fifo.clone()).count();
+                    let extra_loads = observed.extra_loads.range(fifo.clone()).count();
+                    let cached_loads = observed.cached_loads.range(fifo.clone()).count();
+                    let exact_support = callback.exact_support.iter()
+                        .flat_map(|range| range.start.max(fifo.start)..range.end.min(fifo.end))
+                        .collect::<BTreeSet<_>>().len();
+                    let overlaps_fifo = callback.read_before < fifo.end && callback.write_before > fifo.start;
+                    if !overlaps_fifo && exact_support + nominal_loads + overlay_loads + extra_loads + cached_loads == 0 {
+                        continue;
+                    }
+                    eprintln!(
+                        "retained callback read at_ms={} rx_generation={} route={} read={}..{} write={} floor={} supplied_scalars={} trim_frames={} callback_accepted={} path={:?} exact_supported_scalars={} nominal_loads={} overlay_loads={} extra_loads={} cached_loads={}",
+                        callback.at, callback.binding, callback.route, callback.read_before,
+                        callback.read_after, callback.write_before, callback.floor, callback.supplied,
+                        callback.dropped, callback.callback_accepted, observed.path, exact_support,
+                        nominal_loads, overlay_loads, extra_loads, cached_loads,
+                    );
+                }
+                assert!(exact_supported != 0, "retained source did not reach the callback");
                 input_at = input.end;
             }
             assert!(input_at >= join.capture.end, "unread capture did not acquire forward custody");
@@ -1010,9 +1186,9 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                         let admitted = custody.admitted.iter()
                             .filter(|entry| **entry == (primary.sequence, primary.nonce)).count();
                         let publications: Vec<_> = custody.decoded.iter()
-                            .filter(|entry| entry.0 == primary.sequence).collect();
+                            .filter(|entry| entry.sequence == primary.sequence).collect();
                         let supported: usize = publications.iter().map(|entry| {
-                            entry.1.clone().filter(|sample| rendered.contains(sample)).count()
+                            entry.range.clone().filter(|sample| rendered.contains(sample)).count()
                         }).sum();
                         (primary.handoff.as_ref().map(|handoff| handoff.codec),
                             Some(primary.sequence), Some(primary.nonce), admitted, publications.len(), supported)
@@ -1029,8 +1205,8 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                 assert!(host.at < join.at);
                 assert!(host.playback.start < host.new_floor);
                 assert_eq!(host.new_floor, host.playback.end);
-                assert!(custody.decoded.iter().any(|(_, range)| {
-                    range.start < host.new_floor && range.end > host.playback.start
+                assert!(custody.decoded.iter().any(|native| {
+                    native.range.start < host.new_floor && native.range.end > host.playback.start
                 }), "host reset must cross actual queued native PCM");
                 let retired = host.playback.start..host.new_floor;
                 assert!(custody.rendered.iter().filter(|(at, _)| *at >= host.at)

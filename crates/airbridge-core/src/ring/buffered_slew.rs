@@ -189,6 +189,10 @@ impl BufferedReader {
         let contiguous = self.end.load(Ordering::Relaxed) == start;
         let sample = |at: isize, c: usize, support: usize| {
             if at < 0 && contiguous {
+                #[cfg(test)]
+                crate::tests::primary_return_blackout::observed_playback_operand(
+                    queue, start.wrapping_sub(at.unsigned_abs() * CHANNELS).wrapping_add(c), false, true,
+                );
                 return previous[(HALF as isize + at) as usize][c];
             }
             let at = at.clamp(0, support as isize - 1) as usize;

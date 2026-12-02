@@ -854,6 +854,10 @@ impl Playout {
     }
 
     pub(crate) fn render_with_support<const TRACE: bool>(&self, queue: &SampleRing, output: &mut [i16], target: usize, support: impl FnMut(usize, usize, usize, bool)) -> Rendered {
+        #[cfg(test)]
+        use crate::tests::primary_return_blackout::{observed_playback_path, PlaybackReadPath};
+        #[cfg(test)]
+        observed_playback_path(PlaybackReadPath::Priming);
         let requested = output.len() / CHANNELS;
         if requested == 0 {
             output.fill(0);
@@ -1099,10 +1103,14 @@ impl Playout {
             (spent, extra_step, extra_budget)
         };
         let read = if let Some(skip) = skip {
+            #[cfg(test)]
+            observed_playback_path(PlaybackReadPath::RecoverySplice);
             self.recovery_spliced
                 .fetch_add(skip as u64, Ordering::Relaxed);
             queue.pop_recovery(output, phase, skip)
         } else if let Some((read, next_fraction, before)) = learned {
+            #[cfg(test)]
+            observed_playback_path(PlaybackReadPath::Learned);
             let consumed = queue.read_cursor().wrapping_sub(before) / CHANNELS;
             let advance = actual_extra_advance(consumed, phase_before, phase, requested, rate);
             // This path proved full nominal support including the trailing
@@ -1125,6 +1133,8 @@ impl Playout {
             }
             read
         } else if keeps_reader {
+            #[cfg(test)]
+            observed_playback_path(PlaybackReadPath::PausedFraction);
             // Pausing the advance must not hand a fractional timeline back to
             // the ordinary resampler or rely on a parked source for repayment.
             let before_read = self.recovery.load(Ordering::Acquire);
@@ -1147,6 +1157,8 @@ impl Playout {
             read
         } else {
             if extra_step != 0 || !spent.is_multiple_of(RESAMPLE_UNIT) {
+                #[cfg(test)]
+                observed_playback_path(PlaybackReadPath::Buffered);
                 // Preserve fractional-source quality even if a thin callback
                 // has stopped further catch-up.
                 let (read, next_spent) = self.buffered_reader.read(
@@ -1176,6 +1188,8 @@ impl Playout {
                 }
                 read
             } else {
+                #[cfg(test)]
+                observed_playback_path(PlaybackReadPath::Ordinary);
                 let before = queue.read_cursor();
                 let read = queue.pop_resampled_with_support::<TRACE>(output, &mut phase, rate, support);
                 if pending.learned != 0 && read.samples == requested * CHANNELS {
