@@ -125,6 +125,7 @@ class BridgeService : Service() {
     private var connectionHintAvailable = true
     private var hasConnected = false
     private var transportLostAt: Long? = null
+    @Volatile private var recoveryStatusRetry: RecoveryStatusRetry? = null
     private var statsUnavailableSince: Long? = null
     private val diagnosticAudioCadence = DiagnosticAudioCadence()
     private var reportedDiagnosticFailure = false
@@ -659,6 +660,7 @@ class BridgeService : Service() {
         try {
             nativeHandle = NativeBridge.startDiscovered(request.reservation, false)
             check(nativeHandle != 0L)
+            recoveryStatusRetry = RecoveryStatusRetry(nativeHandle, ::ownsStatusRetry, ::pollStats)
             workerLink = request.desired
             workerPreferenceOwner = preferenceOwner
             workerPreferencesConfigured = false
@@ -1491,22 +1493,30 @@ class BridgeService : Service() {
 
     private fun wakeStatsIfConnected(handle: Long) {
         if (!connectionHintAvailable || !isCurrentSession(handle) || (hasConnected && transportLostAt == null)) return
-        // The main thread owns a pending soft timeout until it schedules the next normal stats poll.
-        if (!worker.hasCallbacks(statsPoll)) return
-        val ready = try {
-            NativeBridge.hasAuthenticatedPeer(handle)
-        } catch (_: Exception) {
-            connectionHintAvailable = false
-            return
-        } catch (_: LinkageError) {
-            connectionHintAvailable = false
+        if (worker.hasCallbacks(statsPoll)) {
+            if (hasAuthenticatedPeer(handle) && isCurrentSession(handle)) {
+                worker.removeCallbacks(statsPoll)
+                pollStats()
+            }
             return
         }
-        if (ready && isCurrentSession(handle)) {
-            // The scheduled poll may already be due on this worker after a stall.
-            worker.removeCallbacks(statsPoll)
-            pollStats()
-        }
+        // No pending callback means main still owns the timeout decision.
+        val retry = recoveryStatusRetry?.takeIf { it.handle == handle } ?: return
+        retry.wakeIfAuthenticated(
+            worker.hasCallbacks(retry.delayed),
+            { hasAuthenticatedPeer(handle) },
+            worker::removeCallbacks,
+        )
+    }
+
+    private fun hasAuthenticatedPeer(handle: Long): Boolean = try {
+        NativeBridge.hasAuthenticatedPeer(handle)
+    } catch (_: Exception) {
+        connectionHintAvailable = false
+        false
+    } catch (_: LinkageError) {
+        connectionHintAvailable = false
+        false
     }
 
     private fun pollPeerRouteFeedback(submit: Boolean): List<PeerRouteFeedback.Update> {
@@ -1868,6 +1878,7 @@ class BridgeService : Service() {
                 transportLostAt = now
             }
             val lostAt = transportLostAt
+            recoveryStatusRetry?.observeTransport(lostAt != null)
             if (!hasConnected && now >= connectionDeadline) {
                 postSoftTimeout(handle, openingDeadline = connectionDeadline)
                 return
@@ -1908,10 +1919,9 @@ class BridgeService : Service() {
                     stats.receivedPackets == 0L
                 val waitingOnSpeaker = if (current.playbackOpening) showOpening else
                     current.plan?.receive == true && (showReopening ?: current.playbackOpeningVisible)
-                publish(current.copy(phase = phase, stats = stats, sampledLatencyRoutes = sampledRoutes,
-                    metricPollTime = metricPollTime,
-                    waitingForAudio = waitingForAudio, recovering = lostAt != null,
-                    playbackOpeningVisible = waitingOnSpeaker && current.controlsPlan?.receive == true))
+                publish(current.withStatusObservation(
+                    stats, sampledRoutes, metricPollTime, waitingForAudio, lostAt != null, waitingOnSpeaker,
+                ))
                 if (phase == Phase.CONNECTED) applyQueuedRemoteRoutes()
                 if (current.phase != phase) {
                     if (lostAt != null) {
@@ -1943,11 +1953,14 @@ class BridgeService : Service() {
         }
         val established = hasConnected
         val deadline = if (established) (transportLostAt ?: since) + SOFT_RECOVERY_MS else connectionDeadline
-        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retryStatsRead, established)
+        val retry = recoveryStatusRetry?.takeIf { it.handle == handle } ?: return
+        postStatusRecheck(handle, deadline, if (first) STATS_READ_RETRY_MS else statsPollDelay(), retry.delayed, established)
     }
 
     private fun postStatusRecheck(handle: Long, deadline: Long, retryDelay: Long, poll: Runnable, established: Boolean) {
+        val retry = recoveryStatusRetry?.takeIf { it.handle == handle } ?: return
         main.post {
+            if (!ownsStatusRetry(retry)) return@post
             val remaining = deadline - SystemClock.elapsedRealtime()
             val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining, established) {
                 readSoftTimeout(handle, retireIfExpired = it)
@@ -2027,12 +2040,12 @@ class BridgeService : Service() {
     }
 
     private val statsPoll = Runnable { pollStats() }
-    // A peer-ready hint may advance the regular poll. Failed observations keep their retry pace.
-    private val retryStatsRead = Runnable { pollStats() }
-
     private fun statsPollDelay() = if (BridgeRuntime.hasUiObservers) VISIBLE_STATS_POLL_MS else HIDDEN_STATS_POLL_MS
 
     private fun isCurrentSession(handle: Long) = active && handle != 0L && nativeHandle == handle
+
+    private fun ownsStatusRetry(retry: RecoveryStatusRetry): Boolean =
+        recoveryStatusRetry === retry && isCurrentSession(retry.handle)
 
     private fun warmRecoveryDiscovery(handle: Long, owner: DesiredLink) {
         if (!isCurrentSession(handle) || activeLink !== owner || BridgeRuntime.desiredLink !== owner ||
@@ -2406,7 +2419,9 @@ class BridgeService : Service() {
 
     private fun closeResources(recovering: DesiredLink? = null) {
         worker.removeCallbacks(statsPoll)
-        worker.removeCallbacks(retryStatsRead)
+        val retry = recoveryStatusRetry
+        recoveryStatusRetry = null
+        retry?.let { worker.removeCallbacks(it.delayed) }
         worker.removeCallbacks(routePoll)
         workerSendRequest.reset()
         reportedPeerRoutePending = false
