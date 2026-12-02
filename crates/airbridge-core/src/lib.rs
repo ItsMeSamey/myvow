@@ -70,6 +70,8 @@ pub use media::{
 };
 pub use playback_gain::{PLAYBACK_GAIN_MAX_PERCENT, PLAYBACK_GAIN_MIN_PERCENT};
 pub use playback_preroll::PlaybackPreroll;
+#[cfg(feature = "audio-latency")]
+pub use playback_preroll::PlaybackStartup;
 pub use routes::{AudioRoute, AudioRouteRequest, AudioRouteResult, AudioRouteStatus};
 pub use send_codec_preference::{
     OpusSignal, SendChannels, SendCodec, SendCodecPreference, SEND_CODEC_BITRATES_KBPS,
@@ -446,6 +448,9 @@ struct Shared {
     capture_source: AtomicU64,
     capture_expired: AtomicBool,
     playback_reading: AtomicBool,
+    // Session lifetime, independent of peer/device reset and native write success.
+    playback_source_claimed: AtomicBool,
+    playback_startup_generation: AtomicU64,
     standby_delivery: standby_delivery::DeliveryState,
     playout: playout::Playout,
     sent: AtomicU64,
@@ -486,6 +491,7 @@ struct AudioEvidenceCounters {
     render_pcm_frames: AtomicU64,
     render_starved_frames: AtomicU64,
     render_priming_frames: AtomicU64,
+    render_startup_discarded_frames: AtomicU64,
     receive_worker_stall_us: AtomicU64,
     link_generation: AtomicU64,
     transmit_generation: AtomicU64,
@@ -666,6 +672,9 @@ impl AudioEvidenceCounters {
             render_pcm_frames: self.render_pcm_frames.load(Ordering::Relaxed),
             render_starved_frames: self.render_starved_frames.load(Ordering::Relaxed),
             render_priming_frames: self.render_priming_frames.load(Ordering::Relaxed),
+            render_startup_discarded_frames: self
+                .render_startup_discarded_frames
+                .load(Ordering::Relaxed),
             receive_worker_stall_us: self.receive_worker_stall_us.load(Ordering::Relaxed),
             capture_fifo_frames: s.capture.len() / CHANNELS,
             playout_target_frames: s.playout_target_frames(),
@@ -807,6 +816,8 @@ impl Session {
             capture_source: AtomicU64::new(0),
             capture_expired: AtomicBool::new(false),
             playback_reading: AtomicBool::new(false),
+            playback_source_claimed: AtomicBool::new(false),
+            playback_startup_generation: AtomicU64::new(0),
             standby_delivery: standby_delivery::DeliveryState::default(),
             playout: playout::Playout::new(),
             sent: AtomicU64::new(0),
@@ -1282,7 +1293,8 @@ impl Session {
         support: impl FnMut(usize, usize, usize, bool),
     ) -> (playout::Rendered, PlaybackTiming, bool) {
         self.consume_playback_supported::<TRACE, _>(samples, true, entry, support, |rendered, observed| {
-            let timing = self.playback_timing(&rendered, route_epoch);
+            let mut timing = self.playback_timing(&rendered, route_epoch);
+            timing.startup_eligible = observed && rendered.initial_prime && rendered.samples == 0;
             (rendered, timing, observed)
         })
         .unwrap_or_else(|| {
@@ -1330,6 +1342,7 @@ impl Session {
             marker,
             route_epoch,
             session: s.timing_session,
+            startup_eligible: false,
         }
     }
 
@@ -1630,6 +1643,11 @@ impl Session {
         let delivered = s
             .playout
             .render_with_support::<TRACE>(&s.playback, samples, s.playout_target_frames(), support);
+        // Claim under CallbackGuard before native submission. Silent/partial
+        // source counts, even if the eventual device write fails.
+        if rendering && delivered.samples != 0 {
+            s.playback_source_claimed.store(true, Ordering::Release);
+        }
         if rendering {
             s.playback_gain.apply(&mut samples[..delivered.samples]);
             s.audio_evidence.record_render(samples.len(), &delivered);

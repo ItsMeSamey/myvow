@@ -168,6 +168,8 @@ pub struct PlaybackTiming {
     pub(crate) marker: Option<(usize, LocatedTag)>,
     pub(crate) route_epoch: u64,
     pub(crate) session: u64,
+    // Only an observed source-free initial-prime read can arm native startup.
+    pub(crate) startup_eligible: bool,
 }
 
 impl PlaybackTiming {

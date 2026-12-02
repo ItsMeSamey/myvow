@@ -4093,3 +4093,6 @@ mod silent_span_pcm_tests;
 
 #[cfg(test)]
 mod adjacent_native_cadence_tests;
+
+#[cfg(all(test, feature = "audio-latency"))]
+mod startup_output_tests;

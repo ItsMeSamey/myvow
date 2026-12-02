@@ -1390,7 +1390,13 @@ impl RetiringStreams {
         existing.len() < RETIRED_STREAMS_PER_DIRECTION
     }
 
-    fn record(&mut self, stream: Option<SoundStream>) {
+    fn record(&mut self, mut stream: Option<SoundStream>) {
+        if let Some(startup) = stream
+            .as_mut()
+            .and_then(|sound| sound.playback_startup.as_mut())
+        {
+            startup.retire();
+        }
         let Some(mut sound) = stream.filter(is_creating) else {
             return;
         };
@@ -1689,6 +1695,7 @@ impl Pulse {
             capture_fragment_offset: 0,
             capture_cursor: CaptureCursor::default(),
             playback_started: false,
+            playback_startup: None,
         })
     }
 
@@ -1772,6 +1779,7 @@ struct SoundStream {
     capture_fragment_offset: usize,
     capture_cursor: CaptureCursor,
     playback_started: bool,
+    playback_startup: Option<airbridge_core::PlaybackStartup>,
 }
 
 // The native cursor can expose a loss or rewind. Some providers also drop PCM
@@ -2033,6 +2041,8 @@ impl SoundStream {
         session: &Session,
         preroll: &mut Option<airbridge_core::PlaybackPreroll>,
     ) -> Result<(), &'static str> {
+        self.playback_startup
+            .get_or_insert_with(|| session.begin_playback_startup());
         self.presentation.poll(&mut self.stream, session);
         let writable = self
             .stream
@@ -2044,6 +2054,9 @@ impl SoundStream {
             if aligned == 0 {
                 if !self.playback_started {
                     opening.maintain();
+                } else if let Some(startup) = self.playback_startup.as_mut() {
+                    // Silent native priming is not source-backed playback.
+                    startup.maintain(opening);
                 }
                 return Ok(());
             }
@@ -2064,16 +2077,34 @@ impl SoundStream {
             for (target, sample) in pairs.iter_mut().zip(&samples) {
                 *target = sample.to_le_bytes();
             }
-            let marker = self
-                .presentation
-                .write_marker(&mut self.stream, timing, len);
-            self.stream
-                .write_copy(&bytes[..len], 0, SeekMode::Relative)
-                .map_err(|_| "Writing to the selected output failed")?;
+            let startup = &mut self.playback_startup;
+            let marker = submit_native_write(
+                timing.samples,
+                || {
+                    if let Some(startup) = startup.as_mut() {
+                        startup.retire();
+                    }
+                },
+                || {
+                    let marker = self
+                        .presentation
+                        .write_marker(&mut self.stream, timing, len);
+                    self.stream
+                        .write_copy(&bytes[..len], 0, SeekMode::Relative)
+                        .map_err(|_| "Writing to the selected output failed")?;
+                    Ok::<_, &'static str>(marker)
+                },
+            )?;
             remaining -= frames;
             self.playback_started = true;
             if has_source_audio {
                 *preroll = None;
+            } else if let (Some(startup), Some(opening)) =
+                (self.playback_startup.as_mut(), preroll.as_mut())
+            {
+                // Retry after contention or peer reset only with another
+                // successful silent write from this actual native stream.
+                startup.arm(opening, timing);
             }
             if let Some(marker) = marker {
                 self.presentation.submitted(marker);
@@ -2083,8 +2114,24 @@ impl SoundStream {
     }
 }
 
+// Source-backed samples can be silent or partial. Close only the new native
+// maintenance authority before a fallible write; preserve preroll error handling.
+fn submit_native_write<R, E>(
+    source_samples: usize,
+    retire: impl FnOnce(),
+    write: impl FnOnce() -> Result<R, E>,
+) -> Result<R, E> {
+    if source_samples != 0 {
+        retire();
+    }
+    write()
+}
+
 impl Drop for SoundStream {
     fn drop(&mut self) {
+        if let Some(startup) = self.playback_startup.as_mut() {
+            startup.retire();
+        }
         // Stream's own disconnect can be asynchronous, and an opening stream can still be
         // owned by the native client. Clear our callbacks before releasing their Rust storage.
         self.presentation.detach(&mut self.stream);
@@ -2094,6 +2141,50 @@ impl Drop for SoundStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_backed_write_closes_native_startup_before_submission_can_fail() {
+        // A partial stereo source frame also owns the timeline when PCM is silent.
+        for succeeds in [false, true] {
+            let retired = Cell::new(false);
+            let result = submit_native_write(
+                CHANNELS,
+                || retired.set(true),
+                || {
+                    assert!(retired.get(), "retire before native submission");
+                    if succeeds {
+                        Ok(())
+                    } else {
+                        Err("native write failed")
+                    }
+                },
+            );
+            assert_eq!(result.is_ok(), succeeds);
+            assert!(retired.get());
+        }
+    }
+
+    #[test]
+    fn zero_source_native_write_preserves_startup_and_propagates_failure() {
+        for succeeds in [false, true] {
+            let retired = Cell::new(false);
+            let result = submit_native_write(
+                0,
+                || retired.set(true),
+                || {
+                    assert!(!retired.get());
+                    if succeeds {
+                        Ok(())
+                    } else {
+                        Err("native write failed")
+                    }
+                },
+            );
+            assert_eq!(result.is_ok(), succeeds);
+            assert!(!retired.get());
+            // Production returns on Err before a successful-silence arm.
+        }
+    }
 
     #[test]
     fn endpoint_wake_follows_only_current_settled_route_edges() {

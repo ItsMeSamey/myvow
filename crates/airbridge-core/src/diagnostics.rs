@@ -233,6 +233,8 @@ pub struct AudioEvidence {
     pub render_pcm_frames: u64,
     pub(crate) render_starved_frames: u64,
     pub(crate) render_priming_frames: u64,
+    /// Deliberate PCM retirement before the Session first claims source output.
+    pub(crate) render_startup_discarded_frames: u64,
     pub(crate) receive_worker_stall_us: u64,
     pub(crate) capture_fifo_frames: usize,
     pub(crate) playout_target_frames: usize,
@@ -387,6 +389,10 @@ impl fmt::Display for AudioDiagnostic {
             self.evidence.render_priming_frames, self.totals.underruns, self.totals.capture_drops,
             self.totals.playback_drops,
         )?;
+        if self.evidence.render_startup_discarded_frames != 0 {
+            write!(f, " render_startup_discarded_frames_total={}",
+                self.evidence.render_startup_discarded_frames)?;
+        }
         write!(
             f,
             " rx_worker_stall_us_delta={} rx_worker_stall_us_total={}",
