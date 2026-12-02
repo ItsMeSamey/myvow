@@ -3472,7 +3472,7 @@ fn transmit_with_clock_guarded(
                 if sent {
                     #[cfg(test)]
                     tests::primary_return_blackout::custody_primary_handoff(
-                        id.sequence, start, captured, !flushing && layout.is_none(),
+                        id.sequence, start, captured, codec, flushing, layout.is_some(),
                     );
                     let sent_at = clock();
                     last_primary = Some(sent_at);

@@ -102,10 +102,23 @@ struct Custody {
 }
 
 struct PrimaryCustody {
+    at: u64,
     sequence: u64,
     nonce: u64,
-    input: std::ops::Range<u64>,
+    sealed_read: u64,
+    handoff: Option<CaptureHandoff>,
     generation: u64,
+}
+
+struct CaptureHandoff {
+    codec: SendCodec,
+    input: std::ops::Range<u64>,
+}
+
+impl PrimaryCustody {
+    fn input(&self) -> Option<&std::ops::Range<u64>> {
+        self.handoff.as_ref().map(|handoff| &handoff.input).filter(|input| !input.is_empty())
+    }
 }
 
 struct CommitCustody {
@@ -124,14 +137,29 @@ fn custody() -> Option<std::rc::Rc<RefCell<Custody>>> {
     HOOKS.with(|slot| slot.borrow().as_ref()?.custody.clone())
 }
 
-pub(crate) fn custody_primary_handoff(sequence: u64, start: usize, captured: usize, whole: bool) {
+pub(crate) fn custody_primary_handoff(
+    sequence: u64, start: usize, captured: usize, codec: SendCodec, flushing: bool, padded: bool,
+) {
     let Some(custody) = custody() else { return; };
-    let custody = custody.borrow();
-    let primary = custody.sent.last().expect("the relay must have witnessed this handoff");
-    assert!(whole, "capture custody requires a full native block without flush or padding");
-    assert_eq!(captured, codec::FRAME_SAMPLES);
-    assert_eq!(primary.sequence, sequence);
-    assert_eq!(primary.input, start as u64..(start + captured) as u64);
+    let mut custody = custody.borrow_mut();
+    let reordered = custody.reorder;
+    let primary = custody.sent.last_mut().expect("the relay must have witnessed this handoff");
+    let input = start as u64..(start + captured) as u64;
+    let context = || format!(
+        "at_ms={} codec={codec:?} generation={} sequence={sequence} nonce={} input={input:?} captured={captured} flushing={flushing} padded={padded}",
+        primary.at, primary.generation, primary.nonce,
+    );
+    assert!(primary.handoff.is_none(), "handoff already matched: {}", context());
+    assert_eq!(primary.sequence, sequence, "{}", context());
+    assert_eq!(primary.sealed_read, input.end, "{}", context());
+    assert!(!padded, "capture custody requires unpadded input: {}", context());
+    if flushing {
+        assert_eq!(captured, 0, "codec flush consumed capture: {}", context());
+        assert_ne!(reordered, Some((sequence, primary.nonce)), "held source was a flush: {}", context());
+    } else {
+        assert_eq!(captured, codec::FRAME_SAMPLES, "capture custody requires a full native block: {}", context());
+    }
+    primary.handoff = Some(CaptureHandoff { codec, input });
 }
 
 #[cfg(feature = "receive-burst-diagnostics")]
@@ -541,12 +569,13 @@ fn run(codec: SendCodec, legacy: bool, network: Network) -> Trace {
         let bytes = seal(s, kind, body);
         if let Some(sequence) = custody_trace.as_ref().and_then(|_| primary_sequence(kind, body)) {
             let nonce = sealed_nonce(&bytes);
-            let input_end = s.capture.read_position();
             let mut custody = custody_trace.as_ref().unwrap().borrow_mut();
             custody.sent.push(PrimaryCustody {
+                at: elapsed as u64,
                 sequence,
                 nonce,
-                input: input_end - codec::FRAME_SAMPLES as u64..input_end,
+                sealed_read: s.capture.read_position(),
+                handoff: None,
                 generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
             });
             if matches!(network, Network::SameSocketReauthentication { reordered: true })
@@ -916,6 +945,27 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
             let trace = run(codec, false, network);
             assert_eq!(trace.actual_codec, Some(codec));
             let custody = trace.custody.as_ref().unwrap();
+            let mut startup_flushes = 0;
+            for primary in &custody.sent {
+                let handoff = primary.handoff.as_ref().expect("sealed primary needs terminal custody");
+                if handoff.input.is_empty() {
+                    if primary.at < GAP_START && handoff.codec == SendCodec::Lc3 {
+                        startup_flushes += 1;
+                    }
+                    eprintln!(
+                        "same-socket codec flush requested={codec:?} wire={:?} network={network:?} at_ms={} generation={} sequence={} nonce={} input_cursor={} captured_scalars=0",
+                        handoff.codec, primary.at, primary.generation, primary.sequence,
+                        primary.nonce, handoff.input.start,
+                    );
+                }
+            }
+            if codec == SendCodec::Opus {
+                // Capture starts before the first authenticated Opus
+                // capability arrives. The LC3 overlap is flushed with no input.
+                assert!(startup_flushes != 0);
+            } else {
+                assert_eq!(startup_flushes, 0);
+            }
             let join = custody.join.as_ref().unwrap();
             assert!(join.at < trace.last_pre_gap_receipt.unwrap() + 7_350);
             assert!(!join.capture.is_empty());
@@ -926,9 +976,12 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                 .flat_map(|(_, range)| range.clone()).collect();
             let mut input_at = join.capture.start;
             assert!(custody.captured.iter().any(|range| range.start == join.capture.start));
-            for primary in custody.sent.iter().filter(|primary| join.capture.contains(&primary.input.start)) {
+            for (primary, input) in custody.sent.iter().filter_map(|primary| {
+                let input = primary.input()?;
+                join.capture.contains(&input.start).then_some((primary, input))
+            }) {
                 assert_eq!(primary.generation, join.new_generation);
-                assert_eq!(primary.input, input_at..input_at + source_samples);
+                assert_eq!(*input, input_at..input_at + source_samples);
                 assert_eq!(custody.admitted.iter().filter(|entry| **entry == (primary.sequence, primary.nonce)).count(), 1);
                 let output: Vec<_> = custody.decoded.iter()
                     .filter(|entry| entry.0 == primary.sequence)
@@ -936,21 +989,23 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                 assert_eq!(output.len(), 1, "retained original must have one native publication");
                 assert!(output[0].1.clone().any(|sample| rendered.contains(&sample)),
                     "retained source did not reach the callback");
-                input_at = primary.input.end;
+                input_at = input.end;
             }
             assert!(input_at >= join.capture.end, "unread capture did not acquire forward custody");
             // The scope contains actual originals on both sides of the
             // reauthentication, in addition to the deliberately queued unit.
-            assert!(custody.sent.iter().any(|primary| primary.input.end == join.capture.start));
-            assert!(custody.sent.iter().any(|primary| primary.input.start >= join.capture.end));
+            assert!(custody.sent.iter().filter_map(PrimaryCustody::input)
+                .any(|input| input.end == join.capture.start));
+            assert!(custody.sent.iter().filter_map(PrimaryCustody::input)
+                .any(|input| input.start >= join.capture.end));
 
             let window = join.capture.start.saturating_sub(8 * source_samples)
                 ..join.capture.end + 8 * source_samples;
             for input in custody.captured.iter().filter(|input| window.contains(&input.start)) {
-                let primary: Vec<_> = custody.sent.iter().filter(|primary| primary.input == *input).collect();
+                let primary: Vec<_> = custody.sent.iter().filter(|primary| primary.input() == Some(input)).collect();
                 assert!(primary.len() <= 1, "capture range was issued twice");
-                let (sequence, nonce, admitted, decoded, supported) = primary.first().map_or(
-                    (None, None, 0, 0, 0),
+                let (wire_codec, sequence, nonce, admitted, decoded, supported) = primary.first().map_or(
+                    (None, None, None, 0, 0, 0),
                     |primary| {
                         let admitted = custody.admitted.iter()
                             .filter(|entry| **entry == (primary.sequence, primary.nonce)).count();
@@ -959,11 +1014,12 @@ fn full_same_socket_reauthentication_preserves_unread_capture_and_accounts_for_p
                         let supported: usize = publications.iter().map(|entry| {
                             entry.1.clone().filter(|sample| rendered.contains(sample)).count()
                         }).sum();
-                        (Some(primary.sequence), Some(primary.nonce), admitted, publications.len(), supported)
+                        (primary.handoff.as_ref().map(|handoff| handoff.codec),
+                            Some(primary.sequence), Some(primary.nonce), admitted, publications.len(), supported)
                     },
                 );
                 eprintln!(
-                    "same-socket source codec={codec:?} network={network:?} input={input:?} sequence={sequence:?} nonce={nonce:?} admitted={admitted} native_publications={decoded} rendered_source_scalars={supported}"
+                    "same-socket source requested_codec={codec:?} wire_codec={wire_codec:?} network={network:?} input={input:?} sequence={sequence:?} nonce={nonce:?} admitted={admitted} native_publications={decoded} rendered_source_scalars={supported}"
                 );
             }
 
