@@ -292,7 +292,18 @@ fn run_with_delivery(
             }
             let before = q.read_cursor();
             let mut samples = vec![0; frames * CHANNELS];
-            let result = session.pull_playback_timed(&mut samples);
+            let phase_before = p.playback_clock_for_test().0;
+            // Same production reader as pull_playback_timed, retaining its
+            // source mapping solely for the finite-clip interpolation oracle.
+            let (result, source) = if matches!(schedule, Schedule::ShortClip) {
+                let entry = q.demand_callback_entry(frames);
+                let (rendered, timing, observed) =
+                    session.consume_timed_playback(&mut samples, p.recovery_epoch(), entry);
+                assert!(observed);
+                (timing, rendered.source)
+            } else {
+                (session.pull_playback_timed(&mut samples), None)
+            };
             let after = q.read_cursor();
             out.consumed += after.wrapping_sub(before) / CHANNELS;
             assert_eq!(
@@ -327,11 +338,8 @@ fn run_with_delivery(
                     if sequence == 3 {
                         out.clip_marker_seen = true;
                         let pcm = clip_pcm.as_ref().unwrap();
-                        if matches!(schedule, Schedule::ShortClip) {
-                            assert_eq!(
-                                p.playback_clock_for_test(),
-                                (0, crate::ring::RESAMPLE_UNIT)
-                            );
+                        if let Some(mapping) = source {
+                            assert_eq!(mapping.output_for(tag.cursor).unwrap().0, frame);
                         }
                         for offset in 0..24 {
                             let f = frame + offset;
@@ -340,12 +348,24 @@ fn run_with_delivery(
                                 && samples[f * CHANNELS + 1] != 0
                             {
                                 if matches!(schedule, Schedule::ShortClip) {
-                                    let native =
-                                        (240 + crate::lc3::DELAY_FRAMES + offset) * CHANNELS;
-                                    assert_eq!(
-                                        &samples[f * CHANNELS..(f + 1) * CHANNELS],
-                                        &pcm[native..native + CHANNELS]
-                                    );
+                                    let unit = u64::from(crate::ring::RESAMPLE_UNIT);
+                                    let position = u64::from(phase_before)
+                                        + f as u64 * u64::from(p.playback_clock_for_test().1);
+                                    let left = before + (position / unit) as usize * CHANNELS;
+                                    let right = left + CHANNELS;
+                                    let native_span =
+                                        spans.iter().find(|span| span.sequence == 3).unwrap();
+                                    assert!(left >= native_span.first && right + CHANNELS <= native_span.end,
+                                        "both actual interpolation operands must belong to native clip, not PLC");
+                                    assert!(source.unwrap().output_for(left).is_some());
+                                    let index = left - native_span.first;
+                                    let weight = (position % unit) as i32;
+                                    for channel in 0..CHANNELS {
+                                        let a = i32::from(pcm[index + channel]);
+                                        let b = i32::from(pcm[index + CHANNELS + channel]);
+                                        let expected = (a + (b - a) * weight / unit as i32) as i16;
+                                        assert_eq!(samples[f * CHANNELS + channel], expected);
+                                    }
                                 }
                                 out.clip_backed_stereo_frames += 1;
                             }
@@ -490,7 +510,7 @@ fn check_regular(phase: u64, schedule: Schedule) {
             );
             assert!(arm.clip_marker_seen && arm.first_age_us.is_some());
             assert!(
-                arm.clip_backed_stereo_frames >= 8,
+                arm.clip_backed_stereo_frames >= 24,
                 "must present a nonzero backed stereo interval"
             );
         }
