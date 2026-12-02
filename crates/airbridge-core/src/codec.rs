@@ -32,6 +32,9 @@ use quiet_playout::{QuietHistory, QuietPoll};
 pub(crate) use primary_decode::PrimaryDecoder;
 pub(crate) use primary_encode::{PrimaryEncoder, PrimaryEncoding};
 mod opus_fixture;
+mod opus_repeat;
+use opus_repeat::OpusRepeat;
+pub(crate) use opus_repeat::is_opus_record;
 #[cfg(test)]
 use libopus_sys as opus;
 pub(crate) use opus_fixture::{Decoder, Encoder};
@@ -748,6 +751,9 @@ struct IdleBoundary {
 
 pub(crate) struct Playback {
     decoder: PrimaryDecoder,
+    opus_repeat: Option<OpusRepeat>,
+    opus_repeat_decoder: Option<Decoder>,
+    opus_repeat_ready: bool,
     standby_decoder: Option<PrimaryDecoder>,
     cue_buffer: Option<Box<demand_source::CueBuffer>>,
     open_source: Option<OpenSource>,
@@ -867,6 +873,9 @@ impl Playback {
     pub(crate) fn new(decoder: PrimaryDecoder, now: Instant) -> Self {
         Self {
             decoder,
+            opus_repeat: None,
+            opus_repeat_decoder: None,
+            opus_repeat_ready: false,
             standby_decoder: None,
             cue_buffer: None,
             open_source: None,
@@ -915,6 +924,9 @@ impl Playback {
     }
 
     pub(crate) fn reset(&mut self, now: Instant) {
+        self.opus_repeat = None;
+        self.opus_repeat_decoder = None;
+        self.opus_repeat_ready = false;
         self.open_source = None;
         self.pair_standby = None;
         self.detach_cue();
@@ -1056,6 +1068,8 @@ impl Playback {
     }
 
     fn reset_measured_hold(&mut self) {
+        self.opus_repeat = None;
+        self.opus_repeat_ready = false;
         self.measured_hold = MeasuredHold::default();
         self.hold_recovery.invalidate_release_proof();
         for slot in &mut self.provisional {
@@ -1374,6 +1388,9 @@ impl Playback {
         let Some(format) = PrimaryFormat::from_header(word) else {
             return Arrival::Ignored;
         };
+        if repeat && format == PrimaryFormat::Opus {
+            return self.ingest_opus_repeat(word, bytes, tag, now);
+        }
         let protected = word & REPAIR != 0;
         let signal = word & SIGNAL != 0;
         if bytes.len() > MAX_PACKET
@@ -2572,13 +2589,27 @@ impl Playback {
                 let b = &self.blocks[i];
                 b.slots == 1 && b.tag.is_none() && matches!(b.delivery, Delivery::Original)
             });
+            let ordinary_missing = index.is_none()
+                && slots == 1
+                && staged.is_none()
+                && cue.is_none()
+                && capacity.is_none_or(|output| output.playing_route == self.measured_hold.route);
+            let repeat = self.take_opus_repeat(
+                sequence,
+                deadline,
+                ordinary_missing,
+                pcm.first_chunk_mut::<FRAME_SAMPLES>().unwrap(),
+            );
+            let opus_repeat = repeat.is_some();
+            let block = index.map(|i| self.blocks.swap_remove(i)).or(repeat);
             let mut frontier_original = None;
             let mut native_receipt = None;
             let mut can_wait_for_history = false;
             let mut repair_received = None;
-            let (slots, base, concealed, tag, timely_original) = if let Some(index) = index {
-                self.deadline_misses.confirm_through(sequence);
-                let block = self.blocks.swap_remove(index);
+            let (slots, base, concealed, tag, timely_original) = if let Some(block) = block {
+                if !opus_repeat {
+                    self.deadline_misses.confirm_through(sequence);
+                }
                 let original_at = match block.delivery {
                     _ if staged_repeat => None,
                     Delivery::Original => Some(block.received),
@@ -2595,7 +2626,9 @@ impl Playback {
                         .resolve(sequence, crate::quality::Outcome::Received);
                     self.deadline_misses.end();
                 } else {
-                    if unplayed_native.is_none() {
+                    if opus_repeat {
+                        self.quality.observe(sequence, 1, 1, crate::quality::Outcome::Error, now);
+                    } else if unplayed_native.is_none() {
                         self.quality.resolve(sequence, crate::quality::Outcome::Error);
                     }
                     // A same-frame copy proves that this native source existed,
@@ -2623,7 +2656,11 @@ impl Playback {
                 } else {
                     let observed = (original_at.is_some() && sample_stage(sequence))
                         .then(Instant::now);
-                    let originals = self.decoder.decode_original(block.format, primary, decoded);
+                    let originals = if opus_repeat {
+                        1
+                    } else {
+                        self.decoder.decode_original(block.format, primary, decoded)
+                    };
                     #[cfg(feature = "receive-burst-diagnostics")]
                     if ordinary && originals == 1 {
                         source = match block.delivery {
@@ -2637,6 +2674,12 @@ impl Playback {
                 let original_slots = originals.count_ones();
                 let lost_slots = u32::from(block.slots) - original_slots;
                 let valid = lost_slots == 0;
+                if original_at.is_some() {
+                    self.opus_repeat_ready = block.format == PrimaryFormat::Opus
+                        && block.slots == 1
+                        && block.next_slots == 1
+                        && valid;
+                }
                 self.quiet.anticipate(sequence, &block, now, valid && original_at.is_some());
                 native_receipt = original_at.filter(|_| valid);
                 if let Some(received) = native_receipt {
@@ -2673,14 +2716,16 @@ impl Playback {
                 } else {
                     self.decode_evidence.fec_frames += source_frames;
                     self.decode_evidence.repeat_frames += source_frames;
-                    if valid && repair_near_deadline(block.received, deadline) {
+                    if !opus_repeat && valid && repair_near_deadline(block.received, deadline) {
                         repair_received = Some(block.received);
                     }
                     if block.received > deadline {
                         self.decode_evidence.repair_after_deadline_frames += source_frames;
                     }
                     if unplayed_native.is_none() {
-                        self.hold_observed_loss = true;
+                        if !opus_repeat {
+                            self.hold_observed_loss = true;
+                        }
                         if matches!(block.delivery, Delivery::RepeatThenOriginal(_)) {
                             // Intake already matched the late native to these decoded bytes.
                             self.good += original_slots;
@@ -2764,7 +2809,7 @@ impl Playback {
                     || None,
                 );
                 let target = original_at.unwrap_or(block.received) + self.hold();
-                let base = if waited || (staged.is_some() && preserve_cadence) {
+                let base = if opus_repeat || waited || (staged.is_some() && preserve_cadence) {
                     cadence
                 } else if target > cadence {
                     cadence + DEADLINE_CORRECTION.min(target - cadence)
@@ -3171,7 +3216,10 @@ impl Playback {
                     self.decode_evidence.standby_received_packets += 1;
                     self.decode_evidence.standby_received_signal_packets += u64::from(signal);
                 }
-            } else if index.is_none() && (staged.is_none() || published_route.is_some()) {
+            } else if index.is_none()
+                && !opus_repeat
+                && (staged.is_none() || published_route.is_some())
+            {
                 for slot in sequence..sequence + u64::from(slots) {
                     self.provisional.push_back(MissingSlot {
                         repeat_rate: None,

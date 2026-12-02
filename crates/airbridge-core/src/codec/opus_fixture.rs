@@ -175,6 +175,27 @@ pub(crate) struct Decoder(NonNull<opus::OpusDecoder>);
 unsafe impl Send for Decoder {}
 
 impl Decoder {
+    /// Packet framing can be verified without touching a decoder predictor.
+    pub(super) fn valid_repeat_packet(packet: &[u8]) -> bool {
+        if packet.is_empty() || packet.len() > MAX_PACKET {
+            return false;
+        }
+        let mut sizes = [0i16; 48];
+        // SAFETY: the two mandatory buffers are valid for their declared sizes.
+        // The remaining output arguments are optional.
+        let count = unsafe {
+            opus::opus_packet_parse(
+                packet.as_ptr(),
+                packet.len() as i32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                sizes.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        count > 0 && sizes.iter().any(|&size| size > 0)
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         let mut error = 0;
         // SAFETY: valid Opus parameters and a writable error out parameter.
