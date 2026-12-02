@@ -234,7 +234,7 @@ impl Relay {
                         } else {
                             assert_eq!(updated, prior);
                         }
-                        let now_ms = (start + at).duration_since(sender.start).as_millis() as u64;
+                        let now_ms = EvidenceTime::model(start + at).age.unwrap().ns() / 1_000_000;
                         assert_eq!(
                             sender.peer_quality_report.load(Ordering::Relaxed),
                             quality::apply_report(now_ms, prior_quality, error)

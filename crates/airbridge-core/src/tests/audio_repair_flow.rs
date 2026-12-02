@@ -670,7 +670,7 @@ fn queued_feedback_age_controls_actual_sender_rate_and_displayed_quality() {
             |_,_,_| false,||consumed,|_|s.stopped.store(true,Ordering::Release),true);
         assert_eq!(submitted.get(),1);
         let bitrate=s.sent_encoding.lock().unwrap().unwrap().bitrate;
-        let quality=quality::read_report(consumed.duration_since(s.start).as_millis() as u64,
+        let quality=quality::read_report(EvidenceTime::model(consumed).age.unwrap().ns()/1_000_000,
             s.peer_quality_report.load(Ordering::Relaxed));
         (bitrate,quality)
     };

@@ -77,7 +77,7 @@ fn first_silent_carrier_preserves_the_last_note_and_steady_silence_pays_only_its
             let overhead = ipv4_udp + OVERHEAD + HEADER + TAG_BYTES;
             let carrier = Carrier {
                 id,
-                now: at,
+                now: at.into(),
                 signal,
                 current_source: true,
                 overhead,

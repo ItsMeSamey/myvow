@@ -1,3 +1,4 @@
+use crate::evidence_time::{Stamp, Time};
 use super::{PrimaryFormat, MAX_PACKET};
 use std::time::{Duration, Instant};
 
@@ -239,7 +240,7 @@ pub(crate) struct AudioRepair {
 
 pub(crate) struct Carrier {
     pub(crate) id: FrameIdentity,
-    pub(crate) now: Instant,
+    pub(crate) now: Time,
     pub(crate) signal: bool,
     pub(crate) current_source: bool,
     pub(crate) overhead: usize,
@@ -253,7 +254,8 @@ impl AudioRepair {
     }
 
     // Changing or losing a capture source cannot relieve pressure on this link.
-    pub(crate) fn discard_source(&mut self, now: Instant) {
+    pub(crate) fn discard_source(&mut self, now: impl Into<Time>) {
+        let now = now.into();
         self.clear_source_content();
         self.budget.discard_source(now);
     }
@@ -265,22 +267,25 @@ impl AudioRepair {
         self.prefer_history = false;
     }
 
-    pub(crate) fn feedback(&mut self, now: Instant, loss: u16, rtt: Option<Duration>) {
+    pub(crate) fn feedback(&mut self, now: impl Into<Time>, loss: u16, rtt: Option<Duration>) {
+        let now = now.into();
         self.budget.feedback(now, loss, rtt);
     }
 
-    pub(crate) fn feedback_received(&mut self, now: Instant, received_at: Instant, loss: u16, rtt: Option<Duration>) -> bool {
+    pub(crate) fn feedback_received(&mut self, now: impl Into<Time>, received_at: impl Into<Stamp>, loss: u16, rtt: Option<Duration>) -> bool {
+        let now = now.into();
         self.budget.feedback_received(now, received_at, loss, rtt)
     }
 
-    pub(crate) fn wants_repeat(&self, now: Instant, wire_bytes: usize) -> bool {
+    pub(crate) fn wants_repeat(&self, now: impl Into<Time>, wire_bytes: usize) -> bool {
+        let now = now.into();
         self.budget.can_repeat(now, wire_bytes)
     }
 
     pub(crate) fn arm_repeat(
         &mut self,
         scope: super::repair_repeat::Scope,
-        sent: Instant,
+        sent: impl Into<Time>,
         kind: crate::wire::Kind,
         body: &[u8],
         wire_bytes: usize,
@@ -289,8 +294,9 @@ impl AudioRepair {
             .arm(scope, sent, kind, body, wire_bytes, &self.budget);
     }
 
-    pub(crate) fn repeat_wait(&self, now: Instant) -> Duration {
-        self.pending.wait_time(now)
+    pub(crate) fn repeat_wait(&self, now: impl Into<Time>) -> Duration {
+        let now = now.into();
+        self.pending.wait_time(now.active)
     }
 
     pub(crate) fn take_repeat_deadline_expired(&mut self) -> u64 {
@@ -300,22 +306,24 @@ impl AudioRepair {
     #[cfg(test)]
     pub(crate) fn repeat_due(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         scope: super::repair_repeat::Scope,
         fresh_ready: bool,
         send: impl FnOnce(crate::wire::Kind, &[u8]) -> bool,
     ) -> bool {
+        let now = now.into();
         self.repeat_due_with_clock(now, scope, fresh_ready, Instant::now, send)
     }
 
     pub(crate) fn repeat_due_with_clock(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         scope: super::repair_repeat::Scope,
         fresh_ready: bool,
         clock: impl FnOnce() -> Instant,
         send: impl FnOnce(crate::wire::Kind, &[u8]) -> bool,
     ) -> bool {
+        let now = now.into();
         let sent = self
             .pending
             .send_due_with_clock(now, scope, fresh_ready, &mut self.budget, clock, send);
@@ -369,7 +377,7 @@ impl AudioRepair {
         let mut output = [0; MAX_PACKET];
         let extra = self
             .history
-            .write(id, now, primary, &mut output, |cost, copies| {
+            .write(id, now.active, primary, &mut output, |cost, copies| {
                 // Let current and earlier units share scarce protection credit.
                 // Measured headroom can pay for both on a single source period.
                 let reserve = if signal && !self.prefer_history {
@@ -399,7 +407,7 @@ impl AudioRepair {
         if extra > 0 {
             self.prefer_history = false;
         }
-        self.history.remember(id, now, primary);
+        self.history.remember(id, now.active, primary);
         true
     }
 }
@@ -632,7 +640,7 @@ mod tests {
                 assert!(tx.send(
                     Carrier {
                         id,
-                        now: start + Duration::from_millis(sequence * 10),
+                        now: (start + Duration::from_millis(sequence * 10)).into(),
                         signal,
                         current_source: true,
                         overhead: 80,
@@ -685,7 +693,7 @@ mod tests {
                         slots: 1,
                         format: PrimaryFormat::Lc3Stereo10,
                     },
-                    now: time(sequence),
+                    now: time(sequence).into(),
                     signal,
                     current_source: true,
                     overhead: 80,
@@ -732,7 +740,7 @@ mod tests {
                     slots: 1,
                     format: PrimaryFormat::Lc3Stereo10,
                 },
-                now: time(sequence),
+                now: time(sequence).into(),
                 signal,
                 current_source: true,
                 overhead: 80,

@@ -208,7 +208,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
         s.send_heartbeat(bind(), checkpoint, None, || true, |_, kind, bytes| {
             sent.push((kind, bytes.to_vec()));
             !(fail_combined && bytes.len() == silence_run::TIMED_PING_SPAN_BYTES)
-        });
+        }, s.audio_evidence.link_generation.load(Ordering::Acquire));
         sent
     };
     let check_split = |packets: &[(Kind, Vec<u8>)], checkpoint: bool| {
@@ -247,7 +247,7 @@ fn only_an_established_quiet_checkpoint_combines_the_two_probes() {
     s.send_heartbeat(bind(), Some(span), None, || current.get(), |_, kind, bytes| {
         retired.push((kind, bytes.to_vec()));
         !current.replace(false)
-    });
+    }, s.audio_evidence.link_generation.load(Ordering::Acquire));
     assert_eq!(retired[0].1.len(), silence_run::TIMED_PING_SPAN_BYTES);
     check_split(&retired[1..], false);
     for size in [9, 25, 27, 33, 35] {
@@ -396,6 +396,11 @@ fn a_stale_rtt_does_not_lower_the_live_lc3_primary_rate() {
             shared
                 .rtt_observed_ms
                 .store(observed_ms + 1, Ordering::Release);
+            let sampled = EvidenceTime::capture();
+            let lag = Duration::from_millis((shared.elapsed_micros() / 1000).saturating_sub(observed_ms));
+            let stamp = sampled.age.and_then(|at| at.ns().checked_sub(lag.as_nanos() as u64)).and_then(AgeStamp::from_ns);
+            shared.rtt_evidence.seed(shared.audio_evidence.link_generation.load(Ordering::Acquire), rtt_us,
+                EvidenceTime { age: stamp, ..sampled });
             Receiver::record_feedback(shared, &[0, 0, 0, 0]);
         };
         let source = [900; codec::FRAME_SAMPLES];
@@ -1183,9 +1188,9 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
     let receipt = shared.feedback_receipt.snapshot(generation).unwrap();
     assert_eq!(receipt.report, rate);
-    assert_eq!(receipt.received_ns, (now + Duration::from_millis(14)).duration_since(shared.start).as_nanos() as u64);
+    assert_eq!(receipt.received_ns, EvidenceTime::model(now + Duration::from_millis(14)).age.unwrap().ns());
     assert_eq!(rate as u16, 70);
-    assert_eq!(session.stats().peer_error_permille, Some(100));
+    assert_eq!(evidence_time::peer_report(EvidenceTime::model(now + Duration::from_millis(20)).age, shared.peer_quality_report.load(Ordering::Relaxed)), Some(100));
     feed(&mut receiver, peer, 13, 88, 110);
     assert!(
         !receiver.replay.accept(13),
@@ -1200,14 +1205,14 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     assert_eq!(shared.peer_quality_report.load(Ordering::Relaxed), report);
     feed(&mut receiver, peer, 17, unavailable, unavailable);
     feed(&mut receiver, peer, 16, 40, 50);
-    assert_eq!(session.stats().peer_error_permille, None);
+    assert_eq!(evidence_time::peer_report(EvidenceTime::model(now + Duration::from_millis(20)).age, shared.peer_quality_report.load(Ordering::Relaxed)), None);
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed), rate);
 
     // A same-epoch reauthentication can reset the displayed quality, but not its order.
     receiver.connect(shared, peer, 11, || {});
     assert!(shared.feedback_receipt.snapshot(shared.audio_evidence.link_generation.load(Ordering::Acquire)).is_none());
     feed(&mut receiver, peer, 15, 30, 60);
-    assert_eq!(session.stats().peer_error_permille, None);
+    assert_eq!(evidence_time::peer_report(EvidenceTime::model(now + Duration::from_millis(20)).age, shared.peer_quality_report.load(Ordering::Relaxed)), None);
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed), rate);
 
     let restarted = Peer {
@@ -1217,7 +1222,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     receiver.connect(shared, restarted, 1, || {});
     assert!(shared.feedback_receipt.snapshot(shared.audio_evidence.link_generation.load(Ordering::Acquire)).is_none());
     feed(&mut receiver, restarted, 2, 20, 80);
-    assert_eq!(session.stats().peer_error_permille, Some(80));
+    assert_eq!(evidence_time::peer_report(EvidenceTime::model(now + Duration::from_millis(20)).age, shared.peer_quality_report.load(Ordering::Relaxed)), Some(80));
     assert_eq!(shared.audio_feedback.load(Ordering::Relaxed) as u16, 20);
     let generation=shared.audio_evidence.link_generation.load(Ordering::Acquire);
     let before=shared.feedback_receipt.snapshot(generation).unwrap();
@@ -1234,7 +1239,7 @@ fn audio_feedback_keeps_the_newest_report_in_each_epoch() {
     })),ingress);
     shared.stopped.store(true,Ordering::Release);
     assert_eq!(shared.feedback_receipt.snapshot(generation).unwrap().received_ns,
-        ingress.duration_since(shared.start).as_nanos() as u64);
+        EvidenceTime::model(ingress).age.unwrap().ns());
 }
 
 #[test]

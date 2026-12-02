@@ -10,6 +10,9 @@ mod demand_output;
 mod decode_wake;
 mod diagnostics;
 mod feedback_receipt;
+mod evidence_time;
+mod rtt_evidence;
+use evidence_time::{Stamp as AgeStamp, Time as EvidenceTime};
 #[cfg(feature = "audio-latency")]
 mod latency;
 mod lc3;
@@ -461,6 +464,7 @@ struct Shared {
     dropped_playback: AtomicU64,
     rtt_micros: AtomicU64,
     rtt_observed_ms: AtomicU64,
+    rtt_evidence: rtt_evidence::Evidence,
 }
 
 #[derive(Default)]
@@ -821,6 +825,7 @@ impl Session {
             dropped_playback: AtomicU64::new(0),
             rtt_micros: AtomicU64::new(0),
             rtt_observed_ms: AtomicU64::new(0),
+            rtt_evidence: rtt_evidence::Evidence::default(),
         });
         let tx_state = Arc::clone(&inner);
         let tx = thread::Builder::new()
@@ -1787,7 +1792,7 @@ impl Session {
         let now_ms = s.elapsed_micros() / 1000;
         let report =
             |value: &AtomicU64| quality::read_report(now_ms, value.load(Ordering::Relaxed));
-        let peer_error_permille = report(&s.peer_quality_report);
+        let peer_error_permille = evidence_time::peer_report(evidence_time::age_now(), s.peer_quality_report.load(Ordering::Relaxed));
         let (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding) = {
             let address = s.peer.lock().unwrap();
             let (peer, remote_disconnected, transition_ages) =
@@ -2302,13 +2307,23 @@ impl Shared {
         #[cfg(test)] virtual_sent_at: Option<Instant>,
         same_source: impl Fn() -> bool,
         mut send: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+        generation: u64,
     ) {
         let mut ping = [0; silence_run::TIMED_PING_SPAN_BYTES];
-        let sent_us = self.elapsed_micros();
+        let probe_time = EvidenceTime::capture();
+        #[cfg(test)]
+        let probe_time = virtual_sent_at.map_or(probe_time, EvidenceTime::model);
+        let sent_us = probe_time.active.saturating_duration_since(self.start).as_micros() as u64;
         #[cfg(test)]
         let sent_us = virtual_sent_at.map_or(sent_us, |at| {
             at.saturating_duration_since(self.start).as_micros() as u64
         });
+        let mut send = |to, kind, payload: &[u8]| {
+            let token = (kind == Kind::Ping && generation == self.audio_evidence.link_generation.load(Ordering::Acquire)).then(|| self.rtt_evidence.begin(generation, sent_us, probe_time)).flatten();
+            let accepted = send(to, kind, payload);
+            if kind == Kind::Ping { self.rtt_evidence.complete(token, accepted); }
+            accepted
+        };
         ping[..8].copy_from_slice(&(sent_us | PING_OPUS_DECODER | PING_CODEC_PROFILES).to_le_bytes());
         #[cfg(feature = "audio-latency")]
         let epoch = self.latency.epoch.load(Ordering::Acquire);
@@ -2438,6 +2453,11 @@ fn transmit_with_clock(
     let mut send = |addr, kind, payload: &[u8], retry: Option<&dyn Fn(AudioAttempt) -> bool>| {
         !s.stopped.load(Ordering::Acquire) && send_datagram(addr, kind, payload, retry)
     };
+    let evidence_time = |active| {
+        #[cfg(test)]
+        if virtual_wire_clock { return EvidenceTime::model(active); }
+        EvidenceTime::live(active)
+    };
     let mut heartbeat = clock();
     let mut previous = None;
     let mut measured_generation = 0;
@@ -2453,6 +2473,7 @@ fn transmit_with_clock(
     let mut last_encoding = None;
     let mut repair = codec::repair::AudioRepair::default();
     let mut last_feedback = 0;
+    let mut last_feedback_age: Option<AgeStamp> = None;
     let mut silence = silence_run::Sender::default();
     #[cfg(feature = "audio-latency")]
     let mut pending_tag: Option<latency::PendingTag> = None;
@@ -2476,6 +2497,8 @@ fn transmit_with_clock(
         };
         if previous != peer || measured_generation != generation {
             repair.reset();
+            control.expire_feedback_evidence();
+            last_feedback_age = None;
             last_primary = None;
             overlap_units = 0;
             silence = silence_run::Sender::default();
@@ -2511,6 +2534,11 @@ fn transmit_with_clock(
                     .native_sender_tick
                     .store(s.timing_now(), Ordering::Release);
             }
+            let age_now = evidence_time(now);
+            if last_feedback_age.is_some_and(|at| !age_now.fresh(at, Duration::from_millis(codec::RTT_FRESHNESS_MS))) {
+                control.expire_feedback_evidence();
+                last_feedback_age = None;
+            }
             if let Some(receipt) = s.feedback_receipt.snapshot(generation)
                 .filter(|receipt| receipt.report != last_feedback)
             {
@@ -2519,27 +2547,20 @@ fn transmit_with_clock(
                 now = clock();
                 let feedback = receipt.report;
                 last_feedback = feedback;
-                let sampled = s.rtt_observed_ms.load(Ordering::Acquire).checked_sub(1);
-                let rtt = s.rtt_micros.load(Ordering::Relaxed).checked_sub(1);
-                let fresh = sampled.is_some_and(|at| {
-                    let now_ms = s.elapsed_micros() / 1000;
-                    #[cfg(test)]
-                    let now_ms = if virtual_wire_clock {
-                        now.saturating_duration_since(s.start).as_millis() as u64
-                    } else {
-                        now_ms
-                    };
-                    now_ms.saturating_sub(at) <= codec::RTT_FRESHNESS_MS
-                });
-                let fresh_rtt = rtt.filter(|_| fresh);
-                let fresh_feedback = if let Some(received_at) = s.start.checked_add(Duration::from_nanos(receipt.received_ns)) {
-                    repair.feedback_received(now, received_at, feedback as u16, fresh_rtt.map(Duration::from_micros))
+                let sampled_now = evidence_time(now);
+                let rtt_sample = s.rtt_evidence.fresh(generation, sampled_now);
+                let sampled = rtt_sample.map(|sample| sample.received_at.ns() / 1_000_000);
+                let fresh_rtt = rtt_sample.map(|sample| sample.rtt_us);
+                let fresh_feedback = if let Some(received_at) = AgeStamp::from_ns(receipt.received_ns) {
+                    repair.feedback_received(sampled_now, received_at, feedback as u16, fresh_rtt.map(Duration::from_micros))
                 } else {
-                    // Invalid local coordinates cannot retain measured permission.
-                    repair.feedback(now, u16::MAX, None);
+                    repair.feedback(sampled_now, u16::MAX, None);
                     false
                 };
-                if fresh_feedback { control.observe(feedback as u16, sampled.zip(fresh_rtt)); }
+                if fresh_feedback {
+                    last_feedback_age = AgeStamp::from_ns(receipt.received_ns);
+                    control.observe(feedback as u16, sampled.zip(fresh_rtt));
+                }
             }
             let input_source = s.capture_source.load(Ordering::Acquire);
             if input_source != previous_source {
@@ -2547,7 +2568,7 @@ fn transmit_with_clock(
                 overlap_units = 0;
                 encoder.reset();
                 silence.break_source();
-                repair.discard_source(clock());
+                repair.discard_source(evidence_time(clock()));
                 #[cfg(feature = "audio-latency")]
                 {
                     pending_tag = None;
@@ -2609,7 +2630,7 @@ fn transmit_with_clock(
                         overlap_units = 0;
                         encoder.reset();
                         silence.break_source();
-                        repair.discard_source(clock());
+                        repair.discard_source(evidence_time(clock()));
                         #[cfg(feature = "audio-latency")]
                         {
                             pending_tag = None;
@@ -2622,7 +2643,7 @@ fn transmit_with_clock(
                 if codec != active_codec {
                     encoder.reset();
                     silence.break_source();
-                    repair.discard_source(clock());
+                    repair.discard_source(evidence_time(clock()));
                     #[cfg(feature = "audio-latency")]
                     { pending_tag = None; }
                     active_codec = codec;
@@ -2688,7 +2709,7 @@ fn transmit_with_clock(
                     overlap_units = 0;
                     encoder.reset();
                     silence.break_source();
-                    repair.discard_source(clock());
+                    repair.discard_source(evidence_time(clock()));
                     #[cfg(feature = "audio-latency")]
                     {
                         pending_tag = None;
@@ -2709,7 +2730,7 @@ fn transmit_with_clock(
                 let Ok(len) = encoded_len else {
                     overlap_units = 0;
                     silence.break_source();
-                    repair.discard_source(clock());
+                    repair.discard_source(evidence_time(clock()));
                     #[cfg(feature = "audio-latency")]
                     {
                         pending_tag = None;
@@ -2804,7 +2825,7 @@ fn transmit_with_clock(
                 let prefix = preceding.map_or(0, |_| silence_run::WRAP_BYTES);
                 let carrier = codec::repair::Carrier {
                     id,
-                    now: clock(),
+                    now: evidence_time(clock()),
                     signal,
                     current_source: continuous,
                     overhead: ip_udp + wire::OVERHEAD + codec::HEADER + header + prefix,
@@ -2903,7 +2924,7 @@ fn transmit_with_clock(
                         s.capture_reader.lock().unwrap().submitted(end, through);
                     }
                     s.audio_evidence.record_submit(s.start, sent_at);
-                    if signal && continuous && repair.wants_repeat(sent_at, plain_wire) {
+                    if signal && continuous && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
                         write_header(&mut body, false);
                         body[offset..offset + len].copy_from_slice(&encoded[..len]);
                         repair.arm_repeat(
@@ -2912,7 +2933,7 @@ fn transmit_with_clock(
                                 generation,
                                 source,
                             },
-                            sent_at,
+                            evidence_time(sent_at),
                             kind,
                             &body[..offset + len],
                             plain_wire,
@@ -2938,6 +2959,7 @@ fn transmit_with_clock(
                     virtual_wire_clock.then(&clock),
                     same_source,
                     |addr, kind, payload| send(addr, kind, payload, None),
+                    generation,
                 );
                 heartbeat = now + HEARTBEAT;
             }
@@ -2963,7 +2985,7 @@ fn transmit_with_clock(
                 generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
                 source,
             };
-            repair.repeat_due_with_clock(clock(), live, fresh, &clock, |kind, body| {
+            repair.repeat_due_with_clock(evidence_time(clock()), live, fresh, &clock, |kind, body| {
                 let sent = !s.stopped.load(Ordering::Acquire)
                     && s.connected.load(Ordering::Acquire)
                     && !s.capture_expired.load(Ordering::Acquire)
@@ -3008,7 +3030,7 @@ fn transmit_with_clock(
         let delay = heartbeat.min(capture_deadline.unwrap_or(heartbeat)).saturating_duration_since(now);
         wait(if peer.is_some() {
             delay
-                .min(repair.repeat_wait(now))
+                .min(repair.repeat_wait(evidence_time(now)))
                 .min(s.media.wait_time(now))
                 .min(s.media.artwork_wait_time(now))
                 .min(s.routes.wait_time(now))
@@ -3118,15 +3140,16 @@ impl Receiver {
     // exact link. Only normal handling can refresh last_seen.
     #[cfg(test)]
     fn handle_liveness_read(&mut self, s: &Shared, message: Option<(SocketAddr, Frame<'_>)>) -> bool {
-        self.handle_liveness_received(s, message, Instant::now())
+        self.handle_liveness_received(s, message, EvidenceTime::capture())
     }
 
     fn handle_liveness_received(
         &mut self,
         s: &Shared,
         message: Option<(SocketAddr, Frame<'_>)>,
-        feedback_ingress: Instant,
+        feedback_ingress: impl Into<EvidenceTime>,
     ) -> bool {
+        let feedback_ingress = feedback_ingress.into();
         if s.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -3189,7 +3212,7 @@ impl Receiver {
         let Ok((len, source)) = recvfrom(&s.socket, packet, RecvFlags::DONTWAIT) else {
             return false;
         };
-        let feedback_ingress = Instant::now();
+        let feedback_ingress = EvidenceTime::capture();
         if s.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -3209,7 +3232,7 @@ impl Receiver {
             return false;
         }
         let received = s.socket.recv_from(packet);
-        let feedback_ingress = Instant::now();
+        let feedback_ingress = EvidenceTime::capture();
         if s.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -3327,21 +3350,21 @@ impl Receiver {
 
     #[cfg(test)]
     fn record_feedback(s: &Shared, bytes: &[u8]) {
-        Self::record_feedback_received(s, bytes, Instant::now());
+        Self::record_feedback_received(s, bytes, EvidenceTime::capture());
     }
 
     fn record_feedback_received(
-        s: &Shared, bytes: &[u8], feedback_ingress: Instant,
+        s: &Shared, bytes: &[u8], feedback_ingress: impl Into<EvidenceTime>,
     ) {
+        let feedback_ingress = feedback_ingress.into();
         let [loss, error] = bytes.as_chunks::<2>().0 else {
             unreachable!()
         };
         let loss = u16::from_le_bytes(*loss);
         let error = u16::from_le_bytes(*error);
         if error != quality::UNCHANGED {
-            let report = feedback_ingress.checked_duration_since(s.start)
-                .and_then(|age| u64::try_from(age.as_millis()).ok())
-                .map_or(0, |received_ms| quality::apply_report(received_ms, 0, error));
+            let report = feedback_ingress.age
+                .map_or(0, |at| quality::apply_report(at.ns() / 1_000_000, 0, error));
             s.peer_quality_report.store(report, Ordering::Relaxed);
         }
         if loss <= 1000 {
@@ -3351,8 +3374,7 @@ impl Receiver {
             // mailbox is scoped independently of the local revision/loss word
             // retained for publication sequencing and test inspection.
             let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
-            let received_ns = feedback_ingress.checked_duration_since(s.start)
-                .and_then(|age| u64::try_from(age.as_nanos()).ok()).unwrap_or(u64::MAX);
+            let received_ns = feedback_ingress.age.map_or(u64::MAX, AgeStamp::ns);
             s.feedback_receipt.publish(generation, next, received_ns);
             s.audio_feedback.store(next, Ordering::Relaxed);
             s.wake_sender();
@@ -3577,10 +3599,11 @@ impl Receiver {
     }
 
     fn handle(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>) {
-        self.handle_with_ingress(s, addr, frame, Instant::now());
+        self.handle_with_ingress(s, addr, frame, EvidenceTime::capture());
     }
 
-    fn handle_with_ingress(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: Instant) {
+    fn handle_with_ingress(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: impl Into<EvidenceTime>) {
+        let feedback_ingress = feedback_ingress.into();
         self.handle_received(s, addr, frame, feedback_ingress, #[cfg(test)] None);
     }
 
@@ -3589,11 +3612,11 @@ impl Receiver {
     #[cfg(test)]
     fn handle_at(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, at: Instant) {
         assert!(matches!(frame.kind, Kind::AudioFeedback | Kind::Pong));
-        self.handle_received(s, addr, frame, at, Some(at));
+        self.handle_received(s, addr, frame, EvidenceTime::model(at), Some(at));
     }
 
     fn handle_received(
-        &mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: Instant,
+        &mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, feedback_ingress: EvidenceTime,
         #[cfg(test)] received_at: Option<Instant>,
     ) {
         let peer = Peer {
@@ -3734,15 +3757,14 @@ impl Receiver {
                         .checked_sub(sent_at)
                         .filter(|t| *t < 3_000_000)
                     {
+                        let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+                        s.rtt_evidence.pong(generation, sent_at, feedback_ingress, rtt);
                         s.rtt_micros.store(rtt + 1, Ordering::Relaxed);
                         s.rtt_observed_ms
                             .store(1 + received_us / 1000, Ordering::Release);
                         let sent = s.start + Duration::from_micros(sent_at);
                         let observed = sent + Duration::from_micros(rtt);
-                        let peer_error = quality::read_report(
-                            (sent_at + rtt) / 1000,
-                            s.peer_quality_report.load(Ordering::Relaxed),
-                        );
+                        let peer_error = evidence_time::peer_report(feedback_ingress.age, s.peer_quality_report.load(Ordering::Relaxed));
                         if s.media.observe_link(sent, observed, peer_error) {
                             s.wake_sender();
                         }

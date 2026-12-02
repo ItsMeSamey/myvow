@@ -27,7 +27,7 @@ fn actual_audio_handoffs_count_history_and_compact_silence_but_not_failed_writes
                         format: encoding.format,
                         source: 0,
                     },
-                    now: start + Duration::from_millis(sequence * 10),
+                    now: (start + Duration::from_millis(sequence * 10)).into(),
                     signal,
                     current_source: true,
                     overhead,

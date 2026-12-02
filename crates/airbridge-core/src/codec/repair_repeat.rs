@@ -1,3 +1,4 @@
+use crate::evidence_time::Time;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -92,17 +93,18 @@ impl PendingRepeat {
     pub(crate) fn arm(
         &mut self,
         scope: Scope,
-        sent: Instant,
+        sent: impl Into<Time>,
         kind: wire::Kind,
         body: &[u8],
         wire_bytes: usize,
         budget: &RepairBudget,
     ) {
+        let sent = sent.into();
         if self.scope != Some(scope) {
             self.clear();
             self.scope = Some(scope);
         }
-        self.expire(sent);
+        self.expire(sent.active);
         let Some(kind) = kind.as_lc3_repeat() else {
             return;
         };
@@ -137,29 +139,31 @@ impl PendingRepeat {
     #[cfg(test)]
     pub(crate) fn send_due(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         scope: Scope,
         fresh_audio_ready: bool,
         budget: &mut RepairBudget,
         send: impl FnOnce(wire::Kind, &[u8]) -> bool,
     ) -> bool {
+        let now = now.into();
         self.send_due_with_clock(now, scope, fresh_audio_ready, budget, Instant::now, send)
     }
 
     pub(crate) fn send_due_with_clock(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         scope: Scope,
         fresh_audio_ready: bool,
         budget: &mut RepairBudget,
         clock: impl FnOnce() -> Instant,
         send: impl FnOnce(wire::Kind, &[u8]) -> bool,
     ) -> bool {
+        let now = now.into();
         if self.scope.is_some_and(|saved| saved != scope) {
             self.clear();
             return false;
         }
-        self.expire(now);
+        self.expire(now.active);
         if fresh_audio_ready || self.next_send.is_some_and(|gate| now < gate) {
             return false;
         }
@@ -205,7 +209,7 @@ impl PendingRepeat {
         }
         let mut r = self.active[selected].take().unwrap();
         let submitted = budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &r.body[..r.len]));
-        let completed = now.max(clock());
+        let completed = now.active.max(clock());
         // Pace attempts as well as successes to avoid a zero-time worker wake
         // when another entry is due after a failed first submission.
         self.next_send = Some(completed + MIN_SEPARATION);
@@ -653,7 +657,7 @@ mod tests {
             assert!(sender.send(
                 repair::Carrier {
                     id,
-                    now,
+                    now: now.into(),
                     signal: true,
                     current_source: true,
                     overhead,

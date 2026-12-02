@@ -1,0 +1,107 @@
+//! Local evidence age, independent of active-time byte accounting and pacing.
+use std::ops::{Add, Deref};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Stamp(u64);
+impl Stamp {
+    pub(crate) fn from_ns(ns: u64) -> Option<Self> { (ns != u64::MAX).then_some(Self(ns)) }
+    pub(crate) fn ns(self) -> u64 { self.0 }
+    pub(crate) fn elapsed(self, earlier: Self) -> Option<Duration> {
+        self.0.checked_sub(earlier.0).map(Duration::from_nanos)
+    }
+}
+
+pub(crate) fn age_now() -> Option<Stamp> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let t = rustix::time::clock_gettime_dynamic(
+            rustix::time::DynamicClockId::Known(rustix::time::ClockId::Boottime)).ok()?;
+        if !(0..1_000_000_000).contains(&t.tv_nsec) { return None; }
+        let ns = u64::try_from(t.tv_sec).ok()?.checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(t.tv_nsec).ok()?)?;
+        Stamp::from_ns(ns)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    { None } // A wall clock is not interchangeable with suspend-inclusive monotonic age.
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Time {
+    pub(crate) active: Instant,
+    pub(crate) age: Option<Stamp>,
+    pub(crate) uncertainty: Duration,
+}
+impl Time {
+    // The denominator keeps the caller's active-time coordinate. This sample is
+    // only an age check; it cannot qualify an RTT interval.
+    pub(crate) fn live(active: Instant) -> Self {
+        Self { active, ..Self::capture() }.with_unpaired_active()
+    }
+    fn with_unpaired_active(mut self) -> Self { self.uncertainty = Duration::MAX; self }
+    pub(crate) fn capture() -> Self {
+        let before = age_now();
+        let active = Instant::now();
+        let after = age_now();
+        Self::bracket(active, before, after)
+    }
+    fn bracket(active: Instant, before: Option<Stamp>, after: Option<Stamp>) -> Self {
+        let width = before.zip(after).and_then(|(before, after)| after.elapsed(before));
+        match width.filter(|width| *width <= Duration::from_millis(1)) {
+            Some(uncertainty) => Self { active, age: before, uncertainty },
+            None => Self { active, age: None, uncertainty: Duration::MAX },
+        }
+    }
+    pub(crate) fn age_since(self, stamp: Stamp) -> Option<Duration> { self.age?.elapsed(stamp) }
+    pub(crate) fn fresh(self, stamp: Stamp, ttl: Duration) -> bool {
+        self.age_since(stamp).is_some_and(|age| age < ttl)
+    }
+    #[cfg(test)]
+    pub(crate) fn model(active: Instant) -> Self {
+        use std::sync::OnceLock;
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let origin = *ORIGIN.get_or_init(Instant::now);
+        let anchor = 1u64 << 62;
+        let ns = if active >= origin {
+            anchor.checked_add(u64::try_from(active.duration_since(origin).as_nanos()).unwrap()).unwrap()
+        } else {
+            anchor.checked_sub(u64::try_from(origin.duration_since(active).as_nanos()).unwrap()).unwrap()
+        };
+        Self { active, age: Stamp::from_ns(ns), uncertainty: Duration::ZERO }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_age(self, age: Stamp) -> Self { Self { age: Some(age), ..self } }
+}
+impl Deref for Time { type Target = Instant; fn deref(&self) -> &Instant { &self.active } }
+impl Add<Duration> for Time { type Output = Instant; fn add(self, rhs: Duration) -> Instant { self.active + rhs } }
+impl PartialEq<Instant> for Time { fn eq(&self, other: &Instant) -> bool { self.active == *other } }
+impl PartialOrd<Instant> for Time { fn partial_cmp(&self, other: &Instant) -> Option<std::cmp::Ordering> { self.active.partial_cmp(other) } }
+#[cfg(test)]
+impl From<Instant> for Time { fn from(value: Instant) -> Self { Self::model(value) } }
+#[cfg(test)]
+impl From<Instant> for Stamp { fn from(value: Instant) -> Self { Time::model(value).age.unwrap() } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clock_bracket_withholds_unknown_backwards_and_suspended_samples() {
+        let active = Instant::now();
+        let stamp = |ns| Stamp::from_ns(ns);
+        for (before, after) in [(None,stamp(1)),(stamp(1),None),(stamp(2),stamp(1)),
+            (stamp(1),stamp(1_000_002))] {
+            assert!(Time::bracket(active,before,after).age.is_none());
+        }
+        let time = Time::bracket(active,stamp(1),stamp(1_000_001));
+        assert_eq!(time.age,stamp(1));
+        assert_eq!(time.uncertainty,Duration::from_millis(1));
+        assert!(!time.fresh(Stamp::from_ns(2).unwrap(),Duration::from_secs(1)));
+    }
+}
+
+// Only peer quality uses the suspend-inclusive domain; local source-quality
+// timing and all presentation/capture timestamps retain their existing clock.
+pub(crate) fn peer_report(now: Option<Stamp>, packed: u64) -> Option<u16> {
+    let now_ms = now?.ns() / 1_000_000;
+    (now_ms >= packed >> 16).then(|| crate::quality::read_report(now_ms, packed)).flatten()
+}

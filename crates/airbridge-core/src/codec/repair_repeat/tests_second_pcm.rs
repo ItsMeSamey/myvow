@@ -60,7 +60,7 @@ fn a_funded_third_carrier_restores_two_lost_copies_before_playout() {
         assert!(sender.send(
             repair::Carrier {
                 id,
-                now,
+                now: now.into(),
                 signal: true,
                 current_source: true,
                 overhead,

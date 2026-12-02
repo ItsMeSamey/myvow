@@ -1,20 +1,18 @@
 use std::time::{Duration, Instant};
+use crate::evidence_time::{Stamp, Time};
 
 const SLOT: Duration = Duration::from_millis(10);
 const MIN_WINDOW: Duration = Duration::from_millis(125);
 const MAX_WINDOW: Duration = Duration::from_millis(750);
 const REFERENCE_LIFETIME: Duration = Duration::from_secs(5);
-fn feedback_is_fresh(now: Instant, received_at: Instant) -> bool {
-    now.checked_duration_since(received_at)
-        .is_some_and(|age| age < MAX_WINDOW)
-}
+fn feedback_is_fresh(now: Time, received_at: Stamp) -> bool { now.fresh(received_at, MAX_WINDOW) }
 // One complete maximum-sized carrier, including IPv6 and UDP headers.
 const MAX_CREDIT: i64 = (crate::wire::MAX_FRAME + 48) as i64;
 
 #[derive(Clone, Copy)]
 struct Report {
     at: Instant,
-    received_at: Instant,
+    received_at: Stamp,
     rtt: Duration,
     loss_permille: u16,
 }
@@ -23,7 +21,7 @@ struct Report {
 struct Capacity {
     bytes_per_sec: u64,
     rtt: Duration,
-    at: Instant,
+    at: Stamp,
 }
 
 impl Capacity {
@@ -48,12 +46,13 @@ struct ObservedRate {
 }
 
 impl ObservedRate {
-    fn pause(&mut self, now: Instant) {
+    fn pause(&mut self, now: impl Into<Time>) {
+        let now = now.into();
         // An older measurement can be checked again, never replenished by the gap.
         *self = Self {
             capacity: self
                 .capacity
-                .filter(|c| now.saturating_duration_since(c.at) < REFERENCE_LIFETIME),
+                .filter(|c| now.fresh(c.at, REFERENCE_LIFETIME)),
             pressure_until: self.pressure_until.filter(|until| now < *until),
             ..Self::default()
         };
@@ -61,11 +60,12 @@ impl ObservedRate {
 
     fn feedback(
         &mut self,
-        now: Instant,
-        received_at: Instant,
+        now: impl Into<Time>,
+        received_at: Stamp,
         error_permille: u16,
         rtt: Option<Duration>,
     ) {
+        let now = now.into();
         if error_permille > 1000 {
             *self = Self::default();
             return;
@@ -82,13 +82,13 @@ impl ObservedRate {
         };
         if self
             .report
-            .is_some_and(|r| now.saturating_duration_since(r.received_at) > MAX_WINDOW)
+            .is_some_and(|r| !now.fresh(r.received_at, MAX_WINDOW))
         {
             self.pause(now);
         }
         let clean = error_permille == 0;
         let previous = self.report.replace(Report {
-            at: now,
+            at: now.active,
             received_at,
             rtt,
             loss_permille: error_permille,
@@ -98,14 +98,14 @@ impl ObservedRate {
         let source = std::mem::take(&mut self.source_time);
         self.capacity = self
             .capacity
-            .filter(|cap| now.saturating_duration_since(cap.at) < REFERENCE_LIFETIME);
+            .filter(|cap| now.fresh(cap.at, REFERENCE_LIFETIME));
         let Some(previous) = previous else {
             if let Some(cap) = self.capacity {
                 if !cap.compatible(cap.rtt, rtt) {
                     self.pressure_until = Some(now + MAX_WINDOW);
                 } else if !clean && !self.pressure_until.is_some_and(|until| now < until) {
                     self.usable = true;
-                    self.resumed_at = Some(now);
+                    self.resumed_at = Some(now.active);
                 }
             }
             return;
@@ -161,7 +161,7 @@ impl ObservedRate {
                 && self.usable
                 && extra != 0
                 && error_permille < 1000
-                && now.saturating_duration_since(cap.at) >= REFERENCE_LIFETIME / 2
+                && now.age_since(cap.at).is_some_and(|age| age >= REFERENCE_LIFETIME / 2)
             {
                 // Continuing source, fresh peer feedback, and actual protected
                 // sends can revalidate only the rate just used. Never raise it.
@@ -175,11 +175,12 @@ impl ObservedRate {
         }
     }
 
-    fn allowance(&self, now: Instant, elapsed: Duration) -> Option<i64> {
+    fn allowance(&self, now: impl Into<Time>, elapsed: Duration) -> Option<i64> {
+        let now = now.into();
         let cap = self.capacity?;
         if !self.usable
-            || now.saturating_duration_since(self.report?.received_at) >= MAX_WINDOW
-            || now.saturating_duration_since(cap.at) >= REFERENCE_LIFETIME
+            || !now.fresh(self.report?.received_at, MAX_WINDOW)
+            || !now.fresh(cap.at, REFERENCE_LIFETIME)
         {
             return None;
         }
@@ -214,7 +215,8 @@ struct FrameAllowance {
 }
 
 impl RepairBudget {
-    pub(crate) fn pause_source(&mut self, now: Instant) {
+    pub(crate) fn pause_source(&mut self, now: impl Into<Time>) {
+        let now = now.into();
         let mut measured = std::mem::take(&mut self.observed);
         measured.pause(now);
         *self = Self {
@@ -223,22 +225,32 @@ impl RepairBudget {
         };
     }
 
-    pub(crate) fn discard_source(&mut self, now: Instant) {
+    pub(crate) fn discard_source(&mut self, now: impl Into<Time>) {
+        let now = now.into();
         self.pause_source(now);
         self.observed.capacity = None;
     }
 
-    pub(crate) fn feedback(&mut self, now: Instant, error_permille: u16, rtt: Option<Duration>) {
-        self.feedback_received(now, now, error_permille, rtt);
+    pub(crate) fn feedback(&mut self, now: impl Into<Time>, error_permille: u16, rtt: Option<Duration>) {
+        let now = now.into();
+        if let Some(received_at) = now.age {
+            self.feedback_received(now, received_at, error_permille, rtt);
+        } else {
+            self.observed.pause(now);
+            self.measured_time_left = Duration::ZERO;
+            self.new_measured_rate = true;
+        }
     }
 
     pub(crate) fn feedback_received(
         &mut self,
-        now: Instant,
-        received_at: Instant,
+        now: impl Into<Time>,
+        received_at: impl Into<Stamp>,
         error_permille: u16,
         rtt: Option<Duration>,
     ) -> bool {
+        let now = now.into();
+        let received_at = received_at.into();
         let old_rate = self
             .observed
             .allowance(now, Duration::ZERO)
@@ -256,10 +268,11 @@ impl RepairBudget {
         if self.under_pressure(now) {
             self.base_credit = self.base_credit.min(0);
         }
-        feedback_is_fresh(now, received_at)
+        error_permille <= 1000 && feedback_is_fresh(now, received_at)
     }
 
-    fn under_pressure(&self, now: Instant) -> bool {
+    fn under_pressure(&self, now: impl Into<Time>) -> bool {
+        let now = now.into();
         self.observed
             .pressure_until
             .is_some_and(|until| now < until)
@@ -267,10 +280,11 @@ impl RepairBudget {
 
     fn allowances(
         &self,
-        now: Instant,
+        now: impl Into<Time>,
         slots: u8,
         baseline_wire_bytes: usize,
     ) -> Option<FrameAllowance> {
+        let now = now.into();
         if !(1..=2).contains(&slots) {
             return None;
         }
@@ -311,12 +325,13 @@ impl RepairBudget {
     /// The caller also enforces the codec body limit and only offers active content.
     pub(crate) fn admit(
         &self,
-        now: Instant,
+        now: impl Into<Time>,
         slots: u8,
         primary_wire_bytes: usize,
         extra_wire_bytes: usize,
         baseline_wire_bytes: usize,
     ) -> bool {
+        let now = now.into();
         if extra_wire_bytes == 0
             || extra_wire_bytes > MAX_CREDIT as usize
             || self.under_pressure(now)
@@ -337,7 +352,8 @@ impl RepairBudget {
 
     /// Only successful primary sends earn credit. A second carrier uses the
     /// remaining credit without recording a second source period.
-    pub(crate) fn can_repeat(&self, now: Instant, wire_bytes: usize) -> bool {
+    pub(crate) fn can_repeat(&self, now: impl Into<Time>, wire_bytes: usize) -> bool {
+        let now = now.into();
         let Ok(cost) = i64::try_from(wire_bytes) else {
             return false;
         };
@@ -350,13 +366,14 @@ impl RepairBudget {
 
     /// Both the first copy and the full gross cost of this extra copy have
     /// to fit under recent, demonstrated capacity when severe loss persists.
-    pub(crate) fn can_repeat_again(&self, now: Instant, wire_bytes: usize) -> bool {
+    pub(crate) fn can_repeat_again(&self, now: impl Into<Time>, wire_bytes: usize) -> bool {
+        let now = now.into();
         let Some(report) = self.observed.report else {
             return false;
         };
         let high_loss_is_current = (250..=1000).contains(&report.loss_permille)
             && now
-                .checked_duration_since(report.received_at)
+                .age_since(report.received_at)
                 .is_some_and(|age| age < 2 * super::FEEDBACK_INTERVAL);
         high_loss_is_current
             && self.can_repeat(now, wire_bytes)
@@ -368,10 +385,11 @@ impl RepairBudget {
 
     pub(crate) fn spend_repeat(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         wire_bytes: usize,
         send: impl FnOnce() -> bool,
     ) -> bool {
+        let now = now.into();
         if !self.can_repeat(now, wire_bytes) || !send() {
             return false;
         }
@@ -392,12 +410,13 @@ impl RepairBudget {
     /// write resets the budget. Silence pauses measurement and clears credit.
     pub(crate) fn sent(
         &mut self,
-        now: Instant,
+        now: impl Into<Time>,
         slots: u8,
         primary_wire_bytes: usize,
         extra_wire_bytes: usize,
         baseline_wire_bytes: usize,
     ) {
+        let now = now.into();
         if !(1..=2).contains(&slots) || primary_wire_bytes == 0 {
             self.discard_source(now);
             return;
@@ -457,7 +476,7 @@ impl RepairBudget {
                 .saturating_add(extra_wire_bytes as u64);
             self.observed.source_time = self.observed.source_time.saturating_add(duration);
         }
-        self.last_sent = Some(now);
+        self.last_sent = Some(now.active);
         self.last_slots = slots;
         self.last_baseline_bytes = baseline_wire_bytes;
     }
@@ -466,6 +485,7 @@ impl RepairBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("repair_budget/suspend_tests.rs");
 
     const RTT: Duration = Duration::from_millis(8);
     fn at(start: Instant, ms: u64) -> Instant {
@@ -519,7 +539,7 @@ mod tests {
         delayed.feedback_received(at(start, 1500), at(start, 1490), 750, Some(RTT));
         assert_eq!(
             delayed.observed.report.unwrap().received_at,
-            at(start, 1490)
+            at(start, 1490).into()
         );
     }
 
@@ -558,13 +578,13 @@ mod tests {
         let start = Instant::now();
         let mut delayed = renewal_window(start);
         let mut immediate = renewal_window(start);
-        assert_eq!(delayed.observed.capacity.unwrap().at, at(start, 500));
+        assert_eq!(delayed.observed.capacity.unwrap().at, at(start, 500).into());
         delayed.feedback_received(at(start, 3240), at(start, 3000), 750, Some(RTT));
         immediate.feedback_received(at(start, 3240), at(start, 3240), 750, Some(RTT));
         let late = delayed.observed.capacity.unwrap();
         let fresh = immediate.observed.capacity.unwrap();
-        assert_eq!(late.at, at(start, 3000));
-        assert_eq!(fresh.at, at(start, 3240));
+        assert_eq!(late.at, at(start, 3000).into());
+        assert_eq!(fresh.at, at(start, 3240).into());
         assert_eq!(late.bytes_per_sec, fresh.bytes_per_sec);
         assert_eq!(delayed.observed.report.unwrap().at, at(start, 3240));
         delayed.pause_source(at(start, 8000));
@@ -771,13 +791,13 @@ mod tests {
             let start = Instant::now();
             let mut budget = RepairBudget::default();
             budget.observed.capacity = Some(Capacity {
-                at: start,
+                at: start.into(),
                 bytes_per_sec: 16_000,
                 rtt: RTT,
             });
             budget.observed.report = Some(Report {
                 at: start,
-                received_at: start,
+                received_at: start.into(),
                 loss_permille: 300,
                 rtt: RTT,
             });

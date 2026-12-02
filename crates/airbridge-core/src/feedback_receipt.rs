@@ -6,6 +6,7 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Receipt {
     pub(crate) report: u64,
+    // Suspend-inclusive local BOOTTIME coordinate; MAX means unavailable.
     pub(crate) received_ns: u64,
 }
 
