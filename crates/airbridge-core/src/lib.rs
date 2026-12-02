@@ -3472,7 +3472,7 @@ impl Receiver {
                 let Some(fence) = s.rtt_evidence.fence() else { return; };
                 let Some(address) = s.try_peer_address() else { return; };
                 let committed = commit();
-                if let Some(age) = committed.age.filter(|_|live(&address) && !episode.expired(committed)) {
+                if let Some(age) = committed.deadline_age.filter(|_|live(&address) && !episode.expired(committed)) {
                     episode.scope = scope;
                     episode.fence = fence;
                     episode.entered = age;
@@ -3535,7 +3535,7 @@ impl Receiver {
                     && !episode.expired(committed)
                     && s.return_path.qualifies(scope, committed)
                 {
-                    episode.entered = committed.age.unwrap();
+                    episode.entered = committed.deadline_age.unwrap();
                     episode.original_entry = committed;
                     self.returns.episode = Some(episode);
                     s.return_path.enter(episode);

@@ -39,6 +39,8 @@ pub(crate) fn age_now() -> Option<Stamp> {
 pub(crate) struct Time {
     pub(crate) active: Instant,
     pub(crate) age: Option<Stamp>,
+    // Unpaired BOOTTIME sample for liveness deadlines only.
+    pub(crate) deadline_age: Option<Stamp>,
     pub(crate) uncertainty: Duration,
 }
 impl Time {
@@ -46,8 +48,13 @@ impl Time {
     // only an age check; it cannot qualify an RTT interval.
     pub(crate) fn live(active: Instant) -> Self {
         let sampled = Self::capture();
-        let age = sampled.active.checked_duration_since(active).and(sampled.age);
-        Self { active, age, uncertainty: Duration::MAX }
+        let ordered = sampled.active.checked_duration_since(active);
+        Self {
+            active,
+            age: ordered.and(sampled.age),
+            deadline_age: ordered.and(sampled.deadline_age),
+            uncertainty: Duration::MAX,
+        }
     }
     pub(crate) fn capture() -> Self {
         let before = age_now();
@@ -57,10 +64,19 @@ impl Time {
     }
     fn bracket(active: Instant, before: Option<Stamp>, after: Option<Stamp>) -> Self {
         let width = before.zip(after).and_then(|(before, after)| after.elapsed(before));
-        match width.filter(|width| *width <= Duration::from_millis(1)) {
-            Some(uncertainty) => Self { active, age: before, uncertainty },
-            None => Self { active, age: None, uncertainty: Duration::MAX },
+        // A wide clock pair withholds correlated evidence. The individual
+        // later BOOTTIME read can still enforce an absolute deadline.
+        let deadline_age = after.filter(|after| before.is_none_or(|before| *after >= before));
+        let uncertainty = width.filter(|width| *width <= Duration::from_millis(1));
+        Self {
+            active,
+            age: uncertainty.and(before),
+            deadline_age,
+            uncertainty: uncertainty.unwrap_or(Duration::MAX),
         }
+    }
+    pub(crate) fn deadline_since(self, stamp: Stamp) -> Option<Duration> {
+        self.deadline_age?.elapsed(stamp)
     }
     pub(crate) fn age_since(self, stamp: Stamp) -> Option<Duration> { self.age?.elapsed(stamp) }
     pub(crate) fn fresh(self, stamp: Stamp, ttl: Duration) -> bool {
@@ -77,10 +93,13 @@ impl Time {
         } else {
             anchor.checked_sub(u64::try_from(origin.duration_since(active).as_nanos()).unwrap()).unwrap()
         };
-        Self { active, age: Stamp::from_ns(ns), uncertainty: Duration::ZERO }
+        let age = Stamp::from_ns(ns);
+        Self { active, age, deadline_age: age, uncertainty: Duration::ZERO }
     }
     #[cfg(test)]
-    pub(crate) fn with_age(self, age: Stamp) -> Self { Self { age: Some(age), ..self } }
+    pub(crate) fn with_age(self, age: Stamp) -> Self {
+        Self { age: Some(age), deadline_age: Some(age), ..self }
+    }
 }
 impl Deref for Time { type Target = Instant; fn deref(&self) -> &Instant { &self.active } }
 impl Add<Duration> for Time { type Output = Instant; fn add(self, rhs: Duration) -> Instant { self.active + rhs } }
@@ -102,6 +121,16 @@ mod tests {
             (stamp(1),stamp(1_000_002))] {
             assert!(Time::bracket(active,before,after).age.is_none());
         }
+        let wide = Time::bracket(active, stamp(1), stamp(2_000_001));
+        assert_eq!(wide.age, None);
+        assert_eq!(
+            wide.deadline_since(stamp(1).unwrap()),
+            Some(Duration::from_millis(2))
+        );
+        assert_eq!(Time::bracket(active, None, stamp(1)).deadline_age, stamp(1));
+        assert_eq!(Time::bracket(active, stamp(1), None).deadline_age, None);
+        assert_eq!(Time::bracket(active, stamp(2), stamp(1)).deadline_age, None);
+
         let time = Time::bracket(active,stamp(1),stamp(1_000_001));
         assert_eq!(time.age,stamp(1));
         assert_eq!(time.uncertainty,Duration::from_millis(1));

@@ -289,6 +289,38 @@ fn spent_receive_with_unknown_age_preserves_stock_timer_but_cannot_confirm_the_e
 }
 
 #[test]
+fn admitted_pong_keeps_the_link_when_only_the_measurement_bracket_failed() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    enter(&mut rx, s, base);
+    let unpaired = EvidenceTime {
+        age: None,
+        uncertainty: Duration::MAX,
+        ..t(3500)
+    };
+    let generation = rx.returns.generation;
+    rx.return_tick_with(s, unpaired, || unpaired);
+    assert_eq!(s.current_peer(), Some(peer));
+    assert!(!rx.returns.episode.unwrap().has_recovered());
+
+    let pong = seal(&remote, Kind::Pong, &u64::MAX.to_le_bytes());
+    receive(&mut rx, s, peer, unpaired, pong.clone());
+    assert!(rx.returns.episode.unwrap().has_recovered());
+    assert_eq!(rx.last_seen, t(3500).active);
+    assert!(session.stats().return_unconfirmed);
+    assert!(session.stats().rtt_ms.is_none());
+
+    // Fresh ordinary ingress renewed the active timer. This replay cannot.
+    receive(&mut rx, s, peer, t(6200), pong);
+    rx.return_tick_with(s, t(6499), || t(6499));
+    assert_eq!(s.current_peer(), Some(peer));
+    assert_eq!(rx.returns.generation, generation);
+    rx.return_tick_with(s, t(6500), || t(6500));
+    assert!(s.current_peer().is_none());
+}
+
+#[test]
 fn explicit_stop_or_retirement_wins_a_pending_timeout_publication() {
     for stopped in [false, true] {
         let (session, _remote, mut rx, peer, base) = bound();
