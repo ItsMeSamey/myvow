@@ -151,24 +151,28 @@ fn timely_repeat_recovers_pcm_and_preserves_original_loss_and_stage_timing() {
             source_marks,
             usize::from(marked.is_some() && delivery != Neither)
         );
-        let loss = u64::from(delivery != Pristine);
+        let presentation_miss = u64::from(delivery != Pristine);
         let repeat = u64::from(!matches!(delivery, Pristine | Neither));
         let evidence = test.take_decode_evidence();
         assert_eq!(
             evidence.original_frames,
-            FRAMES * (encoded.len() as u64 - loss)
+            FRAMES * (encoded.len() as u64 - presentation_miss)
         );
         assert_eq!(evidence.fec_frames, repeat * FRAMES);
         assert_eq!(evidence.repeat_frames, repeat * FRAMES);
         assert_eq!(evidence.history_frames, 0);
         assert_eq!(evidence.repair_after_deadline_frames, 0);
-        assert_eq!(evidence.plc_frames, (loss - repeat) * FRAMES);
-        assert_eq!(evidence.deadline_misses.slots, loss);
+        assert_eq!(evidence.plc_frames, (presentation_miss - repeat) * FRAMES);
+        assert_eq!(evidence.deadline_misses.slots, presentation_miss);
+        // Both late originals arrive one millisecond after due, within raw-rate
+        // grace, while the repeat still owns presentation at the deadline.
+        let matured_transport_loss = u64::from(matches!(delivery, RepeatOnly | Neither));
         assert_eq!(
             test.feedback(start + Duration::from_millis(400)),
-            Some((loss * 1000 / encoded.len() as u64) as u16)
+            Some((matured_transport_loss * 1000 / encoded.len() as u64) as u16),
+            "{delivery:?}"
         );
-        assert_eq!(test.take_lost_packets(), loss);
+        assert_eq!(test.take_lost_packets(), presentation_miss);
     }
 }
 
