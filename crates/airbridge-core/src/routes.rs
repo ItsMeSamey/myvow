@@ -463,7 +463,8 @@ impl RouteState {
     }
 
     pub(crate) fn try_wait_time(&self, now: Instant) -> Option<Duration> {
-        Some(Self::wait_time_for(&self.data.try_lock().ok()?, now))
+        let data = self.data.try_lock().ok()?;
+        Some(Self::wait_time_for(&data, now))
     }
 
     fn wait_time_for(data: &RouteData, now: Instant) -> Duration {
