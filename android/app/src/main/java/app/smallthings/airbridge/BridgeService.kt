@@ -142,12 +142,16 @@ class BridgeService : Service() {
         super.onCreate()
         BridgeRuntime.changeAudioPreference = preferenceAction
         BridgeRuntime.forgetAudioPreferences = forgetPreferenceAction
-        BridgeRuntime.systemMediaChanged = { state ->
-            diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
-            val changed = systemMedia.update(state)
-            diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
-            if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
-        }
+        BridgeRuntime.systemMediaChanged = SystemMediaPublication(
+            update = { state ->
+                diagnostics.artworkRoute(diagnosticSession, state.receivesRemoteMedia())
+                val changed = systemMedia.update(state)
+                diagnostics.artworkSelection(diagnosticSession, systemMedia.selectedRowHasCover)
+                if (changed && foregroundType != 0) notifyDetail(lastNotificationDetail)
+            },
+            discard = { systemMedia.discardPresentation() },
+            reportFailure = { Log.w(TAG, "Could not update Android system media controls.") },
+        )::publish
         diagnostics.serviceStarted()
         notifications = requireNotNull(getSystemService(NotificationManager::class.java))
         notifications.createNotificationChannel(

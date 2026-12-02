@@ -45,6 +45,32 @@ internal class SystemMediaActivity {
     }
 }
 
+/** System media is optional and must not interrupt publication to other observers. */
+internal class SystemMediaPublication(
+    private val update: (BridgeSnapshot) -> Unit,
+    private val discard: () -> Unit,
+    private val reportFailure: () -> Unit,
+    private val now: () -> Long = SystemClock::elapsedRealtime,
+) {
+    private var revision = 0L
+    private var lastFailure: Long? = null
+
+    fun publish(snapshot: BridgeSnapshot) {
+        val current = ++revision
+        try {
+            update(snapshot)
+        } catch (_: RuntimeException) {
+            // A reentrant publication may already have replaced the failed instance.
+            if (current == revision) ignoreMediaRuntimeFailure(discard)
+            val at = now()
+            if (lastFailure?.let { at - it < 30_000L } != true) {
+                lastFailure = at
+                ignoreMediaRuntimeFailure(reportFailure)
+            }
+        }
+    }
+}
+
 internal class BridgeMediaSession(
     private val context: Context,
     private val request: (RemoteMediaLink, Long, RemoteMediaCommand) -> Unit = { link, id, command -> link.request(id, command) },
@@ -96,9 +122,9 @@ internal class BridgeMediaSession(
         if (replacing) {
             releaseSession()
             owner = link
-            session = MediaSession(context, "VOW remote playback").apply {
-                setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
-            }
+            val created = MediaSession(context, "VOW remote playback")
+            session = created
+            created.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
         }
         player = next
         val media = requireNotNull(session)
@@ -192,16 +218,22 @@ internal class BridgeMediaSession(
         if (link === BridgeRuntime.mediaLink && value.showsControl(command)) request(link, value.id, command)
     }
 
+    fun discardPresentation() = releaseSession()
+
     private fun releaseSession() {
-        session?.apply {
-            isActive = false
-            setCallback(null)
-            release()
-        }
+        val retired = session
+        // Detach first so stale controls and cleanup cannot affect a replacement.
         session = null
         owner = null
         player = null
         actionScope = ""
+        if (retired != null) {
+            releaseMediaPresentation(
+                deactivate = { retired.isActive = false },
+                clearCallback = { retired.setCallback(null) },
+                release = retired::release,
+            )
+        }
     }
 
     override fun close() {
@@ -212,5 +244,24 @@ internal class BridgeMediaSession(
 
     companion object {
         const val ACTION_CONTROL = "app.smallthings.airbridge.SYSTEM_MEDIA_CONTROL"
+    }
+}
+
+internal fun releaseMediaPresentation(
+    deactivate: () -> Unit,
+    clearCallback: () -> Unit,
+    release: () -> Unit,
+) {
+    // Try all three on this detached instance, even if a previous call failed.
+    ignoreMediaRuntimeFailure(deactivate)
+    ignoreMediaRuntimeFailure(clearCallback)
+    ignoreMediaRuntimeFailure(release)
+}
+
+private inline fun ignoreMediaRuntimeFailure(operation: () -> Unit) {
+    try {
+        operation()
+    } catch (_: RuntimeException) {
+        // An optional platform presentation has no authority over the audio link.
     }
 }
