@@ -1,9 +1,9 @@
-use crate::media_art::{cache_remote_artwork, CachedArtwork};
+use super::remote_artwork::{ArtworkCache, Source};
 use airbridge_core::{MediaAction, MediaPlayback, MediaPlayer, MediaSeek, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io,
     net::Shutdown,
     os::{
@@ -11,7 +11,7 @@ use std::{
         unix::net::UnixDatagram,
     },
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -91,11 +91,28 @@ impl Presentation {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct RemotePlayers {
     helper: Option<Helper>,
     retry: Option<Instant>,
-    artwork: HashMap<u32, (Arc<[u8]>, CachedArtwork)>,
+    artwork_owner: u64,
+}
+
+impl Default for RemotePlayers {
+    fn default() -> Self {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        Self {
+            helper: None,
+            retry: None,
+            artwork_owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+fn artwork_leases(states: &[Value]) -> Vec<String> {
+    states
+        .iter()
+        .filter_map(|state| state["art"].as_str().map(str::to_owned))
+        .collect()
 }
 
 struct Helper {
@@ -253,6 +270,7 @@ impl RemotePlayers {
     pub(crate) fn update(
         &mut self,
         session: &Session,
+        artwork: &mut ArtworkCache,
         players: &[MediaPlayer],
         pcm_peer: Option<&str>,
         audio_peer: Option<&str>,
@@ -260,7 +278,7 @@ impl RemotePlayers {
         if players.is_empty() && pcm_peer.is_none() {
             self.stop_helper();
             self.retry = None;
-            self.artwork.clear();
+            artwork.update(Vec::new(), Vec::new());
             return;
         }
         let now = Instant::now();
@@ -276,33 +294,24 @@ impl RemotePlayers {
             self.retry = Some(now + Duration::from_secs(10));
         }
         let Some(helper) = &mut self.helper else {
+            artwork.update(Vec::new(), Vec::new());
             return;
         };
-        self.artwork
-            .retain(|id, _| players.iter().any(|p| p.id == *id));
+        let sources = players
+            .iter()
+            .filter_map(|player| {
+                session
+                    .remote_media_artwork(player)
+                    .map(|bytes| Source::new(self.artwork_owner, player, bytes))
+            })
+            .collect();
+        artwork.update(sources, artwork_leases(&helper.last));
         let mut states = Vec::with_capacity(players.len());
         for p in players {
-            match session.remote_media_artwork(p) {
-                Some(bytes)
-                    if self
-                        .artwork
-                        .get(&p.id)
-                        .is_none_or(|(old, _)| !Arc::ptr_eq(old, &bytes)) =>
-                {
-                    self.artwork.remove(&p.id);
-                    if let Some(file) = cache_remote_artwork(&bytes) {
-                        self.artwork.insert(p.id, (bytes, file));
-                    }
-                }
-                None => {
-                    self.artwork.remove(&p.id);
-                }
-                _ => {}
-            }
             let mut state = json!(p);
             state["track"] = json!(track(p));
             state["absolute_seek"] = json!(p.supports(MediaAction::SeekTo));
-            state["art"] = json!(self.artwork.get(&p.id).map(|(_, file)| file.uri()));
+            state["art"] = json!(artwork.uri(self.artwork_owner, p));
             states.push(state);
         }
         if let Some(peer) = pcm_peer {
@@ -329,6 +338,9 @@ impl RemotePlayers {
             {
                 helper.last = states;
                 helper.sent = now;
+                // A failed send leaves the previous snapshot visible, so its
+                // file leases are released only after the replacement is sent.
+                artwork.set_leases(artwork_leases(&helper.last));
             }
         }
     }

@@ -3799,6 +3799,9 @@ pub struct Engine {
     persisted_active_peer: Option<String>,
     pending_active_peer_write: Option<PendingActivePeerWrite>,
     active_peer_restore_retry: Option<Instant>,
+    // One worker survives live-link replacements; a blocked filesystem cannot
+    // accumulate detached workers across reconnects.
+    pub(crate) remote_artwork: crate::media::remote_artwork::ArtworkCache,
 }
 
 impl Engine {
@@ -4640,7 +4643,18 @@ impl Engine {
             | self.poll_peer_audio(now)
             | self.poll_discovery(now)
             | self.try_recovery(now);
+        if self.live.is_none() {
+            self.remote_artwork.update(Vec::new(), Vec::new());
+        }
         changed | self.poll_audio_preferences()
+    }
+
+    pub(crate) fn shutdown_remote_artwork(&mut self, timeout: Duration) -> bool {
+        if let Some(live) = &mut self.live {
+            // Withdraw media presentation before releasing its file leases.
+            live.remote_players = Default::default();
+        }
+        self.remote_artwork.shutdown(timeout)
     }
 
     pub(crate) fn media_command_socket(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
@@ -4878,6 +4892,7 @@ impl Engine {
         );
         live.remote_players.update(
             &live.session,
+            &mut self.remote_artwork,
             &players,
             generic_pcm.then_some(live.view.peer_name.as_str()),
             recent_pcm.then_some(live.view.peer_name.as_str()),
@@ -4950,6 +4965,7 @@ impl Engine {
         live.set_media_peer_revision(None);
         live.view.media = MediaSnapshot::default();
         live.view.media_action_status = MediaActionStatus::default();
+        self.remote_artwork.update(Vec::new(), Vec::new());
         Some(changed)
     }
 
@@ -5768,6 +5784,7 @@ impl Engine {
 
     fn reset_connection(&mut self) {
         self.live = None;
+        self.remote_artwork.update(Vec::new(), Vec::new());
         self.desired = None;
         if let Some(pending) = self.state.pending.take() {
             if let Some(discovery) = &self.discovery {
