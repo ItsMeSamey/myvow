@@ -66,7 +66,7 @@ mod local_route_wake_tests {
                 requests.pop()
             });
             assert_eq!(request.route, AudioRoute::Send);
-            assert!(!request.enabled);
+            assert_eq!(request.intent, AudioRouteIntent::RememberOff);
             assert_ne!(previous_id, Some(request.request_id));
             previous_id = Some(request.request_id);
             peer.complete_audio_route_request(request.request_id, AudioRouteResult::Applied);

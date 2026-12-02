@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use airbridge_core::{AudioRoute, AudioRouteResult, AudioRouteStatus, Session};
+use airbridge_core::{AudioRoute, AudioRouteIntent, AudioRouteResult, AudioRouteStatus, Session};
 use jni::objects::JClass;
 use jni::sys::{jboolean, jint, jlong, jlongArray, JNI_FALSE};
 use jni::JNIEnv;
@@ -29,11 +29,15 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_requestAudioR
     _class: JClass<'_>,
     handle: jlong,
     direction: jint,
-    enabled: jboolean,
+    intent: jint,
 ) {
     jni_call(env, (), |_| {
+        let intent = u8::try_from(intent)
+            .ok()
+            .and_then(AudioRouteIntent::from_wire)
+            .ok_or(BridgeError::Input("Unknown audio route intent"))?;
         session(handle)?
-            .request_audio_route(route(direction)?, enabled != JNI_FALSE)
+            .request_audio_route(route(direction)?, intent)
             .map_err(|error| BridgeError::Io(error.to_string()))
     });
 }
@@ -52,7 +56,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_takeAudioRout
                 [
                     request.request_id as jlong,
                     request.route as jlong,
-                    jlong::from(request.enabled),
+                    request.intent as jlong,
                 ]
             })
             .collect();

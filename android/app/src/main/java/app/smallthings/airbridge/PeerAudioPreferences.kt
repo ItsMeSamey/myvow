@@ -124,10 +124,36 @@ private data class AcceptedAudioPreferences(
     val retirement: AudioPreferenceRetirementState? = null,
 )
 
+private data class StoredRouteChoice(val enabled: Boolean?, val explicitlyOff: Boolean?, val source: String?)
+internal object UnconfirmedRouteChoice
+private class PendingRouteChoice(val previous: StoredRouteChoice) {
+    var writing = true
+        private set
+    var replacement: StoredRouteChoice? = null
+        private set
+    var revision: Any = this
+        private set
+    val accepted: StoredRouteChoice get() = replacement ?: previous
+
+    fun supersede(choice: StoredRouteChoice) {
+        replacement = choice
+        revision = Any()
+    }
+
+    fun keepUnconfirmed(choice: StoredRouteChoice, currentRevision: Any) {
+        replacement = choice
+        revision = currentRevision
+        writing = false
+    }
+}
+
 private class AudioPreferenceStore {
     val metadata = Any()
     val writes = ReentrantLock()
     val accepted = mutableMapOf<String, AcceptedAudioPreferences>()
+    val routeWrites = ReentrantLock()
+    val routeRevisions = mutableMapOf<Pair<String, AudioRoute>, Any>()
+
 }
 
 internal data class PeerAudioSettings(
@@ -156,24 +182,167 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
     }
 
     fun read(deviceId: String): PeerAudioSettings {
-        val source = preferences.getString("$deviceId.source", null)
+        val (send, receive) = audioStore.routeWrites.withLock {
+            val saved = preferences.all
+            acceptedRouteChoice(deviceId, AudioRoute.SEND, saved) to acceptedRouteChoice(deviceId, AudioRoute.RECEIVE, saved)
+        }
         return PeerAudioSettings(
-            source = AudioSource.entries.firstOrNull { it.name == source } ?: AudioSource.PLAYBACK,
-            send = preferences.getBoolean("$deviceId.send", DEFAULT_SEND),
-            receive = preferences.getBoolean("$deviceId.receive", DEFAULT_RECEIVE),
+            source = AudioSource.entries.firstOrNull { it.name == send.source } ?: AudioSource.PLAYBACK,
+            send = send.enabled ?: DEFAULT_SEND,
+            receive = receive.enabled ?: DEFAULT_RECEIVE,
             sendCodec = readSendCodec(deviceId),
             playbackBoost = readPlaybackBoost(deviceId),
             audioPreferences = readAudioPreferences(deviceId),
         )
     }
 
-    // Route acknowledgements can finish after the user adjusts this local setting.
-    fun writeRoutes(deviceId: String, settings: PeerAudioSettings) {
-        preferences.edit()
-            .putString("$deviceId.source", settings.source.name)
-            .putBoolean("$deviceId.send", settings.send)
-            .putBoolean("$deviceId.receive", settings.receive)
-            .apply()
+    fun isRouteExplicitlyOff(deviceId: String, route: AudioRoute): Boolean = audioStore.routeWrites.withLock {
+        val pending = audioStore.routeRevisions[deviceId to route] as? PendingRouteChoice
+        if (pending != null) pending.accepted.explicitlyOff == true
+        else preferences.getBoolean(explicitOffKey(deviceId, route), false)
+    }
+
+    fun routeChoiceRevision(deviceId: String, route: AudioRoute): Any = audioStore.routeWrites.withLock {
+        val state = audioStore.routeRevisions.getOrPut(deviceId to route) { Any() }
+        (state as? PendingRouteChoice)?.revision ?: state
+    }
+
+    /** Local edits publish their own choice immediately, fencing a pending peer completion. */
+    fun writeRouteChoice(deviceId: String, route: AudioRoute, enabled: Boolean, source: AudioSource? = null) {
+        audioStore.routeWrites.withLock {
+            if (isAudioPreferenceRetiring(deviceId)) return
+            val pending = audioStore.routeRevisions[deviceId to route] as? PendingRouteChoice
+            if (pending != null) {
+                val explicitlyOff = if (enabled) null else true
+                val choice = StoredRouteChoice(enabled, explicitlyOff, source?.name ?: pending.accepted.source)
+                if (pending.writing) {
+                    pending.supersede(choice)
+                } else {
+                    writeStoredRouteChoice(deviceId, route, choice).apply()
+                    audioStore.routeRevisions[deviceId to route] = Any()
+                }
+                return
+            }
+            audioStore.routeRevisions[deviceId to route] = Any()
+            routeChoiceEditor(deviceId, route, enabled, source).apply()
+        }
+    }
+
+    fun writeCaptureSource(deviceId: String, source: AudioSource) {
+        audioStore.routeWrites.withLock {
+            if (isAudioPreferenceRetiring(deviceId)) return
+            val pending = audioStore.routeRevisions[deviceId to AudioRoute.SEND] as? PendingRouteChoice
+            if (pending != null) {
+                val choice = pending.accepted.copy(source = source.name)
+                if (pending.writing) {
+                    pending.supersede(choice)
+                } else {
+                    writeStoredRouteChoice(deviceId, AudioRoute.SEND, choice).apply()
+                    audioStore.routeRevisions[deviceId to AudioRoute.SEND] = Any()
+                }
+                return
+            }
+            audioStore.routeRevisions[deviceId to AudioRoute.SEND] = Any()
+            preferences.edit().putString("$deviceId.source", source.name).apply()
+        }
+    }
+
+    /** Worker only. A peer gets a successful acknowledgement after durable acceptance. */
+    fun commitRouteChoice(
+        deviceId: String,
+        route: AudioRoute,
+        enabled: Boolean,
+        expectedRevision: Any,
+        source: AudioSource? = null,
+        isCurrent: () -> Boolean,
+    ): Any? {
+        val key = deviceId to route
+        val pending = audioStore.routeWrites.withLock {
+            val candidate = audioStore.routeRevisions[key]
+            val active = candidate as? PendingRouteChoice
+            if (active?.writing == true || (active?.revision ?: candidate) !== expectedRevision ||
+                isAudioPreferenceRetiring(deviceId) || !currentRouteChoice(isCurrent) ||
+                audioStore.routeRevisions[key] !== candidate
+            ) return null
+            val prior = PendingRouteChoice(acceptedRouteChoice(deviceId, route, preferences.all))
+            audioStore.routeRevisions[key] = prior
+            prior
+        }
+        // Current ownership and revision authorize this single canonical write.
+        // Other wrappers see the accepted fields while the disk write runs.
+        val next = StoredRouteChoice(enabled, if (enabled) null else true, source?.name ?: pending.previous.source)
+        val committed = currentRouteChoice { writeStoredRouteChoice(deviceId, route, next).commit() }
+        audioStore.routeWrites.withLock {
+            check(audioStore.routeRevisions[key] === pending)
+            val replacement = pending.replacement
+            if (committed && replacement == null) {
+                val revision = Any()
+                audioStore.routeRevisions[key] = revision
+                return revision
+            }
+            val revision = if (replacement == null) expectedRevision else pending.revision
+            val correction = replacement ?: pending.previous
+            if (!currentRouteChoice {
+                    writeStoredRouteChoice(deviceId, route, correction).apply()
+                    true
+                }
+            ) {
+                pending.keepUnconfirmed(correction, revision)
+                return UnconfirmedRouteChoice
+            }
+            audioStore.routeRevisions[key] = revision
+        }
+        // A failed sync commit can have exposed its memory snapshot to an
+        // unrelated prefs write. Confirm the correction before rejecting it.
+        return if (currentRouteChoice { preferences.edit().commit() }) null else UnconfirmedRouteChoice
+    }
+
+    private inline fun currentRouteChoice(check: () -> Boolean): Boolean = try {
+        check()
+    } catch (_: RuntimeException) {
+        false
+    } catch (_: LinkageError) {
+        false
+    }
+
+    private fun acceptedRouteChoice(deviceId: String, route: AudioRoute, saved: Map<String, *>): StoredRouteChoice {
+        val pending = audioStore.routeRevisions[deviceId to route] as? PendingRouteChoice
+        return pending?.accepted ?: StoredRouteChoice(
+            saved[routeKey(deviceId, route)] as Boolean?,
+            saved[explicitOffKey(deviceId, route)] as Boolean?,
+            if (route == AudioRoute.SEND) saved["$deviceId.source"] as String? else null,
+        )
+    }
+
+    private fun writeStoredRouteChoice(deviceId: String, route: AudioRoute, choice: StoredRouteChoice): SharedPreferences.Editor {
+        val editor = preferences.edit()
+        for ((key, value) in listOf(
+            routeKey(deviceId, route) to choice.enabled,
+            explicitOffKey(deviceId, route) to choice.explicitlyOff,
+        )) {
+            if (value == null) editor.remove(key) else editor.putBoolean(key, value)
+        }
+        if (route == AudioRoute.SEND) editor.putString("$deviceId.source", choice.source)
+        return editor
+    }
+
+    private fun invalidateRouteRevisions(deviceId: String) {
+        for (route in AudioRoute.entries) {
+            val key = deviceId to route
+            val pending = audioStore.routeRevisions[key] as? PendingRouteChoice
+            if (pending == null) audioStore.routeRevisions.remove(key) else pending.supersede(pending.accepted)
+        }
+    }
+
+    private fun routeChoiceEditor(
+        deviceId: String, route: AudioRoute, enabled: Boolean, source: AudioSource?,
+    ): SharedPreferences.Editor {
+        require(source == null || route == AudioRoute.SEND)
+        val editor = preferences.edit().putBoolean(routeKey(deviceId, route), enabled)
+        val marker = explicitOffKey(deviceId, route)
+        if (enabled) editor.remove(marker) else editor.putBoolean(marker, true)
+        if (source != null) editor.putString("$deviceId.source", source.name)
+        return editor
     }
 
     fun readSendCodec(deviceId: String): SendCodecSettings = readLegacySendCodec(deviceId) ?: SendCodecSettings()
@@ -317,17 +486,20 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
         } catch (_: RuntimeException) {
             return null
         }
-        return synchronized(audioStore.metadata) {
-            val previous = audioStore.accepted.getValue(deviceId)
-            if (previous.retirement != null) return@synchronized null
-            val token = AudioPreferenceRetirement(audioStore, deviceId, UUID.randomUUID().toString())
-            audioStore.accepted[deviceId] = AcceptedAudioPreferences(
-                token.incarnation, previous.value, needsMarkerRepair = true, storageConfirmed = false,
-                retirement = AudioPreferenceRetirementState(
-                    token, AudioPreferenceRetirementPhase.PENDING, previous.value,
-                ),
-            )
-            token
+        return audioStore.routeWrites.withLock {
+            synchronized(audioStore.metadata) {
+                val previous = audioStore.accepted.getValue(deviceId)
+                if (previous.retirement != null) return@synchronized null
+                invalidateRouteRevisions(deviceId)
+                val token = AudioPreferenceRetirement(audioStore, deviceId, UUID.randomUUID().toString())
+                audioStore.accepted[deviceId] = AcceptedAudioPreferences(
+                    token.incarnation, previous.value, needsMarkerRepair = true, storageConfirmed = false,
+                    retirement = AudioPreferenceRetirementState(
+                        token, AudioPreferenceRetirementPhase.PENDING, previous.value,
+                    ),
+                )
+                token
+            }
         }
     }
 
@@ -399,29 +571,45 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
 
     private fun releaseAudioPreferenceRetirement(token: AudioPreferenceRetirement, claimed: Boolean): Boolean {
         if (token.store !== audioStore) return false
-        return synchronized(audioStore.metadata) {
-            val state = audioStore.accepted[token.deviceId]?.retirement
-            if (state == null || state.token !== token ||
-                (state.phase == AudioPreferenceRetirementPhase.CLAIMED) != claimed
-            ) false
-            else {
-                // Never reuse the initial incarnation: owners captured before or during
-                // this fence stay retired, even when the visible values are defaults.
-                val restored = if (state.phase == AudioPreferenceRetirementPhase.PENDING) {
-                    state.priorAccepted
-                } else AudioPreferences()
-                audioStore.accepted[token.deviceId] = AcceptedAudioPreferences(
-                    UUID.randomUUID().toString(), restored, needsMarkerRepair = true, storageConfirmed = false,
-                )
-                true
+        return audioStore.routeWrites.withLock {
+            synchronized(audioStore.metadata) {
+                val state = audioStore.accepted[token.deviceId]?.retirement
+                if (state == null || state.token !== token ||
+                    (state.phase == AudioPreferenceRetirementPhase.CLAIMED) != claimed
+                ) false
+                else {
+                    // Never reuse the initial incarnation: owners captured before or during
+                    // this fence stay retired, even when the visible values are defaults.
+                    val restored = if (state.phase == AudioPreferenceRetirementPhase.PENDING) {
+                        state.priorAccepted
+                    } else AudioPreferences()
+                    invalidateRouteRevisions(token.deviceId)
+                    audioStore.accepted[token.deviceId] = AcceptedAudioPreferences(
+                        UUID.randomUUID().toString(), restored, needsMarkerRepair = true, storageConfirmed = false,
+                    )
+                    true
+                }
             }
         }
     }
 
     /** Existing route/gain cleanup remains separate and is called only after native forget succeeds. */
     fun forgetRoutesAndBoost(deviceId: String) {
-        preferences.edit().remove("$deviceId.source").remove("$deviceId.send").remove("$deviceId.receive")
-            .remove("$deviceId.sendCodec").remove("$deviceId.playbackBoost").apply()
+        audioStore.routeWrites.withLock {
+            val editor = preferences.edit().remove("$deviceId.sendCodec").remove("$deviceId.playbackBoost")
+            for (route in AudioRoute.entries) {
+                val key = deviceId to route
+                val pending = audioStore.routeRevisions[key] as? PendingRouteChoice
+                if (pending?.writing != true) {
+                    audioStore.routeRevisions.remove(key)
+                    editor.remove(routeKey(deviceId, route)).remove(explicitOffKey(deviceId, route))
+                    if (route == AudioRoute.SEND) editor.remove("$deviceId.source")
+                } else {
+                    pending.supersede(StoredRouteChoice(null, null, null))
+                }
+            }
+            editor.apply()
+        }
     }
 
     private fun audioEntry(deviceId: String): AcceptedAudioPreferences {
@@ -448,6 +636,9 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
 
     private companion object {
         val audioStores = WeakHashMap<SharedPreferences, AudioPreferenceStore>()
+        fun routeKey(deviceId: String, route: AudioRoute) =
+            "$deviceId.${if (route == AudioRoute.SEND) "send" else "receive"}"
+        fun explicitOffKey(deviceId: String, route: AudioRoute) = "${routeKey(deviceId, route)}.explicitOff"
         fun recordKey(deviceId: String) = "$deviceId.audioPreferences"
         fun incarnationKey(deviceId: String) = "$deviceId.audioPreferences.incarnation"
 

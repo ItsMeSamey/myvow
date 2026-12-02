@@ -33,6 +33,10 @@ class MainActivity : ComponentActivity() {
         val routeOwner: ((RouteChange) -> Unit)? = null,
         val routeDeviceId: String? = null,
         val remoteRequest: AudioRouteRequest? = null,
+        val routeIntent: AudioRouteIntent = AudioRouteIntent.REMEMBER_ON,
+        val routeRevision: Any? = null,
+        val rememberSource: Boolean = false,
+        val routeSession: Any? = null,
     ) {
         var step = if (source == null) Step.READY else Step.MICROPHONE
         var grant: Intent? = null
@@ -57,6 +61,8 @@ class MainActivity : ComponentActivity() {
         var knownDevices = emptyList<NearbyDevice>()
         var attempt: Attempt? = null
         var routeConsent: Consent? = null
+        var microphonePrompt: Consent? = null
+        var projectionPrompt: Consent? = null
         var discoveryError: String? = null
         var refreshError: String? = null
         var savedScreen: BridgeScreen.ViewState? = null
@@ -136,28 +142,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        consent?.takeIf { it.step == Step.ASKING_MICROPHONE }?.let { consent ->
-            if (granted) {
-                consent.resultAwaitingResume = !ownsForeground
-                consent.step = Step.PROJECTION
-                advanceConsent()
-            } else {
-                failConsent("Android needs microphone permission to send audio.")
-            }
+        val launched = form.microphonePrompt
+        form.microphonePrompt = null
+        if (launched == null || consent !== launched || launched.step != Step.ASKING_MICROPHONE) {
+            advanceConsent()
+        } else if (granted) {
+            launched.resultAwaitingResume = !ownsForeground
+            launched.step = Step.PROJECTION
+            advanceConsent()
+        } else {
+            failConsent("Android needs microphone permission to send audio.")
         }
     }
 
     private val playbackConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        consent?.takeIf { it.step == Step.ASKING_PROJECTION }?.let { consent ->
-            val grant = result.data
-            if (result.resultCode == Activity.RESULT_OK && grant != null) {
-                consent.resultAwaitingResume = !ownsForeground
-                consent.grant = grant
-                consent.step = Step.READY
-                advanceConsent()
-            } else {
-                failConsent("Playback sharing was declined.")
-            }
+        val launched = form.projectionPrompt
+        form.projectionPrompt = null
+        val grant = result.data
+        if (launched == null || consent !== launched || launched.step != Step.ASKING_PROJECTION) {
+            advanceConsent()
+        } else if (result.resultCode == Activity.RESULT_OK && grant != null) {
+            launched.resultAwaitingResume = !ownsForeground
+            launched.grant = grant
+            launched.step = Step.READY
+            advanceConsent()
+        } else {
+            failConsent("Playback sharing was declined.")
         }
     }
 
@@ -215,7 +225,7 @@ class MainActivity : ComponentActivity() {
                 val plan = activePlan(deviceId, snapshot)
                 if (plan == null) {
                     if (!preference.send) return
-                    peerAudio.writeRoutes(deviceId, preference.copy(source = source))
+                    peerAudio.writeCaptureSource(deviceId, source)
                     bindSetup()
                 } else if (plan.source != null && plan.source != source) {
                     beginSendConsent(deviceId, source, stopCurrentSource = true)
@@ -629,9 +639,8 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun awaitingSystemConsent(): Boolean = consent?.let {
-        it.step == Step.ASKING_MICROPHONE || it.step == Step.ASKING_PROJECTION || it.resultAwaitingResume
-    } == true
+    private fun awaitingSystemConsent(): Boolean =
+        form.microphonePrompt != null || form.projectionPrompt != null || consent?.resultAwaitingResume == true
 
     private fun startListening() {
         if (!ownsForeground || BridgeRuntime.snapshot.listener != ListenerPhase.STOPPED) return
@@ -756,12 +765,12 @@ class MainActivity : ComponentActivity() {
         val preference = peerAudio.read(deviceId)
         val plan = activePlan(deviceId, state)
         if (plan == null) {
-            peerAudio.writeRoutes(deviceId, preference.copy(send = enabled))
+            peerAudio.writeRouteChoice(deviceId, AudioRoute.SEND, enabled)
             bindSetup()
         } else if (enabled && plan.source == null) {
             beginSendConsent(deviceId, preference.source)
         } else if (!enabled) {
-            BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null))
+            BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null, intent = AudioRouteIntent.REMEMBER_OFF))
             bindSetup()
         }
     }
@@ -773,11 +782,17 @@ class MainActivity : ComponentActivity() {
         stopCurrentSource: Boolean = false,
     ) {
         val owner = BridgeRuntime.changeRoute ?: return
-        val consent = Consent(source, owner, deviceId, request)
+        val consent = Consent(
+            source, owner, deviceId, request,
+            request?.intent ?: if (stopCurrentSource) AudioRouteIntent.START_LIVE else AudioRouteIntent.REMEMBER_ON,
+            request?.revision ?: peerAudio.routeChoiceRevision(deviceId, AudioRoute.SEND),
+            rememberSource = stopCurrentSource,
+            routeSession = BridgeRuntime.snapshot.routeSession ?: return,
+        )
         form.routeConsent = consent
         if (stopCurrentSource) {
             consent.step = Step.STOPPING_SOURCE
-            owner(RouteChange.Send(null, preferredSourceWhenOff = source))
+            owner(RouteChange.Send(null, intent = AudioRouteIntent.STOP_LIVE))
         }
         render()
         advanceConsent()
@@ -788,9 +803,9 @@ class MainActivity : ComponentActivity() {
         val allowed = audioControlsEnabled(deviceId, state) || (!enabled && canCancelOpeningPlayback(deviceId, state))
         if (!ownsForeground || !allowed) return
         if (activePlan(deviceId, state) != null) {
-            BridgeRuntime.changeRoute?.invoke(RouteChange.Receive(enabled))
+            BridgeRuntime.changeRoute?.invoke(RouteChange.Receive(enabled, AudioRouteIntent.remembered(enabled)))
         } else {
-            peerAudio.writeRoutes(deviceId, peerAudio.read(deviceId).copy(receive = enabled))
+            peerAudio.writeRouteChoice(deviceId, AudioRoute.RECEIVE, enabled)
         }
         bindSetup()
     }
@@ -813,6 +828,7 @@ class MainActivity : ComponentActivity() {
     private fun advanceConsent() {
         val consent = consent ?: return
         if (!ownsForeground) return
+        if (form.microphonePrompt != null || form.projectionPrompt != null) return
         consent.resultAwaitingResume = false
         val incomingId = form.attempt?.incomingId
         if (incomingId != null && consent.step != Step.EXCHANGING && BridgeRuntime.incoming?.id != incomingId) {
@@ -820,9 +836,13 @@ class MainActivity : ComponentActivity() {
             return
         }
         val owner = consent.routeOwner
+        val routeDeviceId = consent.routeDeviceId
         if (owner != null && (owner !== BridgeRuntime.changeRoute ||
-                consent.routeDeviceId != BridgeRuntime.desiredLink?.device?.id ||
-                consent.remoteRequest?.let { BridgeRuntime.snapshot.remoteSendRequest !== it } == true)
+                routeDeviceId == null || routeDeviceId != BridgeRuntime.desiredLink?.device?.id ||
+                !BridgeRuntime.snapshot.ownsCaptureConsent(
+                    consent.routeSession, consent.routeRevision,
+                    peerAudio.routeChoiceRevision(routeDeviceId, AudioRoute.SEND), consent.remoteRequest,
+                ))
         ) {
             form.routeConsent = null
             render()
@@ -841,9 +861,11 @@ class MainActivity : ComponentActivity() {
             Step.MICROPHONE -> {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     consent.step = Step.ASKING_MICROPHONE
+                    form.microphonePrompt = consent
                     try {
                         microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
                     } catch (_: RuntimeException) {
+                        form.microphonePrompt = null
                         failConsent("Android’s microphone prompt is unavailable.", retryIncoming = true)
                     }
                     return
@@ -854,10 +876,12 @@ class MainActivity : ComponentActivity() {
         }
         if (consent.step != Step.READY && consent.source == AudioSource.PLAYBACK) {
             consent.step = Step.ASKING_PROJECTION
+            form.projectionPrompt = consent
             try {
                 val projection = requireNotNull(getSystemService(MediaProjectionManager::class.java))
                 playbackConsent.launch(projection.createScreenCaptureIntent())
             } catch (_: RuntimeException) {
+                form.projectionPrompt = null
                 failConsent("Android’s playback sharing prompt is unavailable.", retryIncoming = true)
             }
             return
@@ -869,7 +893,10 @@ class MainActivity : ComponentActivity() {
                 return
             }
             form.routeConsent = null
-            owner(RouteChange.Send(consent.source, consent.grant, consent.remoteRequest))
+            owner(RouteChange.Send(
+                consent.source, consent.grant, consent.remoteRequest, consent.routeIntent,
+                consent.rememberSource, consent.routeRevision,
+            ))
             render()
             return
         }

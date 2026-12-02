@@ -8,7 +8,7 @@ import org.junit.Test
 
 class RemoteSendRequestStateTest {
     private val state = RemoteSendRequestState()
-    private val request = AudioRouteRequest(1, AudioRoute.SEND, enabled = true)
+    private val request = AudioRouteRequest(1, AudioRoute.SEND, intent = AudioRouteIntent.REMEMBER_ON)
 
     @Test fun retainedSameSocketRequestBecomesVisibleAgain() {
         state.record(request)
@@ -31,7 +31,7 @@ class RemoteSendRequestStateTest {
         assertNull(state.visible)
         assertFalse(state.refresh({ true }, { true }))
 
-        val newer = AudioRouteRequest(2, AudioRoute.SEND, enabled = false)
+        val newer = AudioRouteRequest(2, AudioRoute.SEND, intent = AudioRouteIntent.REMEMBER_OFF)
         state.record(newer)
         assertTrue(state.refresh({ it === newer }, { it === newer }))
         assertSame(newer, state.visible)

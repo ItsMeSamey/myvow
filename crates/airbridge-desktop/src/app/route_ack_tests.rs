@@ -116,13 +116,18 @@ mod async_route_ack_tests {
     fn delivered_route_results_survive_a_same_session_outage_without_redelivery() {
         let (link, desktop, phone, _) = paired();
         phone
-            .request_audio_route(AudioRoute::Receive, true)
+            .request_audio_route(AudioRoute::Receive, AudioRouteIntent::RememberOn)
             .unwrap();
-        phone.request_audio_route(AudioRoute::Send, false).unwrap();
+        phone
+            .request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOff)
+            .unwrap();
         let mut ids = [None; 2];
         link.until(true, "delivery", || {
             for request in desktop.take_audio_route_requests() {
-                assert_eq!(request.enabled, request.route == AudioRoute::Receive);
+                assert_eq!(
+                    request.intent.enabled(),
+                    request.route == AudioRoute::Receive
+                );
                 assert!(ids[route_index(request.route)]
                     .replace(request.request_id)
                     .is_none());
@@ -188,7 +193,9 @@ mod async_route_ack_tests {
             let prompt = if replace_phone {
                 None
             } else {
-                phone.request_audio_route(AudioRoute::Send, true).unwrap();
+                phone
+                    .request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOn)
+                    .unwrap();
                 link.until(true, "show capture consent", || {
                     app.poll_peer_audio(Instant::now());
                     app.state.capture_request.is_some()
@@ -196,7 +203,7 @@ mod async_route_ack_tests {
                 Some(app.state.capture_request.clone().unwrap())
             };
             phone
-                .request_audio_route(AudioRoute::Receive, false)
+                .request_audio_route(AudioRoute::Receive, AudioRouteIntent::RememberOff)
                 .unwrap();
             let slot = route_index(AudioRoute::Receive);
             // The request was handed to the frontend, but native connectivity

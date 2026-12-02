@@ -19,11 +19,11 @@ use airbridge_core::SendCodecPreference;
 use airbridge_core::{
     discovery::{Device as Peer, DeviceKind as PeerKind, Discovery, DiscoveryConfig, Event, Offer},
     AudioDiagnostics, AudioPreferenceField, AudioPreferenceRegister, AudioPreferenceSnapshot,
-    AudioPreferences, AudioRoute, AudioRouteRequest, AudioRouteResult, AudioRouteStatus, Config,
-    LatencyObservation, LatencyOrigin, LatencyScope, LatencySnapshot, MediaAction,
-    MediaActionStatus, MediaPlayback, MediaPlayer, MediaSeek, MediaSnapshot, OpusSignal,
-    SendChannels, SendCodec, Session, SoftTimeoutState, Stats, UnboundRetirement, PLAYBACK_GAIN_MAX_PERCENT,
-    PLAYBACK_GAIN_MIN_PERCENT, SEND_CODEC_BITRATES_KBPS,
+    AudioPreferences, AudioRoute, AudioRouteIntent, AudioRouteRequest, AudioRouteResult,
+    AudioRouteStatus, Config, LatencyObservation, LatencyOrigin, LatencyScope, LatencySnapshot,
+    MediaAction, MediaActionStatus, MediaPlayback, MediaPlayer, MediaSeek, MediaSnapshot,
+    OpusSignal, SendChannels, SendCodec, Session, SoftTimeoutState, Stats, UnboundRetirement,
+    PLAYBACK_GAIN_MAX_PERCENT, PLAYBACK_GAIN_MIN_PERCENT, SEND_CODEC_BITRATES_KBPS,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
@@ -650,6 +650,8 @@ pub enum Decision {
 pub struct CaptureRequest {
     pub session_id: String,
     pub request_id: u64,
+    #[serde(skip)]
+    intent: Option<AudioRouteIntent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3371,6 +3373,10 @@ impl AudioLink {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PeerAudio {
     direction: Direction,
+    #[serde(default)]
+    send_explicitly_off: bool,
+    #[serde(default)]
+    receive_explicitly_off: bool,
     capture: Option<String>,
     duplex_capture: Option<String>,
     #[serde(default = "normal_playback_gain_percent")]
@@ -3391,6 +3397,8 @@ impl Default for PeerAudio {
     fn default() -> Self {
         Self {
             direction: Direction::Send,
+            send_explicitly_off: false,
+            receive_explicitly_off: false,
             capture: None,
             duplex_capture: None,
             playback_gain_percent: normal_playback_gain_percent(),
@@ -3400,6 +3408,21 @@ impl Default for PeerAudio {
 }
 
 impl PeerAudio {
+    fn explicitly_off(&self, route: AudioRoute) -> bool {
+        match route {
+            AudioRoute::Send => self.send_explicitly_off,
+            AudioRoute::Receive => self.receive_explicitly_off,
+        }
+    }
+
+    fn remember_route(&mut self, route: AudioRoute, enabled: bool) {
+        self.direction = self.direction.with_route(route, enabled);
+        match route {
+            AudioRoute::Send => self.send_explicitly_off = !enabled,
+            AudioRoute::Receive => self.receive_explicitly_off = !enabled,
+        }
+    }
+
     fn playback_gain_percent(&self) -> u16 {
         if supported_playback_gain_percent(self.playback_gain_percent) {
             self.playback_gain_percent
@@ -4092,30 +4115,69 @@ impl Engine {
         Ok(())
     }
 
-    fn set_peer_direction(&mut self, peer_id: &str, direction: Direction) -> io::Result<()> {
-        self.set_peer_direction_with_headphones(peer_id, direction, false)
-    }
-
-    fn set_peer_direction_with_headphones(
+    fn remember_peer_route(
         &mut self,
         peer_id: &str,
-        direction: Direction,
-        with_headphones: bool,
+        route: AudioRoute,
+        enabled: bool,
     ) -> io::Result<()> {
         if !self.desired_peer(peer_id) {
             return Err(stale_action("That device is no longer selected."));
         }
+        if self.peer_directions.unreadable {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Could not read the saved audio settings.",
+            ));
+        }
         self.peer_directions
             .update(peer_id, &self.state.known_peers, |audio| {
-                audio.direction = direction;
-            })?;
+                audio.remember_route(route, enabled);
+            })
+    }
+
+    fn apply_live_peer_route(&mut self, route: AudioRoute, enabled: bool, with_headphones: bool) {
+        let direction = self.direction_with(route, enabled);
         self.select_direction(direction);
         if with_headphones && direction == Direction::Duplex {
             self.state.headphones = true;
         }
         self.state.notice = None;
         self.apply_audio_route();
-        Ok(())
+    }
+
+    fn peer_route_start_is_allowed(
+        &self,
+        peer_id: &str,
+        route: AudioRoute,
+        intent: AudioRouteIntent,
+    ) -> bool {
+        intent != AudioRouteIntent::StartLive
+            || (!self.peer_directions.unreadable
+                && !self.peer_directions.get(peer_id).explicitly_off(route))
+    }
+
+    fn apply_peer_route_intent(
+        &mut self,
+        peer_id: &str,
+        route: AudioRoute,
+        intent: AudioRouteIntent,
+        with_headphones: bool,
+    ) -> io::Result<()> {
+        if !self.desired_peer(peer_id) || !self.peer_route_start_is_allowed(peer_id, route, intent)
+        {
+            return Err(stale_action("That audio route is no longer available."));
+        }
+        let enabled = intent.enabled();
+        let saved = if intent.is_remembered() {
+            self.remember_peer_route(peer_id, route, enabled)
+        } else {
+            Ok(())
+        };
+        if saved.is_ok() || !enabled {
+            self.apply_live_peer_route(route, enabled, with_headphones);
+        }
+        saved
     }
 
     fn set_local_route(
@@ -4124,7 +4186,8 @@ impl Engine {
         route: AudioRoute,
         enabled: bool,
     ) -> io::Result<()> {
-        self.set_peer_direction(peer_id, self.state.direction.with_route(route, enabled))?;
+        self.remember_peer_route(peer_id, route, enabled)?;
+        self.apply_live_peer_route(route, enabled, false);
         // A local edit supersedes a peer change we received but haven't applied.
         if let Some(request) = self
             .live
@@ -4140,8 +4203,8 @@ impl Engine {
             self.finish_peer_route(
                 request.request_id,
                 route,
-                request.enabled,
-                enabled == request.enabled,
+                request.intent.enabled(),
+                enabled == request.intent.enabled(),
             );
         }
         if let Some(request) = self.state.capture_request.as_ref().filter(|request| {
@@ -4283,10 +4346,10 @@ impl Engine {
         self.peer_directions
             .update(peer_id, &self.state.known_peers, |audio| match edit {
                 SavedAudioEdit::Send(enabled) => {
-                    audio.direction = audio.direction.with_route(AudioRoute::Send, enabled);
+                    audio.remember_route(AudioRoute::Send, enabled);
                 }
                 SavedAudioEdit::Receive(enabled) => {
-                    audio.direction = audio.direction.with_route(AudioRoute::Receive, enabled);
+                    audio.remember_route(AudioRoute::Receive, enabled);
                 }
                 SavedAudioEdit::Source { name, duplex } => audio.set_source(duplex, name),
             })
@@ -4306,12 +4369,17 @@ impl Engine {
         allow: bool,
         with_headphones: bool,
     ) -> io::Result<()> {
-        let valid = self.state.capture_request.as_ref().is_some_and(|request| {
-            request.session_id == session_id && request.request_id == request_id
-        });
+        let Some(intent) = self
+            .state
+            .capture_request
+            .as_ref()
+            .filter(|request| request.session_id == session_id && request.request_id == request_id)
+            .and_then(|request| request.intent)
+        else {
+            return Err(stale_action("That audio request has already ended."));
+        };
         let Some(live) = self.live.as_ref().filter(|live| {
-            valid
-                && live.view.session_id == session_id
+            live.view.session_id == session_id
                 && live.session.is_audio_route_request_current(request_id)
         }) else {
             return Err(stale_action("That audio request has already ended."));
@@ -4334,11 +4402,7 @@ impl Engine {
         }
         self.state.capture_request = None;
         let applied = if allow {
-            self.set_peer_direction_with_headphones(
-                &peer_id,
-                self.direction_with(AudioRoute::Send, true),
-                with_headphones,
-            )
+            self.apply_peer_route_intent(&peer_id, AudioRoute::Send, intent, with_headphones)
         } else {
             Ok(())
         };
@@ -4563,8 +4627,13 @@ impl Engine {
                 }
                 continue;
             }
+            let enabled = request.intent.enabled();
+            if !self.peer_route_start_is_allowed(&peer_id, request.route, request.intent) {
+                self.finish_peer_route(request.request_id, request.route, enabled, false);
+                continue;
+            }
             if request.route == AudioRoute::Send
-                && request.enabled
+                && enabled
                 && !self
                     .live
                     .as_ref()
@@ -4573,13 +4642,16 @@ impl Engine {
                 self.state.capture_request = Some(CaptureRequest {
                     session_id: session_id.clone(),
                     request_id: request.request_id,
+                    intent: Some(request.intent),
                 });
                 continue;
             }
-            let direction = self.direction_with(request.route, request.enabled);
-            let applied = self.set_peer_direction(&peer_id, direction).is_ok();
-            direction_changed |= applied;
-            self.finish_peer_route(request.request_id, request.route, request.enabled, applied);
+            let before = self.state.direction;
+            let applied = self
+                .apply_peer_route_intent(&peer_id, request.route, request.intent, false)
+                .is_ok();
+            direction_changed |= applied || before != self.state.direction;
+            self.finish_peer_route(request.request_id, request.route, enabled, applied);
         }
         if self.state.capture_request.as_ref().is_some_and(|request| {
             request.session_id != session_id
@@ -4587,6 +4659,7 @@ impl Engine {
         }) {
             self.state.capture_request = None;
         }
+        let remembered_direction = self.peer_directions.get(&peer_id).direction;
         let live = self.live.as_mut().unwrap();
         let desired = self.desired.as_mut().unwrap();
         let statuses = [AudioRoute::Send, AudioRoute::Receive].map(|route| {
@@ -4595,11 +4668,7 @@ impl Engine {
                 return AudioRouteStatus::Idle;
             };
             let local_route = opposite_route(route);
-            if self
-                .state
-                .direction
-                .with_route(local_route, request.enabled)
-                != self.state.direction
+            if remembered_direction.with_route(local_route, request.enabled) != remembered_direction
             {
                 *slot = None;
                 return AudioRouteStatus::Idle;
@@ -4609,7 +4678,16 @@ impl Engine {
                 if now >= request.deadline {
                     request.progress = PeerRouteProgress::Finished(AudioRouteStatus::TimedOut);
                 } else if (!request.enabled || live.audio_route_running(local_route))
-                    && session.request_audio_route(route, request.enabled).is_ok()
+                    && session
+                        .request_audio_route(
+                            route,
+                            if request.enabled {
+                                AudioRouteIntent::RememberOn
+                            } else {
+                                AudioRouteIntent::RememberOff
+                            },
+                        )
+                        .is_ok()
                 {
                     request.progress = PeerRouteProgress::Submitted;
                 }
@@ -4626,7 +4704,7 @@ impl Engine {
                 live.audio_route_synced = true;
             } else if live.audio_route_running(AudioRoute::Send) {
                 live.audio_route_synced = session
-                    .request_audio_route(AudioRoute::Receive, true)
+                    .request_audio_route(AudioRoute::Receive, AudioRouteIntent::StartLive)
                     .is_ok();
             }
         }
@@ -6471,7 +6549,7 @@ mod tests {
             assert_eq!(requests.len(), 1);
             let request = &requests[0];
             assert_eq!(request.route, AudioRoute::Receive);
-            assert!(request.enabled);
+            assert_eq!(request.intent, AudioRouteIntent::StartLive);
             peer.complete_audio_route_request(request.request_id, AudioRouteResult::Applied);
             true
         });
@@ -6486,8 +6564,15 @@ mod tests {
         });
 
         for (enabled, direction) in [(true, Direction::Duplex), (false, Direction::Send)] {
-            peer.request_audio_route(AudioRoute::Receive, enabled)
-                .unwrap();
+            peer.request_audio_route(
+                AudioRoute::Receive,
+                if enabled {
+                    AudioRouteIntent::RememberOn
+                } else {
+                    AudioRouteIntent::RememberOff
+                },
+            )
+            .unwrap();
             wait(&mut engine, &|engine| engine.state.direction == direction);
             let live = engine.live.as_ref().unwrap();
             assert_eq!(live.view.session_id, session_id);
@@ -6509,6 +6594,163 @@ mod tests {
             });
             assert!(peer.take_audio_route_requests().is_empty());
         }
+    }
+
+    #[test]
+    fn loopback_live_routes_preserve_preferences_and_remembered_off_blocks_startup() {
+        let peer_view = Peer {
+            id: TEST_PREFERENCE_PEER_ID.into(),
+            name: "Loopback".into(),
+            kind: PeerKind::Unknown,
+        };
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("vow-route-intent-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("peer-audio.json");
+        // Old settings have no explicit-off markers. Saved Receive defaults to
+        // off, but the peer's ordinary startup offer can still select playback.
+        let legacy = BTreeMap::from([(
+            TEST_PREFERENCE_PEER_ID,
+            serde_json::json!({
+                "direction": Direction::Send,
+                "capture": "Remembered input",
+                "duplex_capture": null
+            }),
+        )]);
+        write_audio_setting(&path, &legacy).unwrap();
+        let mut engine = Engine {
+            state: DaemonSnapshot {
+                known_peers: vec![peer_view.clone()],
+                ..Default::default()
+            },
+            peer_directions: PeerDirections::read(path.clone()).unwrap(),
+            desired: Some(ConnectionIntent::new(
+                "test-link".into(),
+                peer_view,
+                false,
+                true,
+            )),
+            ..Engine::default()
+        };
+        engine.select_peer_audio(TEST_PREFERENCE_PEER_ID);
+        let key = PairingKey::generate().unwrap();
+        let address = start_host(&mut engine, key.clone());
+        let peer = Session::start(Config {
+            bind: LOOPBACK,
+            mode: Mode::Join(address),
+            key,
+        })
+        .unwrap();
+        let wait = |engine: &mut Engine, condition: &dyn Fn(&Engine) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                engine.tick();
+                if condition(engine) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "loopback route did not settle");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut engine, &|engine| {
+            peer.stats().peer.is_some() && engine.live.as_ref().unwrap().view.stats.peer.is_some()
+        });
+        let send = |engine: &mut Engine, route, intent, direction, expected_rejection| {
+            peer.request_audio_route(route, intent).unwrap();
+            wait(engine, &|engine| {
+                let status = peer.audio_route_status(route);
+                engine.state.direction == direction
+                    && if expected_rejection {
+                        status == AudioRouteStatus::Rejected
+                    } else {
+                        matches!(
+                            status,
+                            AudioRouteStatus::Applied | AudioRouteStatus::Rejected
+                        )
+                    }
+            });
+            assert!(peer.take_audio_route_requests().is_empty());
+        };
+        let read = || {
+            PeerDirections::read(path.clone())
+                .unwrap()
+                .get(TEST_PREFERENCE_PEER_ID)
+        };
+        use AudioRouteIntent::{RememberOff, RememberOn, StartLive, StopLive};
+
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            StartLive,
+            Direction::Duplex,
+            false,
+        );
+        assert_eq!(read().direction, Direction::Send);
+        // A temporary pause of the other route must not become a saved edit
+        // when the peer remembers its playback choice.
+        send(
+            &mut engine,
+            AudioRoute::Send,
+            StopLive,
+            Direction::Receive,
+            false,
+        );
+        assert_eq!(read().direction, Direction::Send);
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            RememberOn,
+            Direction::Receive,
+            false,
+        );
+        assert_eq!(read().direction, Direction::Duplex);
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            StopLive,
+            Direction::Paused,
+            false,
+        );
+        assert_eq!(read().direction, Direction::Duplex);
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            RememberOff,
+            Direction::Paused,
+            false,
+        );
+        assert_eq!(
+            peer.audio_route_status(AudioRoute::Receive),
+            AudioRouteStatus::Applied
+        );
+        let saved = read();
+        assert_eq!(saved.direction, Direction::Send);
+        assert_eq!(saved.capture.as_deref(), Some("Remembered input"));
+        assert!(saved.explicitly_off(AudioRoute::Receive));
+        assert!(!saved.explicitly_off(AudioRoute::Send));
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            StartLive,
+            Direction::Paused,
+            true,
+        );
+        assert!(read().explicitly_off(AudioRoute::Receive));
+        send(
+            &mut engine,
+            AudioRoute::Receive,
+            RememberOn,
+            Direction::Receive,
+            false,
+        );
+        assert!(!read().explicitly_off(AudioRoute::Receive));
+        assert!(engine.state.capture_request.is_none());
+        drop(engine);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -6556,7 +6798,8 @@ mod tests {
             peer.stats().peer.is_some() && engine.live.as_ref().unwrap().view.stats.peer.is_some()
         });
 
-        peer.request_audio_route(AudioRoute::Send, true).unwrap();
+        peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOn)
+            .unwrap();
         wait(&mut engine, &|engine| {
             engine.state.capture_request.is_some()
         });
@@ -6594,7 +6837,34 @@ mod tests {
         });
         assert!(!engine.state.direction.capture());
 
-        peer.request_audio_route(AudioRoute::Send, true).unwrap();
+        peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOn)
+            .unwrap();
+        wait(&mut engine, &|engine| {
+            engine.state.capture_request.is_some()
+        });
+        let superseded = engine.state.capture_request.clone().unwrap();
+        peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOff)
+            .unwrap();
+        wait(&mut engine, &|engine| {
+            engine.state.capture_request.is_none()
+                && peer.audio_route_status(AudioRoute::Send) == AudioRouteStatus::Applied
+        });
+        assert!(engine
+            .apply(DaemonCommand::RespondCapture {
+                session_id: superseded.session_id,
+                request_id: superseded.request_id,
+                allow: true,
+                with_headphones: false,
+            })
+            .is_err());
+        assert!(!engine.state.direction.capture());
+        assert!(engine
+            .peer_directions
+            .get(TEST_PREFERENCE_PEER_ID)
+            .explicitly_off(AudioRoute::Send));
+
+        peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOn)
+            .unwrap();
         wait(&mut engine, &|engine| {
             engine.state.capture_request.is_some()
         });
@@ -6615,7 +6885,8 @@ mod tests {
         });
         assert!(peer.take_audio_route_requests().is_empty());
 
-        peer.request_audio_route(AudioRoute::Send, false).unwrap();
+        peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOff)
+            .unwrap();
         wait(&mut engine, &|engine| {
             !engine.state.direction.capture()
                 && peer.audio_route_status(AudioRoute::Send) == AudioRouteStatus::Applied
@@ -6679,7 +6950,7 @@ mod tests {
             });
             let request = request.unwrap();
             assert_eq!(request.route, AudioRoute::Send);
-            assert!(!request.enabled);
+            assert_eq!(request.intent, AudioRouteIntent::RememberOff);
             request.request_id
         };
 

@@ -106,7 +106,32 @@ internal class StartRequest(
 
 internal enum class AudioRoute(val wire: Int) { SEND(0), RECEIVE(1) }
 
-internal data class AudioRouteRequest(val id: Long, val route: AudioRoute, val enabled: Boolean)
+internal enum class AudioRouteIntent(val wire: Int, val enabled: Boolean, val isRemembered: Boolean) {
+    STOP_LIVE(0, false, false),
+    START_LIVE(1, true, false),
+    REMEMBER_OFF(2, false, true),
+    REMEMBER_ON(3, true, true);
+
+    companion object {
+        fun live(enabled: Boolean) = if (enabled) START_LIVE else STOP_LIVE
+        fun remembered(enabled: Boolean) = if (enabled) REMEMBER_ON else REMEMBER_OFF
+        fun fromWire(wire: Long) = entries.firstOrNull { it.wire.toLong() == wire }
+    }
+}
+
+internal data class AudioRouteRequest(
+    val id: Long,
+    val route: AudioRoute,
+    val intent: AudioRouteIntent,
+    val handle: Long = 0,
+    val owner: DesiredLink? = null,
+    val revision: Any? = null,
+) {
+    val enabled get() = intent.enabled
+
+    fun permitsChoice(currentRevision: Any, explicitlyOff: Boolean): Boolean =
+        revision === currentRevision && (intent != AudioRouteIntent.START_LIVE || !explicitlyOff)
+}
 
 /** Retain a delivered Send request while an interrupted socket still owns it. */
 internal class RemoteSendRequestState {
@@ -174,33 +199,50 @@ internal class PeerRouteFeedback {
 
     private enum class Progress { QUEUED, SUBMITTED, FINISHED }
 
-    private class Request(val enabled: Boolean, val ticket: Long, val submitBy: Long) {
+    private class Request(val intent: AudioRouteIntent, val ticket: Long, val submitBy: Long) {
         var progress = Progress.QUEUED
     }
 
     private val userRequests = mutableMapOf<AudioRoute, Request>()
+    private val liveRequests = mutableMapOf<AudioRoute, AudioRouteIntent>()
     val hasPending: Boolean get() = userRequests.values.any { it.progress != Progress.FINISHED }
+    val hasWork: Boolean get() = hasPending || liveRequests.isNotEmpty()
 
     fun queue(
         route: AudioRoute,
-        enabled: Boolean,
+        intent: AudioRouteIntent,
         ticket: Long,
         now: Long,
-        send: ((Boolean) -> Boolean)? = null,
+        send: ((AudioRouteIntent) -> Boolean)? = null,
     ) {
-        userRequests[route] = Request(enabled, ticket, now + REQUEST_TIMEOUT_MS)
+        require(intent.isRemembered)
+        liveRequests.remove(route)
+        userRequests[route] = Request(intent, ticket, now + REQUEST_TIMEOUT_MS)
         if (send != null) submit(route, send)
     }
 
-    fun mayAdvertise(route: AudioRoute, enabled: Boolean) = userRequests[route]?.enabled != enabled
-
-    fun discardSuperseded(route: AudioRoute, locallyEnabled: Boolean) {
-        if (userRequests[route]?.enabled != locallyEnabled) userRequests.remove(route)
+    // A live change must never replace an outstanding durable transaction,
+    // even if the live route now points in the opposite direction.
+    fun mayAdvertise(route: AudioRoute, enabled: Boolean): Boolean {
+        val request = userRequests[route] ?: return true
+        return request.progress == Progress.FINISHED && request.intent.enabled != enabled
     }
 
-    fun submit(route: AudioRoute, send: (Boolean) -> Boolean) {
+    fun advertise(route: AudioRoute, enabled: Boolean, send: (AudioRouteIntent) -> Boolean) {
+        liveRequests[route] = AudioRouteIntent.live(enabled)
+        submitLive(route, send)
+    }
+
+    fun submitLive(route: AudioRoute, send: (AudioRouteIntent) -> Boolean) {
+        val intent = liveRequests[route] ?: return
+        val request = userRequests[route]
+        if (request != null && request.progress != Progress.FINISHED) return
+        if (!mayAdvertise(route, intent.enabled) || send(intent)) liveRequests.remove(route)
+    }
+
+    fun submit(route: AudioRoute, send: (AudioRouteIntent) -> Boolean) {
         val request = userRequests[route] ?: return
-        if (request.progress == Progress.QUEUED && send(request.enabled)) request.progress = Progress.SUBMITTED
+        if (request.progress == Progress.QUEUED && send(request.intent)) request.progress = Progress.SUBMITTED
     }
 
     fun observe(route: AudioRoute, status: Int, now: Long): Update? {
@@ -228,7 +270,10 @@ internal class PeerRouteFeedback {
         }
     }
 
-    fun reset() = userRequests.clear()
+    fun reset() {
+        userRequests.clear()
+        liveRequests.clear()
+    }
 
     private companion object {
         const val IDLE = 0
@@ -241,13 +286,16 @@ internal class PeerRouteFeedback {
 }
 
 internal sealed interface RouteChange {
+    val intent: AudioRouteIntent
     class Send(
         val source: AudioSource?,
         val projectionGrant: Intent? = null,
         val remoteRequest: AudioRouteRequest? = null,
-        val preferredSourceWhenOff: AudioSource? = null,
+        override val intent: AudioRouteIntent = AudioRouteIntent.live(source != null),
+        val rememberSource: Boolean = false,
+        val consentRevision: Any? = null,
     ) : RouteChange
-    class Receive(val enabled: Boolean) : RouteChange
+    class Receive(val enabled: Boolean, override val intent: AudioRouteIntent = AudioRouteIntent.live(enabled)) : RouteChange
 }
 
 /** A running stream keeps its token until that side of the audio route is reopened. */
@@ -276,8 +324,17 @@ internal data class BridgeSnapshot(
     val remoteSendRequest: AudioRouteRequest? = null,
     val peerRoutePending: Boolean = false,
     val recoveringMedia: RecoveringMediaPresentation? = null,
+    val routeSession: Any? = null,
 ) {
     val routePending: Boolean get() = pendingRoutePlan != null
+    fun ownsCaptureConsent(
+        session: Any?,
+        revision: Any?,
+        currentRevision: Any,
+        remote: AudioRouteRequest?,
+    ): Boolean = session != null && routeSession === session && revision === currentRevision &&
+        (remote == null || remoteSendRequest === remote)
+
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending && plan != null && plan.source == null
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending
@@ -325,7 +382,7 @@ internal object BridgeRuntime {
         get() = listenerOwner != null || desiredLink != null ||
             (consentOfferId != null && incoming?.id == consentOfferId)
 
-    var desiredLink: DesiredLink? = null
+    @Volatile var desiredLink: DesiredLink? = null
         set(selected) {
             if (field === selected) return
             receiveDiagnosticRoute = null

@@ -216,7 +216,7 @@ fn ready_audio_precedes_busy_probes_and_control_still_gets_a_turn() {
     s.set_peer(Some(peer));
     s.stopped.store(false, Ordering::Release);
     session
-        .request_audio_route(AudioRoute::Receive, true)
+        .request_audio_route(AudioRoute::Receive, AudioRouteIntent::StartLive)
         .unwrap();
     let input = [900; 2 * codec::FRAME_SAMPLES];
     assert_eq!(session.push_capture(&input), input.len());
@@ -1841,8 +1841,10 @@ fn authenticated_audio_settings_roundtrip_preserves_local_approval() {
     assert!(wait_until(timeout, || {
         host.stats().peer.is_some() && peer.stats().peer.is_some()
     }));
-    peer.request_audio_route(AudioRoute::Send, true).unwrap();
-    host.request_audio_route(AudioRoute::Receive, true).unwrap();
+    peer.request_audio_route(AudioRoute::Send, AudioRouteIntent::RememberOn)
+        .unwrap();
+    host.request_audio_route(AudioRoute::Receive, AudioRouteIntent::RememberOff)
+        .unwrap();
 
     let poll = |session: &Session| {
         let deadline = Instant::now() + timeout;
@@ -1859,7 +1861,8 @@ fn authenticated_audio_settings_roundtrip_preserves_local_approval() {
 
     let send = poll(&host);
     assert_eq!(send.route, AudioRoute::Send);
-    assert!(send.enabled && host.is_audio_route_request_current(send.request_id));
+    assert_eq!(send.intent, AudioRouteIntent::RememberOn);
+    assert!(host.is_audio_route_request_current(send.request_id));
     assert_eq!(
         peer.audio_route_status(AudioRoute::Send),
         AudioRouteStatus::Pending
@@ -1869,7 +1872,7 @@ fn authenticated_audio_settings_roundtrip_preserves_local_approval() {
 
     let receive = poll(&peer);
     assert_eq!(receive.route, AudioRoute::Receive);
-    assert!(receive.enabled);
+    assert_eq!(receive.intent, AudioRouteIntent::RememberOff);
     peer.complete_audio_route_request(receive.request_id, AudioRouteResult::Applied);
 
     assert!(wait_until(timeout, || {
@@ -1878,6 +1881,141 @@ fn authenticated_audio_settings_roundtrip_preserves_local_approval() {
     }));
     assert!(host.take_audio_route_requests().is_empty());
     assert!(peer.take_audio_route_requests().is_empty());
+}
+
+#[test]
+fn authenticated_route_intents_reject_conflicts_and_stale_frames() {
+    let key = PairingKey::generate().unwrap();
+    let original = Wire::new(&key, false).unwrap();
+    let replacement = Wire::new(&key, false).unwrap();
+    let host = Session::start(Config {
+        bind: bind(),
+        mode: Mode::Host,
+        key,
+    })
+    .unwrap();
+    host.shutdown();
+    let shared = &host.inner;
+    let addr = "127.0.0.1:49761".parse().unwrap();
+    let now = Instant::now();
+    let mut receiver = Receiver {
+        activity: ReceiveActivity::default(),
+        peer: None,
+        pending: None,
+        last_seen: now,
+        replay: ReplayWindow::default(),
+        first_counter: 0,
+        latest_bound_counter: 0,
+        expired_peer: None,
+        feedback_counter: 0,
+        opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
+        quality: quality::QualitySample::default(),
+    };
+
+    let authenticate = |remote: &Wire, receiver: &mut Receiver| {
+        let mut buffer = [0; wire::MAX_WIRE_FRAME];
+        let mut sealed = remote
+            .seal(Kind::Ping, &[0; 8], &mut buffer)
+            .unwrap()
+            .to_vec();
+        let authenticated = shared.wire.open(&mut sealed).unwrap();
+        let peer = Peer {
+            addr,
+            epoch: authenticated.epoch,
+        };
+        receiver.connect(shared, peer, authenticated.nonce_sequence, || {});
+    };
+    let deliver = |remote: &Wire, receiver: &mut Receiver, kind, id: u64, route, value| {
+        let mut body = [0; routes::MESSAGE_BYTES];
+        body[..8].copy_from_slice(&id.to_le_bytes());
+        body[8] = route as u8;
+        body[9] = value;
+        let mut buffer = [0; wire::MAX_WIRE_FRAME];
+        let mut sealed = remote.seal(kind, &body, &mut buffer).unwrap().to_vec();
+        receiver.handle(shared, addr, shared.wire.open(&mut sealed).unwrap());
+    };
+    let transmitted = |remote: &Wire| {
+        let mut frames = Vec::new();
+        shared
+            .routes
+            .transmit(remote.epoch, Instant::now(), |kind, body| {
+                frames.push((
+                    kind,
+                    u64::from_le_bytes(body[..8].try_into().unwrap()),
+                    body[8],
+                    body[9],
+                ));
+                true
+            });
+        frames
+    };
+    let send = AudioRoute::Send;
+    let receive = AudioRoute::Receive;
+    let off = AudioRouteIntent::RememberOff;
+    let on = AudioRouteIntent::RememberOn;
+    let stop = AudioRouteIntent::StopLive;
+    let request = |remote, receiver: &mut Receiver, id, value| {
+        deliver(remote, receiver, Kind::AudioRouteRequest, id, send, value);
+    };
+    let ack = |remote, receiver: &mut Receiver, id, value| {
+        deliver(remote, receiver, Kind::AudioRouteAck, id, receive, value);
+    };
+
+    authenticate(&original, &mut receiver);
+    request(&original, &mut receiver, 50, 0x80);
+    assert!(host.take_audio_route_requests().is_empty());
+    assert!(transmitted(&original).is_empty());
+
+    request(&original, &mut receiver, 10, off as u8);
+    let first = host.take_audio_route_requests().pop().unwrap();
+    assert_eq!(first.intent, off);
+    let pending = [(Kind::AudioRouteAck, 10, send as u8, 0)];
+    assert_eq!(transmitted(&original), pending);
+    request(&original, &mut receiver, 10, stop as u8);
+    assert!(host.is_audio_route_request_current(first.request_id));
+    assert!(host.take_audio_route_requests().is_empty());
+    assert!(transmitted(&original).is_empty());
+    request(&original, &mut receiver, 10, off as u8);
+    assert_eq!(transmitted(&original), pending);
+    assert!(host.take_audio_route_requests().is_empty());
+
+    request(&original, &mut receiver, 12, on as u8);
+    request(&original, &mut receiver, 11, off as u8);
+    host.complete_audio_route_request(first.request_id, AudioRouteResult::Applied);
+    let superseding = host.take_audio_route_requests().pop().unwrap();
+    assert_eq!(superseding.intent, on);
+    assert!(host.is_audio_route_request_current(superseding.request_id));
+    assert!(!host.is_audio_route_request_current(first.request_id));
+    assert_eq!(
+        transmitted(&original),
+        [(Kind::AudioRouteAck, 12, send as u8, 0)]
+    );
+
+    authenticate(&replacement, &mut receiver);
+    assert!(!host.is_audio_route_request_current(superseding.request_id));
+    request(&original, &mut receiver, 80, on as u8);
+    assert!(host.take_audio_route_requests().is_empty());
+    assert!(transmitted(&replacement).is_empty());
+
+    host.request_audio_route(receive, on).unwrap();
+    let earlier = transmitted(&replacement);
+    let [(Kind::AudioRouteRequest, earlier_id, direction, 3)] = earlier.as_slice() else {
+        panic!("expected the first remembered Receive request");
+    };
+    assert_eq!(*direction, receive as u8);
+    host.request_audio_route(receive, off).unwrap();
+    let newer = transmitted(&replacement);
+    let [(Kind::AudioRouteRequest, newer_id, direction, 2)] = newer.as_slice() else {
+        panic!("expected the replacement remembered Receive request");
+    };
+    assert_eq!(*direction, receive as u8);
+    assert!(newer_id > earlier_id);
+    ack(&original, &mut receiver, *newer_id, 1);
+    ack(&replacement, &mut receiver, *earlier_id, 1);
+    ack(&replacement, &mut receiver, *newer_id, 3);
+    assert_eq!(host.audio_route_status(receive), AudioRouteStatus::Pending);
+    ack(&replacement, &mut receiver, *newer_id, 2);
+    assert_eq!(host.audio_route_status(receive), AudioRouteStatus::Rejected);
 }
 
 #[test]

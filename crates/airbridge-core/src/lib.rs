@@ -75,7 +75,9 @@ pub use playback_gain::{PLAYBACK_GAIN_MAX_PERCENT, PLAYBACK_GAIN_MIN_PERCENT};
 pub use playback_preroll::PlaybackPreroll;
 #[cfg(feature = "audio-latency")]
 pub use playback_preroll::PlaybackStartup;
-pub use routes::{AudioRoute, AudioRouteRequest, AudioRouteResult, AudioRouteStatus};
+pub use routes::{
+    AudioRoute, AudioRouteIntent, AudioRouteRequest, AudioRouteResult, AudioRouteStatus,
+};
 pub use send_codec_preference::{
     OpusSignal, SendChannels, SendCodec, SendCodecPreference, SEND_CODEC_BITRATES_KBPS,
 };

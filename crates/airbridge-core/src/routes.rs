@@ -27,11 +27,41 @@ impl AudioRoute {
     }
 }
 
+/// A live route advertisement or a remembered user choice for the receiving device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AudioRouteIntent {
+    StopLive = 0,
+    StartLive = 1,
+    RememberOff = 2,
+    RememberOn = 3,
+}
+
+impl AudioRouteIntent {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::StartLive | Self::RememberOn)
+    }
+
+    pub fn is_remembered(self) -> bool {
+        matches!(self, Self::RememberOff | Self::RememberOn)
+    }
+
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::StopLive),
+            1 => Some(Self::StartLive),
+            2 => Some(Self::RememberOff),
+            3 => Some(Self::RememberOn),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AudioRouteRequest {
     pub request_id: u64,
     pub route: AudioRoute,
-    pub enabled: bool,
+    pub intent: AudioRouteIntent,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,8 +89,12 @@ impl Session {
     }
 
     /// Request a peer's local route change. The peer decides whether to apply it.
-    pub fn request_audio_route(&self, route: AudioRoute, enabled: bool) -> io::Result<()> {
-        self.inner.routes.request(route, enabled, Instant::now())?;
+    pub fn request_audio_route(
+        &self,
+        route: AudioRoute,
+        intent: AudioRouteIntent,
+    ) -> io::Result<()> {
+        self.inner.routes.request(route, intent, Instant::now())?;
         self.inner.wake_sender();
         Ok(())
     }
@@ -120,7 +154,7 @@ struct RouteSlot {
 
 struct Outbound {
     id: u64,
-    enabled: bool,
+    intent: AudioRouteIntent,
     deadline: Instant,
     retry_at: Instant,
     received: bool,
@@ -154,9 +188,10 @@ impl Prepared {
                 .inbound
                 .as_ref()
                 .is_some_and(|request| request.wire_id == self.id && request.value() == self.value),
-            Kind::AudioRouteRequest => slot.outbound.as_ref().is_some_and(|request| {
-                request.id == self.id && u8::from(request.enabled) == self.value
-            }),
+            Kind::AudioRouteRequest => slot
+                .outbound
+                .as_ref()
+                .is_some_and(|request| request.id == self.id && request.intent as u8 == self.value),
             _ => false,
         }
     }
@@ -234,7 +269,7 @@ impl RouteState {
         pending
     }
 
-    fn request(&self, route: AudioRoute, enabled: bool, now: Instant) -> io::Result<()> {
+    fn request(&self, route: AudioRoute, intent: AudioRouteIntent, now: Instant) -> io::Result<()> {
         let mut data = self.data.lock().unwrap();
         if !data.connected {
             return Err(io::Error::new(
@@ -246,7 +281,7 @@ impl RouteState {
         let slot = &mut data.routes[route as usize];
         slot.outbound = Some(Outbound {
             id,
-            enabled,
+            intent,
             deadline: now + TIMEOUT,
             retry_at: now,
             received: false,
@@ -332,8 +367,11 @@ impl RouteState {
             return false;
         }
         let (ack_due, changed) = match (kind, value) {
-            (Kind::AudioRouteRequest, 0 | 1) => {
-                match data.ingest_request(id, route, *value == 1, now) {
+            (Kind::AudioRouteRequest, value) => {
+                let Some(intent) = AudioRouteIntent::from_wire(*value) else {
+                    return false;
+                };
+                match data.ingest_request(id, route, intent, now) {
                     Incoming::New => (true, true),
                     Incoming::Duplicate => (true, false),
                     Incoming::Ignored => (false, false),
@@ -394,7 +432,7 @@ impl RouteState {
                             kind: Kind::AudioRouteRequest,
                             route,
                             id: request.id,
-                            value: u8::from(request.enabled),
+                            value: request.intent as u8,
                         });
                         request.retry_at = now
                             + if request.received {
@@ -500,12 +538,12 @@ impl RouteData {
         &mut self,
         id: u64,
         route: AudioRoute,
-        enabled: bool,
+        intent: AudioRouteIntent,
         now: Instant,
     ) -> Incoming {
         if let Some(request) = &mut self.routes[route as usize].inbound {
             if id <= request.wire_id {
-                if id == request.wire_id && enabled == request.request.enabled {
+                if id == request.wire_id && intent == request.request.intent {
                     request.ack_due = true;
                     return Incoming::Duplicate;
                 }
@@ -520,7 +558,7 @@ impl RouteData {
             request: AudioRouteRequest {
                 request_id,
                 route,
-                enabled,
+                intent,
             },
             deadline: now + TIMEOUT,
             delivered: false,
@@ -607,7 +645,7 @@ mod tests {
         state.wake_observer();
         assert_eq!(wake.try_iter().count(), 1);
         let second = state.take(now).pop().unwrap();
-        assert!(!second.enabled);
+        assert_eq!(second.intent, AudioRouteIntent::StopLive);
         assert!(state.bind_peer(Some(NEXT)));
         assert!(!state.is_current(second.request_id, now));
         assert!(!state.receive(EPOCH, Kind::AudioRouteRequest, &disable, now));
@@ -622,7 +660,9 @@ mod tests {
         state.bind_peer(Some(EPOCH));
         let wake = watch(&state, now);
         for (id, result) in [(1, 1), (2, 2)] {
-            state.request(AudioRoute::Receive, true, now).unwrap();
+            state
+                .request(AudioRoute::Receive, AudioRouteIntent::StartLive, now)
+                .unwrap();
             let receipt = packet(id, AudioRoute::Receive, 0);
             let outcome = packet(id, AudioRoute::Receive, result);
             assert!(!state.receive(EPOCH, Kind::AudioRouteAck, &receipt, now));
@@ -681,7 +721,9 @@ mod tests {
         state.bind_peer(Some(EPOCH));
         let incoming = packet(10, AudioRoute::Send, 1);
         assert!(state.receive(EPOCH, Kind::AudioRouteRequest, &incoming, now));
-        state.request(AudioRoute::Receive, true, now).unwrap();
+        state
+            .request(AudioRoute::Receive, AudioRouteIntent::StartLive, now)
+            .unwrap();
         let (sent, admitted) = failed_send_with_change(&state, now, |state| {
             assert_eq!(
                 state.status(AudioRoute::Receive, now),
@@ -719,11 +761,15 @@ mod tests {
         state.bind_peer(Some(EPOCH));
         for route in [AudioRoute::Send, AudioRoute::Receive] {
             assert!(state.receive(EPOCH, Kind::AudioRouteRequest, &packet(10, route, 1), now));
-            state.request(route, true, now).unwrap();
+            state
+                .request(route, AudioRouteIntent::StartLive, now)
+                .unwrap();
         }
         let (sent, admitted) = failed_send_with_change(&state, now, |state| {
             state.bind_peer(Some(NEXT));
-            state.request(AudioRoute::Send, false, now).unwrap();
+            state
+                .request(AudioRoute::Send, AudioRouteIntent::StopLive, now)
+                .unwrap();
             assert!(state.receive(
                 NEXT,
                 Kind::AudioRouteRequest,
@@ -755,7 +801,9 @@ mod tests {
         let now = Instant::now();
         let state = RouteState::default();
         state.bind_peer(Some(EPOCH));
-        state.request(AudioRoute::Send, true, now).unwrap();
+        state
+            .request(AudioRoute::Send, AudioRouteIntent::StartLive, now)
+            .unwrap();
         assert!(state.receive(
             EPOCH,
             Kind::AudioRouteRequest,
@@ -763,10 +811,14 @@ mod tests {
             now,
         ));
         let received = state.take(now).pop().unwrap();
-        state.request(AudioRoute::Receive, true, now).unwrap();
+        state
+            .request(AudioRoute::Receive, AudioRouteIntent::StartLive, now)
+            .unwrap();
         let (sent, admitted) = failed_send_with_change(&state, now, |state| {
             assert!(state.complete(received.request_id, AudioRouteResult::Applied, now));
-            state.request(AudioRoute::Receive, false, now).unwrap();
+            state
+                .request(AudioRoute::Receive, AudioRouteIntent::StopLive, now)
+                .unwrap();
         });
         assert!(admitted);
         assert_eq!(sent.len(), 1);
@@ -790,7 +842,9 @@ mod tests {
         state.bind_peer(Some(EPOCH));
         for route in [AudioRoute::Send, AudioRoute::Receive] {
             assert!(state.receive(EPOCH, Kind::AudioRouteRequest, &packet(10, route, 1), now));
-            state.request(route, true, now).unwrap();
+            state
+                .request(route, AudioRouteIntent::StartLive, now)
+                .unwrap();
         }
         let (sent, admitted) = failed_send_with_change(&state, now, |state| {
             state.bind_peer(None);
@@ -823,18 +877,30 @@ mod tests {
         let receiver = RouteState::default();
         assert_eq!(
             sender
-                .request(AudioRoute::Send, true, start)
+                .request(AudioRoute::Send, AudioRouteIntent::RememberOn, start)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotConnected,
         );
         sender.bind_peer(Some(EPOCH));
         receiver.bind_peer(Some(EPOCH));
-        sender.request(AudioRoute::Send, true, start).unwrap();
-        assert_eq!(frames(&sender, start).len(), 1); // lost before first retry
+        sender
+            .request(AudioRoute::Send, AudioRouteIntent::RememberOn, start)
+            .unwrap();
+        let original = frames(&sender, start); // lost before first retry
+        let [(kind, body)] = original.as_slice() else {
+            panic!("expected one initial Send request");
+        };
+        assert_eq!(*kind, Kind::AudioRouteRequest);
+        assert_eq!(
+            body[8..],
+            [AudioRoute::Send as u8, AudioRouteIntent::RememberOn as u8]
+        );
 
         let retry = start + RETRY;
-        transfer(&sender, &receiver, retry);
+        let retry_frames = frames(&sender, retry);
+        assert_eq!(retry_frames, original);
+        assert!(receiver.receive(EPOCH, *kind, body, retry));
         transfer(&receiver, &sender, retry);
         assert_eq!(
             sender.status(AudioRoute::Send, retry),
@@ -847,7 +913,7 @@ mod tests {
             panic!("expected one Send request");
         };
         assert_eq!(request.route, AudioRoute::Send);
-        assert!(request.enabled);
+        assert_eq!(request.intent, AudioRouteIntent::RememberOn);
         assert!(receiver.is_current(request.request_id, retry));
 
         let awaiting_consent = retry + CONSENT_POLL;
@@ -918,9 +984,9 @@ mod tests {
         let requests = state.take(now);
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].route, AudioRoute::Send);
-        assert!(!requests[0].enabled);
+        assert_eq!(requests[0].intent, AudioRouteIntent::StopLive);
         assert_eq!(requests[1].route, AudioRoute::Receive);
-        assert!(requests[1].enabled);
+        assert_eq!(requests[1].intent, AudioRouteIntent::StartLive);
         assert!(state.take(now).is_empty());
     }
 
@@ -929,7 +995,9 @@ mod tests {
         let now = Instant::now();
         let state = RouteState::default();
         state.bind_peer(Some(EPOCH));
-        state.request(AudioRoute::Receive, true, now).unwrap();
+        state
+            .request(AudioRoute::Receive, AudioRouteIntent::StartLive, now)
+            .unwrap();
         let message = packet(5, AudioRoute::Send, 1);
         assert!(state.receive(EPOCH, Kind::AudioRouteRequest, &message, now));
         let before_rebind = state.take(now).pop().unwrap();
@@ -945,7 +1013,9 @@ mod tests {
         assert_ne!(before_rebind.request_id, after_rebind.request_id);
         assert!(!state.complete(before_rebind.request_id, AudioRouteResult::Applied, now));
         assert!(!state.is_current(after_rebind.request_id, now + TIMEOUT));
-        state.request(AudioRoute::Receive, true, now).unwrap();
+        state
+            .request(AudioRoute::Receive, AudioRouteIntent::StartLive, now)
+            .unwrap();
         assert_eq!(
             state.status(AudioRoute::Receive, now + TIMEOUT),
             AudioRouteStatus::TimedOut,

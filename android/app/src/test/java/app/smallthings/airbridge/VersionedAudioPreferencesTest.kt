@@ -89,11 +89,11 @@ class VersionedAudioPreferencesTest {
         val disk = MemoryDiskPreferences()
         val activity = PeerAudioPreferences(disk)
         val service = PeerAudioPreferences(disk)
-        val oldRoutes = activity.read("phone")
         val updated = AudioPreferences(register(40, 1, 0), register(75, 2, 1))
         assertTrue(persist(service, "phone", updated))
         activity.writePlaybackBoost("phone", 170)
-        service.writeRoutes("phone", oldRoutes.copy(source = AudioSource.MICROPHONE, receive = false))
+        service.writeCaptureSource("phone", AudioSource.MICROPHONE)
+        service.writeRouteChoice("phone", AudioRoute.RECEIVE, false)
         disk.flushApplies()
 
         val reopened = PeerAudioPreferences(disk.reopenFromDisk()).read("phone")
@@ -101,6 +101,157 @@ class VersionedAudioPreferencesTest {
         assertEquals(170, reopened.playbackBoost)
         assertEquals(AudioSource.MICROPHONE, reopened.source)
         assertFalse(reopened.receive)
+    }
+
+    @Test
+    fun rememberedOffSurvivesReopeningAndPreservesTheOtherDirectionAndSource() {
+        val disk = MemoryDiskPreferences()
+        val activity = PeerAudioPreferences(disk)
+        val service = PeerAudioPreferences(disk)
+        assertFalse(activity.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+        activity.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.MICROPHONE)
+        val sendRevision = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        activity.writeRouteChoice("phone", AudioRoute.RECEIVE, false)
+        activity.writeRouteChoice("tablet", AudioRoute.SEND, true)
+        disk.flushApplies()
+
+        val accepted = service.commitRouteChoice("phone", AudioRoute.SEND, false, sendRevision) { true }
+        assertTrue(accepted === service.routeChoiceRevision("phone", AudioRoute.SEND))
+        val reopened = PeerAudioPreferences(disk.reopenFromDisk())
+        assertFalse(reopened.read("phone").send)
+        assertTrue(reopened.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+        assertFalse(reopened.read("phone").receive)
+        assertTrue(reopened.isRouteExplicitlyOff("phone", AudioRoute.RECEIVE))
+        assertEquals(AudioSource.MICROPHONE, reopened.read("phone").source)
+        assertTrue(reopened.read("tablet").send)
+        assertFalse(reopened.isRouteExplicitlyOff("tablet", AudioRoute.SEND))
+    }
+
+    @Test
+    fun staleRouteWritesCannotBeatALocalEditOrPeerRetirement() {
+        val disk = MemoryDiskPreferences()
+        val activity = PeerAudioPreferences(disk)
+        val service = PeerAudioPreferences(disk)
+        activity.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.MICROPHONE)
+        val beforeSourceChoice = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        activity.writeCaptureSource("phone", AudioSource.PLAYBACK)
+        assertNull(service.commitRouteChoice("phone", AudioRoute.SEND, false, beforeSourceChoice) { true })
+        assertTrue(activity.read("phone").send)
+        assertEquals(AudioSource.PLAYBACK, activity.read("phone").source)
+
+        val beforeRetirement = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        val retiring = checkNotNull(activity.beginAudioPreferenceRetirement("phone"))
+        val duringRetirement = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        assertNull(service.commitRouteChoice("phone", AudioRoute.SEND, false, duringRetirement) { true })
+        assertTrue(activity.cancelAudioPreferenceRetirement(retiring))
+        assertNull(service.commitRouteChoice("phone", AudioRoute.SEND, false, beforeRetirement) { true })
+        assertNull(service.commitRouteChoice("phone", AudioRoute.SEND, false, duringRetirement) { true })
+        val stillCurrent = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        assertNull(service.commitRouteChoice("phone", AudioRoute.SEND, false, stillCurrent) { false })
+        assertTrue(activity.read("phone").send)
+    }
+
+    @Test
+    fun failedOffCommitCannotAcknowledgeAChoiceThatNeverReachedDisk() {
+        val disk = MemoryDiskPreferences()
+        val saved = PeerAudioPreferences(disk)
+        saved.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.MICROPHONE)
+        disk.flushApplies()
+        val beforeCommit = saved.routeChoiceRevision("phone", AudioRoute.SEND)
+        disk.failNextCommit = true
+        assertNull(saved.commitRouteChoice("phone", AudioRoute.SEND, false, beforeCommit) { true })
+        assertNull(saved.commitRouteChoice("phone", AudioRoute.SEND, false, beforeCommit) { false })
+        assertTrue(PeerAudioPreferences(disk).read("phone").send)
+        assertFalse(saved.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+        val reopened = PeerAudioPreferences(disk.reopenFromDisk())
+        assertTrue(reopened.read("phone").send)
+        assertFalse(reopened.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+    }
+
+    @Test
+    fun failedRememberedOnKeepsAcceptedOffEvenIfAnUnrelatedWriteFlushesItsTentativeFields() {
+        val disk = MemoryDiskPreferences()
+        val activity = PeerAudioPreferences(disk)
+        val service = PeerAudioPreferences(disk)
+        activity.writeRouteChoice("phone", AudioRoute.SEND, false, AudioSource.MICROPHONE)
+        disk.flushApplies()
+        val revision = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        val barrier = CommitBarrier()
+        disk.afterCommitMemory = barrier
+        disk.failNextCommit = true
+        withWorker({ service.commitRouteChoice("phone", AudioRoute.SEND, true, revision, AudioSource.PLAYBACK) { true } }) { writer ->
+            barrier.awaitEntered()
+            try {
+                withWorker({
+                    activity.writePlaybackBoost("phone", 170)
+                    val current = activity.read("phone")
+                    assertFalse(current.send)
+                    assertEquals(AudioSource.MICROPHONE, current.source)
+                    assertTrue(activity.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+                    disk.flushApplies()
+                    assertEquals(true, disk.diskSnapshot()["phone.send"])
+                }) { reader ->
+                    reader.get(2, TimeUnit.SECONDS)
+                }
+            } finally {
+                barrier.release()
+            }
+            assertNull(writer.get(5, TimeUnit.SECONDS))
+        }
+        // Read the disk directly after return, before any queued apply is drained.
+        for (store in listOf(activity, PeerAudioPreferences(disk.reopenFromDisk()))) {
+            assertFalse(store.read("phone").send)
+            assertTrue(store.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+            assertEquals(AudioSource.MICROPHONE, store.read("phone").source)
+            assertEquals(170, store.readPlaybackBoost("phone"))
+        }
+    }
+
+    @Test
+    fun aLocalChoiceSupersedesThePeerDuringDiskIoAndKeepsItsRevision() {
+        val disk = MemoryDiskPreferences()
+        val activity = PeerAudioPreferences(disk)
+        val service = PeerAudioPreferences(disk)
+        activity.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.MICROPHONE)
+        disk.flushApplies()
+        val revision = service.routeChoiceRevision("phone", AudioRoute.SEND)
+        val barrier = CommitBarrier()
+        disk.afterCommitMemory = barrier
+        withWorker({ service.commitRouteChoice("phone", AudioRoute.SEND, false, revision) { true } }) { writer ->
+            barrier.awaitEntered()
+            val localRevision = try {
+                withWorker({
+                    activity.writeRouteChoice("phone", AudioRoute.RECEIVE, false)
+                    activity.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.PLAYBACK)
+                    activity.routeChoiceRevision("phone", AudioRoute.SEND)
+                }) { newer -> newer.get(2, TimeUnit.SECONDS) }
+            } finally {
+                barrier.release()
+            }
+            assertNull(writer.get(5, TimeUnit.SECONDS))
+            assertTrue(localRevision === activity.routeChoiceRevision("phone", AudioRoute.SEND))
+        }
+        val reopened = PeerAudioPreferences(disk.reopenFromDisk())
+        assertTrue(reopened.read("phone").send)
+        assertFalse(reopened.isRouteExplicitlyOff("phone", AudioRoute.SEND))
+        assertEquals(AudioSource.PLAYBACK, reopened.read("phone").source)
+        assertFalse(reopened.read("phone").receive)
+        assertTrue(reopened.isRouteExplicitlyOff("phone", AudioRoute.RECEIVE))
+    }
+
+    @Test
+    fun doubleDiskFailureReportsUnconfirmedAndRetainsTheAcceptedOffInMemory() {
+        val disk = MemoryDiskPreferences()
+        val saved = PeerAudioPreferences(disk)
+        saved.writeRouteChoice("phone", AudioRoute.SEND, false)
+        disk.flushApplies()
+        disk.commitsToFail = 2
+        val revision = saved.routeChoiceRevision("phone", AudioRoute.SEND)
+        val result = saved.commitRouteChoice("phone", AudioRoute.SEND, true, revision) { true }
+        assertTrue(result === UnconfirmedRouteChoice)
+        assertEquals(2, disk.commitCalls.get())
+        assertFalse(saved.read("phone").send)
+        assertTrue(saved.isRouteExplicitlyOff("phone", AudioRoute.SEND))
     }
 
     @Test
@@ -265,7 +416,8 @@ class VersionedAudioPreferencesTest {
         val tablet = AudioPreferences(protection = register(60, 8, 1))
         assertTrue(persist(saved, "phone", phone))
         assertTrue(persist(saved, "tablet", tablet))
-        saved.writeRoutes("phone", PeerAudioSettings(source = AudioSource.MICROPHONE, send = true, receive = false))
+        saved.writeRouteChoice("phone", AudioRoute.SEND, true, AudioSource.MICROPHONE)
+        saved.writeRouteChoice("phone", AudioRoute.RECEIVE, false)
         saved.writePlaybackBoost("phone", 180)
         saved.writePlaybackBoost("tablet", 130)
         disk.flushApplies()
@@ -633,12 +785,12 @@ class VersionedAudioPreferencesTest {
         }
     }
 
-    private fun <T> withWorker(work: () -> T, block: (FutureTask<T>) -> Unit) {
+    private fun <T, R> withWorker(work: () -> T, block: (FutureTask<T>) -> R): R {
         val task = FutureTask<T> { work() }
         val thread = Thread(task, "preference-storage-witness").apply { isDaemon = true }
         thread.start()
         try {
-            block(task)
+            return block(task)
         } finally {
             thread.join(5_000)
             if (thread.isAlive) {
@@ -670,6 +822,7 @@ class VersionedAudioPreferencesTest {
         private val queued = mutableListOf<Pair<Long, Map<String, Any>>>()
         val commitCalls = AtomicInteger()
         @Volatile var failNextCommit = false
+        @Volatile var commitsToFail = 0
         @Volatile var failNextRead = false
         @Volatile var beforeCommitMemory: CommitBarrier? = null
         @Volatile var afterCommitMemory: CommitBarrier? = null
@@ -732,8 +885,9 @@ class VersionedAudioPreferencesTest {
                 val (version, values) = commitToMemory()
                 after?.block()
                 return synchronized(lock) {
-                    if (failNextCommit) {
+                    if (failNextCommit || commitsToFail > 0) {
                         failNextCommit = false
+                        if (commitsToFail > 0) commitsToFail--
                         false
                     } else {
                         if (version > diskGeneration) {

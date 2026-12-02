@@ -9,7 +9,7 @@ import org.junit.Test
 class PeerRouteFeedbackTest {
     private val route = AudioRoute.SEND
     private val feedback = PeerRouteFeedback()
-    private val submitted = mutableListOf<Boolean>()
+    private val submitted = mutableListOf<AudioRouteIntent>()
 
     private fun submit(accepted: Boolean = true) = feedback.submit(route) {
         submitted += it
@@ -17,26 +17,26 @@ class PeerRouteFeedbackTest {
     }
 
     @Test fun localChangeSubmitsBeforeTheFirstStatusPoll() {
-        feedback.queue(route, false, 1, 0) {
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 1, 0) {
             submitted += it
             true
         }
-        assertEquals(listOf(false), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF), submitted)
         assertTrue(feedback.hasPending)
         submit()
-        assertEquals(listOf(false), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF), submitted)
         assertEquals(PeerRouteFeedback.Update(route, 1, null), feedback.observe(route, APPLIED, 1))
         assertFalse(feedback.hasPending)
     }
 
     @Test fun immediateSubmissionFailureKeepsTheChangeQueuedForRetry() {
-        feedback.queue(route, false, 1, 0) {
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 1, 0) {
             submitted += it
             false
         }
         assertNull(feedback.observe(route, APPLIED, 1))
         submit()
-        assertEquals(listOf(false, false), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF, AudioRouteIntent.REMEMBER_OFF), submitted)
         assertEquals(PeerRouteFeedback.Update(route, 1, null), feedback.observe(route, APPLIED, 2))
     }
 
@@ -75,46 +75,46 @@ class PeerRouteFeedbackTest {
 
     @Test fun disconnectedSubmissionRetriesWithoutAnImplicitCaptureRequest() {
         submit()
-        assertEquals(emptyList<Boolean>(), submitted)
-        feedback.queue(route, false, 1, 0)
+        assertEquals(emptyList<AudioRouteIntent>(), submitted)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 1, 0)
         submit(accepted = false)
         feedback.replaceSession()
         assertNull(feedback.observe(route, APPLIED, 1))
         submit()
         submit()
-        assertEquals(listOf(false, false), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF, AudioRouteIntent.REMEMBER_OFF), submitted)
         assertEquals(PeerRouteFeedback.Update(route, 1, null), feedback.observe(route, APPLIED, 2))
         assertFalse(feedback.hasPending)
     }
 
     @Test fun anUnansweredChangeCanFollowANewEpochButADeclineIsFinal() {
-        feedback.queue(route, true, 2, 0)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 2, 0)
         submit()
         assertNull(feedback.observe(route, PENDING, 1))
         submit()
-        assertEquals(listOf(true), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON), submitted)
         assertNull(feedback.observe(route, DISCONNECTED, 2))
         submit()
-        assertEquals(listOf(true, true), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON, AudioRouteIntent.REMEMBER_ON), submitted)
         assertEquals(2L, feedback.observe(route, REJECTED, 3)?.ticket)
         feedback.replaceSession()
         assertFalse(feedback.mayAdvertise(route, true))
         submit()
-        assertEquals(listOf(true, true), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON, AudioRouteIntent.REMEMBER_ON), submitted)
     }
 
     @Test fun aNewLocalChoiceCannotBeAcknowledgedByTheOldChoice() {
-        feedback.queue(route, true, 3, 0)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 3, 0)
         submit()
-        feedback.queue(route, false, 4, 1)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 4, 1)
         assertNull(feedback.observe(route, APPLIED, 2))
         submit()
-        assertEquals(listOf(true, false), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON, AudioRouteIntent.REMEMBER_OFF), submitted)
         assertEquals(4L, feedback.observe(route, APPLIED, 3)?.ticket)
     }
 
     @Test fun aSubmittedReplayWaitsForItsNativeConsentDeadline() {
-        feedback.queue(route, false, 8, 0)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 8, 0)
         submit()
         assertNull(feedback.observe(route, DISCONNECTED, 59_000))
         submit()
@@ -123,29 +123,71 @@ class PeerRouteFeedbackTest {
         assertEquals(PeerRouteFeedback.Update(route, 8, null), feedback.observe(route, APPLIED, 62_000))
     }
 
-    @Test fun expirySupersessionAndExplicitDisconnectDoNotReplay() {
-        feedback.queue(route, true, 5, 0)
+    @Test fun liveChangesDoNotReplaceDurableRequestsAndExplicitDisconnectClearsThem() {
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 5, 0)
         feedback.replaceSession()
         assertTrue(feedback.observe(route, DISCONNECTED, 60_000)?.message?.isNotBlank() == true)
         submit()
-        feedback.queue(route, true, 6, 60_000)
-        feedback.discardSuperseded(route, locallyEnabled = false)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 6, 60_000)
+        assertFalse(feedback.mayAdvertise(route, false))
+        assertFalse(feedback.mayAdvertise(route, true))
         submit()
-        feedback.queue(route, false, 7, 60_000)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 7, 60_000)
         feedback.reset()
         submit()
         assertFalse(feedback.hasPending)
-        assertEquals(emptyList<Boolean>(), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON), submitted)
     }
 
     @Test fun anIdleReplacementDoesNotReplayAnAmbiguousTerminalResult() {
-        feedback.queue(route, true, 9, 0)
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 9, 0)
         submit()
         assertEquals("The audio change could not be confirmed.", feedback.observe(route, IDLE, 1)?.message)
         feedback.replaceSession()
         submit()
-        assertEquals(listOf(true), submitted)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON), submitted)
         assertFalse(feedback.hasPending)
+    }
+
+    @Test fun aLiveStopFollowsTheDurableOnWithoutReplacingIt() {
+        val send: (AudioRouteIntent) -> Boolean = { submitted += it; true }
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 10, 0, send)
+        feedback.advertise(route, false, send)
+        feedback.advertise(route, false, send)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON), submitted)
+        assertTrue(feedback.hasPending)
+        assertEquals(PeerRouteFeedback.Update(route, 10, null), feedback.observe(route, APPLIED, 1))
+        assertFalse(feedback.hasPending)
+        assertTrue(feedback.hasWork)
+        feedback.submitLive(route, send)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON, AudioRouteIntent.STOP_LIVE), submitted)
+        assertFalse(feedback.hasWork)
+    }
+
+    @Test fun deferredLiveChangeCoalescesWithoutHoldingTheUserPendingIndicator() {
+        val send: (AudioRouteIntent) -> Boolean = { submitted += it; true }
+        feedback.queue(route, AudioRouteIntent.REMEMBER_OFF, 11, 0, send)
+        feedback.advertise(route, true, send)
+        feedback.advertise(route, false, send)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF), submitted)
+        feedback.observe(route, APPLIED, 1)
+        feedback.submitLive(route, send)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_OFF), submitted)
+        assertFalse(feedback.hasWork)
+    }
+
+    @Test fun deferredLiveStopRetriesAfterRejectionWithoutAUserPendingStatus() {
+        val send: (AudioRouteIntent) -> Boolean = { submitted += it; true }
+        feedback.queue(route, AudioRouteIntent.REMEMBER_ON, 12, 0, send)
+        feedback.advertise(route, false, send)
+        assertEquals(12L, feedback.observe(route, REJECTED, 1)?.ticket)
+        feedback.submitLive(route) { false }
+        assertFalse(feedback.hasPending)
+        assertTrue(feedback.hasWork)
+        feedback.replaceSession()
+        feedback.submitLive(route, send)
+        assertEquals(listOf(AudioRouteIntent.REMEMBER_ON, AudioRouteIntent.STOP_LIVE), submitted)
+        assertFalse(feedback.hasWork)
     }
 
     private companion object {

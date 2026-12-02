@@ -24,10 +24,10 @@ class PeerAudioPreferencesTest {
     fun routeAcknowledgementsLeaveEachPeersBoostIntact() {
         val store = MemoryPreferences()
         val saved = PeerAudioPreferences(store)
-        val oldRoutes = saved.read("speaker")
         saved.writePlaybackBoost("speaker", 160)
         saved.writePlaybackBoost("phone", 120)
-        saved.writeRoutes("speaker", oldRoutes.copy(receive = false, source = AudioSource.MICROPHONE))
+        saved.writeCaptureSource("speaker", AudioSource.MICROPHONE)
+        saved.writeRouteChoice("speaker", AudioRoute.RECEIVE, false)
 
         val reopened = PeerAudioPreferences(store)
         assertEquals(160, reopened.read("speaker").playbackBoost)
@@ -44,7 +44,7 @@ class PeerAudioPreferencesTest {
         val opus = lc3.copy(codec = SendCodec.OPUS, opusSignal = OpusSignal.VOICE)
             .withSelectedOptions(SendCodecOptions(64, SendChannels.MONO))
         saved.writeSendCodec("speaker", opus)
-        saved.writeRoutes("speaker", PeerAudioSettings(send = true))
+        saved.writeRouteChoice("speaker", AudioRoute.SEND, true)
         val reopened = PeerAudioPreferences(store)
         assertEquals(opus, reopened.read("speaker").sendCodec)
         assertEquals(lc3.selectedOptions, reopened.readSendCodec("speaker").copy(codec = SendCodec.LC3).selectedOptions)
@@ -98,6 +98,8 @@ class PeerAudioPreferencesTest {
         val saved = PeerAudioPreferences(MemoryPreferences())
         saved.writePlaybackBoost("speaker", 200)
         saved.writePlaybackBoost("phone", 130)
+        saved.writeRouteChoice("speaker", AudioRoute.RECEIVE, false)
+        saved.writeRouteChoice("phone", AudioRoute.SEND, false)
         val retirement = checkNotNull(saved.beginAudioPreferenceRetirement("speaker"))
         assertTrue(saved.persistAudioPreferenceRetirement(retirement))
         assertTrue(saved.claimAudioPreferenceRetirement(retirement))
@@ -106,6 +108,8 @@ class PeerAudioPreferencesTest {
         assertTrue(saved.completeAudioPreferenceRetirement(retirement))
 
         assertEquals(PeerAudioSettings(), saved.read("speaker"))
+        assertFalse(saved.isRouteExplicitlyOff("speaker", AudioRoute.RECEIVE))
+        assertTrue(saved.isRouteExplicitlyOff("phone", AudioRoute.SEND))
         assertEquals(130, saved.readPlaybackBoost("phone"))
     }
 

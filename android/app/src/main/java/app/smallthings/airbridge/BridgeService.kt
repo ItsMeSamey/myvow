@@ -524,16 +524,22 @@ class BridgeService : Service() {
             return
         }
 
-        val needsProjection = request.plan.source == AudioSource.PLAYBACK && request.projectionGrant == null &&
+        val deviceId = request.desired.device.id
+        // A committed Remember off also applies to an already-queued reconnect plan.
+        val requestedPlan = request.plan.copy(
+            source = request.plan.source.takeUnless { peerAudio.isRouteExplicitlyOff(deviceId, AudioRoute.SEND) },
+            receive = request.plan.receive && !peerAudio.isRouteExplicitlyOff(deviceId, AudioRoute.RECEIVE),
+        )
+        val needsProjection = requestedPlan.source == AudioSource.PLAYBACK && request.projectionGrant == null &&
             foregroundType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION == 0
-        val captureAvailable = request.plan.source == null ||
+        val captureAvailable = requestedPlan.source == null ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         var preparationWarning = when {
             needsProjection -> PLAYBACK_PERMISSION_REMINDER
             !captureAvailable -> "Allow microphone access in Settings to restore sending."
             else -> null
         }
-        var plan = if (preparationWarning != null) request.plan.copy(source = null) else request.plan
+        var plan = if (preparationWarning != null) requestedPlan.copy(source = null) else requestedPlan
         updateLinkWakeLock(true)
         activeLink = request.desired
         sendRoutePending = false
@@ -678,7 +684,7 @@ class BridgeService : Service() {
                 if (request.plan.receive) setActiveClientError(ClientErrorSource.RECEIVE, receiveError)
                 val sendWarning = sendError ?: preparationWarning
                 if (sendWarning != null) setActiveClientError(ClientErrorSource.SEND, sendWarning)
-                publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, appliedLatencyRoutes = routes, playbackOpening = opening))
+                publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, appliedLatencyRoutes = routes, playbackOpening = opening, routeSession = Any()))
             }
             pollStats()
             pollAudioRoutes()
@@ -702,24 +708,40 @@ class BridgeService : Service() {
         val errorSource = if (change is RouteChange.Send) ClientErrorSource.SEND else ClientErrorSource.RECEIVE
         val selected = state.controlsPlan ?: plan
         val desired = selected.withRoute(change)
+        val consentRevision = (change as? RouteChange.Send)?.consentRevision
+        fun consentIsCurrent() = consentRevision == null ||
+            peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === consentRevision
+        if (!consentIsCurrent()) return
         val next = if (remote?.route == AudioRoute.SEND) state.copy(remoteSendRequest = null) else state
         // A peer asking for Receive during local startup still needs the actual
         // output result; the selected switch alone cannot confirm playback.
         val awaitRemote = state.playbackOpening && change is RouteChange.Receive && change.enabled && remote != null
-        if (desired == selected && !awaitRemote) {
+        if (remote != null) {
+            if (remote.handle != handle || remote.owner !== owner) return
+            if (!remoteChoiceIsCurrent(remote, owner)) {
+                worker.post { finishRouteRequest(remote, false) }
+                if (next != state) publish(next)
+                return
+            }
+        }
+        val sameRoute = desired == selected && !awaitRemote
+        if (sameRoute && !change.intent.isRemembered) {
             if (remote != null) {
-                val preserveSend = owner.restoredCapturePending && change is RouteChange.Send && change.source == null
                 worker.post {
-                    if (!isCurrentSession(handle) || !isCurrentRouteRequest(remote)) return@post
-                    finishRouteRequest(remote, true)
-                    if (!preserveSend) main.post { if (isCurrentSession(handle)) retainAppliedRoute(owner, change) }
+                    val applied = canApplyRemoteRoute(remote)
+                    finishRouteRequest(remote, applied)
+                    if (applied) main.post {
+                        if (BridgeRuntime.desiredLink === owner && remoteChoiceIsCurrent(remote, owner) &&
+                            (!change.intent.enabled || (isCurrentSession(handle) && activeLink === owner))
+                        ) retainLiveRoute(owner, change)
+                    }
                 }
                 if (next != state) publish(next)
             }
             return
         }
         val stoppingSend = change is RouteChange.Send && change.source == null
-        if (!stoppingSend) {
+        if (!stoppingSend && !sameRoute) {
             try {
                 if (change is RouteChange.Send) {
                     // A grant returned for a stopped route cannot replace a different live input.
@@ -729,7 +751,7 @@ class BridgeService : Service() {
                 val types = foregroundType or foregroundTypes(desired)
                 setForeground(peerDetail(state.phase, plan), types)
             } catch (_: RuntimeException) {
-                if (remote != null) worker.post { if (active) finishRouteRequest(remote, false) }
+                if (remote != null) worker.post { finishRouteRequest(remote, false) }
                 setActiveClientError(errorSource, "Android could not enable this audio route.")
                 publish(next)
                 return
@@ -737,7 +759,7 @@ class BridgeService : Service() {
         }
         val peerRoute = if (change is RouteChange.Send) AudioRoute.RECEIVE else AudioRoute.SEND
         val before = selected.localRouteForPeer(peerRoute)
-        val ticket = if (remote == null && before != desired.localRouteForPeer(peerRoute)) {
+        val ticket = if (remote == null && change.intent.isRemembered) {
             (++nextPeerRouteTicket).also {
                 peerRouteTickets[peerRoute] = it
                 setActiveClientError(peerRoute.peerErrorSource, null)
@@ -746,42 +768,75 @@ class BridgeService : Service() {
         if (change is RouteChange.Send) sendRoutePending = true
         // A stopped source must also stay stopped if the session ends before the worker replies.
         val retainedLocalChoice = remote == null && (change is RouteChange.Receive || stoppingSend)
-        if (retainedLocalChoice) retainAppliedRoute(owner, change)
+        if (retainedLocalChoice) retainLocalRoute(owner, change)
         publish(next.copy(pendingRoutePlan = desired))
         worker.post {
             if (!isCurrentSession(handle)) return@post
             try {
-                val currentRequest = remote == null || isCurrentRouteRequest(remote)
-                val error = if (currentRequest) applyRoute(change, remote, ticket) else "The audio request has ended."
-                val applied = checkNotNull(workerPlan)
-                val routes = workerLatencyRoutes
-                val opening = workerOpeningPlayback != null
-                val deferred = currentRequest && error == null && opening && change is RouteChange.Receive && change.enabled
+                if (workerLink !== owner || BridgeRuntime.desiredLink !== owner) return@post
+                val currentRequest = consentIsCurrent() && (remote == null || canApplyRemoteRoute(remote))
+                var error = when {
+                    !currentRequest -> "The audio request has ended."
+                    sameRoute -> null
+                    else -> applyRoute(change, remote, ticket)
+                }
+                if (remote == null && error == null && !consentIsCurrent()) {
+                    if (change.intent.enabled && !sameRoute) stopUnconfirmedRoute(AudioRoute.SEND)
+                    error = "The audio request has ended."
+                }
+                val deferred = currentRequest && error == null && workerOpeningPlayback != null &&
+                    change is RouteChange.Receive && change.enabled
+                var acceptedRevision: Any? = null
                 if (remote != null) {
-                    if (!deferred) finishRouteRequest(remote, error == null)
-                } else if (!deferred && before != applied.localRouteForPeer(peerRoute)) {
-                    val enabled = applied.localRouteForPeer(peerRoute)
+                    if (!deferred) {
+                        val stored = if (error == null) retainRemoteChoice(remote, change) else null
+                        acceptedRevision = stored.takeUnless { it === UnconfirmedRouteChoice }
+                        if (error == null && acceptedRevision == null) {
+                            if (change.intent.enabled && !sameRoute) stopUnconfirmedRoute(remote.route)
+                            error = "Could not save or confirm the peer audio change."
+                        }
+                        if (stored !== UnconfirmedRouteChoice) finishRouteRequest(remote, error == null)
+                    }
+                } else if (!deferred && error == null) {
+                    val enabled = checkNotNull(workerPlan).localRouteForPeer(peerRoute)
                     if (ticket != null) {
-                        routeFeedback.queue(peerRoute, enabled, ticket, SystemClock.elapsedRealtime()) { value ->
+                        routeFeedback.queue(peerRoute, change.intent, ticket, SystemClock.elapsedRealtime()) { value ->
                             hasConnected && transportLostAt == null && sendPeerRoute(peerRoute, value)
                         }
-                    } else if (hasConnected && transportLostAt == null) {
+                    } else if (before != enabled) {
                         advertisePeerRoute(peerRoute, enabled)
                     }
                 }
+                val applied = checkNotNull(workerPlan)
+                val routes = workerLatencyRoutes
+                val opening = workerOpeningPlayback != null
+                val result = error
+                val remoteRevision = acceptedRevision ?: remote?.revision
                 val peerRoutePending = routeFeedback.hasPending
                 reportedPeerRoutePending = peerRoutePending
                 main.post {
-                    // A soft timeout can tear down the socket while this successful completion is queued.
-                    if (error == null && !deferred && !retainedLocalChoice) retainAppliedRoute(owner, change)
-                    if (!isCurrentSession(handle)) return@post
+                    if (remote != null && !deferred && currentRequest &&
+                        (result == null || !change.intent.enabled) && BridgeRuntime.desiredLink === owner &&
+                        (!change.intent.enabled || (isCurrentSession(handle) && activeLink === owner)) &&
+                        peerAudio.routeChoiceRevision(owner.device.id, remote.route) === remoteRevision
+                    ) {
+                        // A committed stop also fences a same-selection recovery already queued on main.
+                        retainLiveRoute(owner, change)
+                        if (result == null && change.intent.isRemembered && change is RouteChange.Send) {
+                            connectionSelection.captureReviewed(owner)
+                        }
+                    }
+                    if (!isCurrentSession(handle) || activeLink !== owner || BridgeRuntime.desiredLink !== owner) return@post
+                    if (remote == null && result == null && !deferred && !retainedLocalChoice && consentIsCurrent()) {
+                        retainLocalRoute(owner, change)
+                    }
                     if (change is RouteChange.Send) sendRoutePending = false
                     val current = BridgeRuntime.snapshot
                     updatePeerNotification(current.phase, applied, refreshType = true, playbackOpening = opening)
                     val waiting = current.phase == Phase.CONNECTED && applied.receive &&
                         current.stats?.receivedPackets == 0L
-                    if (currentRequest && (error != null || remote == null || activeLink?.transportStable == true)) {
-                        setActiveClientError(errorSource, error)
+                    if (currentRequest && (result != null || remote == null || activeLink?.transportStable == true)) {
+                        setActiveClientError(errorSource, result)
                     }
                     publish(current.copy(
                         plan = applied, appliedLatencyRoutes = routes, pendingRoutePlan = null, waitingForAudio = waiting,
@@ -796,20 +851,66 @@ class BridgeService : Service() {
         }
     }
 
-    private fun retainAppliedRoute(link: DesiredLink, change: RouteChange) {
+    private fun retainLiveRoute(link: DesiredLink, change: RouteChange) {
+        if (!destroyed && link === BridgeRuntime.desiredLink) link.plan = link.plan.withRoute(change)
+    }
+
+    private fun retainLocalRoute(link: DesiredLink, change: RouteChange) {
         if (destroyed || link !== BridgeRuntime.desiredLink) return
-        if (change is RouteChange.Send && link.restoredCapturePending) connectionSelection.captureReviewed(link)
-        link.plan = link.plan.withRoute(change)
+        retainLiveRoute(link, change)
         val deviceId = link.device.id
-        val preference = peerAudio.read(deviceId)
-        val next = when (change) {
-            is RouteChange.Send -> preference.copy(
-                source = change.source ?: change.preferredSourceWhenOff ?: preference.source,
-                send = change.source != null,
-            )
-            is RouteChange.Receive -> preference.copy(receive = change.enabled)
+        when (change) {
+            is RouteChange.Send -> {
+                if (change.intent.isRemembered) {
+                    peerAudio.writeRouteChoice(deviceId, AudioRoute.SEND, change.intent.enabled, change.source)
+                    connectionSelection.captureReviewed(link)
+                } else if (change.rememberSource && change.source != null) {
+                    peerAudio.writeCaptureSource(deviceId, change.source)
+                }
+            }
+            is RouteChange.Receive -> if (change.intent.isRemembered) {
+                peerAudio.writeRouteChoice(deviceId, AudioRoute.RECEIVE, change.enabled)
+            }
         }
-        if (next != preference) peerAudio.writeRoutes(deviceId, next)
+    }
+
+    // This runs on the route worker. Storage repeats the ownership check at
+    // the serialized preference write, using the original per-direction revision.
+    private fun canApplyRemoteRoute(request: AudioRouteRequest): Boolean {
+        val owner = request.owner ?: return false
+        if (workerLink !== owner || BridgeRuntime.desiredLink !== owner ||
+            !isCurrentSession(request.handle) || !isCurrentRouteRequest(request)) return false
+        return remoteChoiceIsCurrent(request, owner)
+    }
+
+    private fun remoteChoiceIsCurrent(request: AudioRouteRequest, owner: DesiredLink): Boolean {
+        val device = owner.device.id
+        return request.permitsChoice(
+            peerAudio.routeChoiceRevision(device, request.route),
+            request.intent == AudioRouteIntent.START_LIVE && peerAudio.isRouteExplicitlyOff(device, request.route),
+        )
+    }
+
+    private fun retainRemoteChoice(request: AudioRouteRequest, change: RouteChange): Any? {
+        if (!request.intent.isRemembered) return request.revision?.takeIf { canApplyRemoteRoute(request) }
+        val owner = request.owner ?: return null
+        val revision = request.revision ?: return null
+        return try {
+            peerAudio.commitRouteChoice(
+                owner.device.id, request.route, request.enabled, revision,
+                (change as? RouteChange.Send)?.source,
+            ) { workerLink === owner && BridgeRuntime.desiredLink === owner &&
+                isCurrentSession(request.handle) && isCurrentRouteRequest(request) }
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun stopUnconfirmedRoute(route: AudioRoute) {
+        when (route) {
+            AudioRoute.SEND -> applyRoute(RouteChange.Send(null))
+            AudioRoute.RECEIVE -> applyRoute(RouteChange.Receive(false))
+        }
     }
 
     private fun applySendCodec(handle: Long, deviceId: String) {
@@ -1273,14 +1374,17 @@ class BridgeService : Service() {
     private fun SessionPlan.localRouteForPeer(route: AudioRoute) =
         if (route == AudioRoute.SEND) receive else source != null
 
-    private fun advertisePeerRoute(route: AudioRoute, enabled: Boolean) {
-        routeFeedback.discardSuperseded(route, enabled)
-        if (routeFeedback.mayAdvertise(route, enabled)) sendPeerRoute(route, enabled)
+    private fun advertisePeerRoute(
+        route: AudioRoute,
+        enabled: Boolean,
+        available: Boolean = hasConnected && transportLostAt == null,
+    ) {
+        routeFeedback.advertise(route, enabled) { intent -> available && sendPeerRoute(route, intent) }
     }
 
-    private fun sendPeerRoute(route: AudioRoute, enabled: Boolean): Boolean {
+    private fun sendPeerRoute(route: AudioRoute, intent: AudioRouteIntent): Boolean {
         try {
-            NativeBridge.requestAudioRoute(nativeHandle, route.wire, enabled)
+            NativeBridge.requestAudioRoute(nativeHandle, route.wire, intent.wire)
             return true
         } catch (_: Exception) {
             // A recovered sender republishes its effective route when the transport comes back.
@@ -1300,7 +1404,7 @@ class BridgeService : Service() {
     }
 
     private fun isCurrentRouteRequest(request: AudioRouteRequest): Boolean = try {
-        NativeBridge.isAudioRouteRequestCurrent(nativeHandle, request.id)
+        isCurrentSession(request.handle) && NativeBridge.isAudioRouteRequestCurrent(request.handle, request.id)
     } catch (_: Exception) {
         false
     } catch (_: LinkageError) {
@@ -1308,8 +1412,9 @@ class BridgeService : Service() {
     }
 
     private fun finishRouteRequest(request: AudioRouteRequest, applied: Boolean) {
+        if (!isCurrentSession(request.handle) || workerLink !== request.owner) return
         try {
-            NativeBridge.completeAudioRouteRequest(nativeHandle, request.id, applied)
+            NativeBridge.completeAudioRouteRequest(request.handle, request.id, applied)
         } catch (_: Exception) {
             // A superseded request or closed transport no longer needs a response.
         } catch (_: LinkageError) {
@@ -1321,7 +1426,7 @@ class BridgeService : Service() {
         val state = BridgeRuntime.snapshot
         if (!active || state.remoteSendRequest !== request) return
         publish(state.copy(remoteSendRequest = null))
-        worker.post { if (active) finishRouteRequest(request, false) }
+        worker.post { finishRouteRequest(request, false) }
     }
 
     private val routePoll = Runnable { pollAudioRoutes() }
@@ -1338,7 +1443,11 @@ class BridgeService : Service() {
                 if (index + 2 >= raw.size) return@mapNotNull null
                 val route = AudioRoute.entries.firstOrNull { it.wire.toLong() == raw[index + 1] }
                     ?: return@mapNotNull null
-                val request = AudioRouteRequest(raw[index], route, raw[index + 2] != 0L)
+                val intent = AudioRouteIntent.fromWire(raw[index + 2]) ?: return@mapNotNull null
+                val link = owner ?: return@mapNotNull null
+                val id = raw[index]
+                if (id == 0L) return@mapNotNull null
+                val request = AudioRouteRequest(id, route, intent, handle, link, peerAudio.routeChoiceRevision(link.device.id, route))
                 if (route == AudioRoute.SEND) {
                     workerSendRequest.record(request)
                     return@mapNotNull null
@@ -1357,7 +1466,7 @@ class BridgeService : Service() {
             if (requests.isNotEmpty() || sendChanged || feedback.isNotEmpty() || changed) {
                 main.post {
                     if (owner != null) applyPeerRouteFeedback(owner, feedback)
-                    if (!isCurrentSession(handle)) return@post
+                    if (!isCurrentSession(handle) || activeLink !== owner || BridgeRuntime.desiredLink !== owner) return@post
                     val state = BridgeRuntime.snapshot
                     val expired = state.remoteSendRequest != null && state.remoteSendRequest !== currentSend
                     if (expired) publish(state.copy(remoteSendRequest = null))
@@ -1401,13 +1510,15 @@ class BridgeService : Service() {
     }
 
     private fun pollPeerRouteFeedback(submit: Boolean): List<PeerRouteFeedback.Update> {
-        if (!routeFeedback.hasPending) return emptyList()
+        if (!routeFeedback.hasWork) return emptyList()
         val now = SystemClock.elapsedRealtime()
         return AudioRoute.entries.mapNotNull { route ->
-            workerPlan?.let { routeFeedback.discardSuperseded(route, it.localRouteForPeer(route)) }
             val status = NativeBridge.audioRouteStatus(nativeHandle, route.wire)
             val update = routeFeedback.observe(route, status, now)
-            if (submit) routeFeedback.submit(route) { enabled -> sendPeerRoute(route, enabled) }
+            if (submit) {
+                routeFeedback.submit(route) { intent -> sendPeerRoute(route, intent) }
+                routeFeedback.submitLive(route) { intent -> sendPeerRoute(route, intent) }
+            }
             update
         }
     }
@@ -1418,17 +1529,25 @@ class BridgeService : Service() {
         if (!active || state.phase != Phase.CONNECTED || state.routePending) return
         val receive = queuedRemoteRoutes.remove(AudioRoute.RECEIVE)
         if (receive != null) {
-            changeRoute(RouteChange.Receive(receive.enabled), receive)
+            changeRoute(RouteChange.Receive(receive.enabled, receive.intent), receive)
             if (BridgeRuntime.snapshot.routePending) return
         }
         val send = queuedRemoteRoutes.remove(AudioRoute.SEND)
             ?: state.remoteSendRequest?.takeIf { plan.source != null }
             ?: return
+        val owner = activeLink
+        if (owner == null || send.owner !== owner || send.handle != nativeHandle || !remoteChoiceIsCurrent(send, owner)) {
+            worker.post { finishRouteRequest(send, false) }
+            if (BridgeRuntime.snapshot.remoteSendRequest === send) {
+                publish(BridgeRuntime.snapshot.copy(remoteSendRequest = null))
+            }
+            return
+        }
         if (send.enabled && plan.source == null) {
             if (state.remoteSendRequest !== send) publish(BridgeRuntime.snapshot.copy(remoteSendRequest = send))
             return
         }
-        changeRoute(RouteChange.Send(plan.source.takeIf { send.enabled }), send)
+        changeRoute(RouteChange.Send(plan.source.takeIf { send.enabled }, intent = send.intent), send)
     }
 
     private fun applyRoute(change: RouteChange, remote: AudioRouteRequest? = null, ticket: Long? = null): String? {
@@ -1482,47 +1601,60 @@ class BridgeService : Service() {
             return
         }
         val request = opening.remote
-        val remote = request?.takeIf(::isCurrentRouteRequest)
-        if (request != null && remote == null) {
+        val remote = request?.takeIf(::canApplyRemoteRoute)
+        if (request != null && remote == null && !isCurrentRouteRequest(request)) {
             // A delivered request may still belong to this session while the peer is briefly absent.
             try {
-                if (NativeBridge.isAudioRouteRequestPending(handle, request.id)) return
+                if (request.handle == handle && NativeBridge.isAudioRouteRequestPending(handle, request.id)) return
             } catch (_: Exception) {
                 return
             }
         }
-        val expired = !opening.local && remote == null
-        if (expired) {
+        if (remote != null && !ready) return
+        val stored = remote?.let { retainRemoteChoice(it, RouteChange.Receive(true, it.intent)) }
+        val remoteRevision = stored.takeUnless { it === UnconfirmedRouteChoice }
+        val confirmedRemote = remoteRevision != null
+        if (request != null && stored !== UnconfirmedRouteChoice) finishRouteRequest(request, confirmedRemote)
+        if (!opening.local && !confirmedRemote) {
+            // The outcome already owns ACK handling. Closing playback must not
+            // implicitly reject a request whose durable outcome is unresolved.
+            if (request != null) workerOpeningPlayback = opening.copy(remote = null)
             if (applyRoute(RouteChange.Receive(false)) != null) return
         } else {
-            if (!ready) return
+            if (!ready) {
+                // A stale remote companion cannot clear an independently requested local open.
+                if (request != null) workerOpeningPlayback = opening.copy(remote = null)
+                return
+            }
             workerOpeningPlayback = null
             workerPlan = checkNotNull(workerPlan).copy(receive = true)
             workerLatencyRoutes = workerLatencyRoutes.playbackChanged()
-            if (remote != null) finishRouteRequest(remote, true)
             if (opening.ticket != null) {
-                routeFeedback.queue(AudioRoute.SEND, true, opening.ticket, SystemClock.elapsedRealtime()) { enabled ->
-                    hasConnected && transportLostAt == null && sendPeerRoute(AudioRoute.SEND, enabled)
+                routeFeedback.queue(AudioRoute.SEND, AudioRouteIntent.REMEMBER_ON, opening.ticket, SystemClock.elapsedRealtime()) { intent ->
+                    hasConnected && transportLostAt == null && sendPeerRoute(AudioRoute.SEND, intent)
                 }
             }
         }
         val applied = checkNotNull(workerPlan)
         val routes = workerLatencyRoutes
         main.post {
-            if (!isCurrentSession(handle) || activeLink !== owner) return@post
+            if (!isCurrentSession(handle) || activeLink !== owner || BridgeRuntime.desiredLink !== owner) return@post
             val current = BridgeRuntime.snapshot
-            if (remote != null && !opening.local && current.controlsPlan?.receive == true) {
-                retainAppliedRoute(owner, RouteChange.Receive(true))
+            if (confirmedRemote && !opening.local && current.controlsPlan?.receive == true &&
+                peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.RECEIVE) === remoteRevision
+            ) {
+                retainLiveRoute(owner, RouteChange.Receive(true))
             }
             updatePeerNotification(current.phase, applied, refreshType = !current.routePending)
-            setActiveClientError(ClientErrorSource.RECEIVE, null)
+            val result = if (remote != null && !confirmedRemote) "Could not save or confirm the peer audio change." else null
+            setActiveClientError(ClientErrorSource.RECEIVE, result)
             publish(current.copy(plan = applied, appliedLatencyRoutes = routes, playbackOpening = false, playbackOpeningVisible = false))
         }
     }
 
     private fun openCapture(source: AudioSource, grant: Intent?, remote: AudioRouteRequest?) {
         check(active)
-        check(remote == null || isCurrentRouteRequest(remote))
+        check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.PLAYBACK && projection == null) {
             val manager = requireNotNull(getSystemService(MediaProjectionManager::class.java))
             val current = requireNotNull(manager.getMediaProjection(Activity.RESULT_OK, requireNotNull(grant)))
@@ -1539,13 +1671,13 @@ class BridgeService : Service() {
             current.registerCallback(callback, worker)
         }
         check(active)
-        check(remote == null || isCurrentRouteRequest(remote))
+        check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.MICROPHONE && startNativeMicrophone()) {
             nativeMicrophone = true
         } else {
             startPlatformCapture(source) {
                 check(active)
-                check(remote == null || isCurrentRouteRequest(remote))
+                check(remote == null || canApplyRemoteRoute(remote))
             }
         }
         if (!active) closeCapture()
@@ -1629,8 +1761,13 @@ class BridgeService : Service() {
         workerPlan = applied
         val routes = workerLatencyRoutes
         val handle = nativeHandle
-        if (hasConnected && transportLostAt == null) advertisePeerRoute(AudioRoute.RECEIVE, false)
+        val owner = workerLink
+        val revision = owner?.let { peerAudio.routeChoiceRevision(it.device.id, AudioRoute.SEND) }
+        advertisePeerRoute(AudioRoute.RECEIVE, false)
         main.post {
+            if (owner != null && BridgeRuntime.desiredLink === owner &&
+                peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === revision
+            ) retainLiveRoute(owner, RouteChange.Send(null))
             if (!isCurrentSession(handle)) return@post
             val state = BridgeRuntime.snapshot
             updatePeerNotification(state.phase, applied, refreshType = !state.routePending, playbackOpening = state.playbackOpening)
@@ -1723,7 +1860,7 @@ class BridgeService : Service() {
             val showReopening = establishedSpeakerWaiting(handle, stats, now)
             if (stats.peer != null) {
                 if ((!hasConnected || transportLostAt != null) && workerPlan?.source != null) {
-                    advertisePeerRoute(AudioRoute.RECEIVE, true)
+                    advertisePeerRoute(AudioRoute.RECEIVE, true, available = true)
                 }
                 hasConnected = true
                 transportLostAt = null
@@ -1963,11 +2100,24 @@ class BridgeService : Service() {
         val routes = workerLatencyRoutes
         val opening = workerOpeningPlayback != null
         val handle = nativeHandle
-        if (hasConnected && transportLostAt == null) {
-            if (playbackFailed && !applied.receive) advertisePeerRoute(AudioRoute.SEND, false)
-            if (microphoneStopped && !sendRoutePending && applied.source == null) advertisePeerRoute(AudioRoute.RECEIVE, false)
+        val owner = workerLink
+        val receiveRevision = owner?.takeIf { playbackFailed }?.let {
+            peerAudio.routeChoiceRevision(it.device.id, AudioRoute.RECEIVE)
         }
+        val sendRevision = owner?.takeIf { microphoneStopped }?.let {
+            peerAudio.routeChoiceRevision(it.device.id, AudioRoute.SEND)
+        }
+        if (playbackFailed && !applied.receive) advertisePeerRoute(AudioRoute.SEND, false)
+        if (microphoneStopped && !sendRoutePending && applied.source == null) advertisePeerRoute(AudioRoute.RECEIVE, false)
         main.post {
+            if (owner != null && BridgeRuntime.desiredLink === owner) {
+                if (playbackFailed && !applied.receive &&
+                    peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.RECEIVE) === receiveRevision
+                ) retainLiveRoute(owner, RouteChange.Receive(false))
+                if (microphoneStopped && applied.source == null &&
+                    peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === sendRevision
+                ) retainLiveRoute(owner, RouteChange.Send(null))
+            }
             if (!isCurrentSession(handle)) return@post
             val current = BridgeRuntime.snapshot
             if (playbackFailed || microphoneStopped) {
