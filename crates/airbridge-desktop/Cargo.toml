@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 
+[features]
+sender-stage-diagnostics = ["airbridge-core/sender-stage-diagnostics"]
+
 [dependencies]
 airbridge-core = { path = "../airbridge-core", features = ["serde", "audio-latency"] }
 crossterm = "0.28"

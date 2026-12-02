@@ -17,6 +17,10 @@ mod rtt_evidence;
 use evidence_time::{Stamp as AgeStamp, Time as EvidenceTime};
 #[cfg(feature = "audio-latency")]
 mod latency;
+#[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+mod sender_stage;
+#[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+pub use sender_stage::{SenderSourceOrder, SenderStageObservation};
 mod lc3;
 mod liveness_queue;
 mod transition_activity;
@@ -439,6 +443,8 @@ struct Shared {
     timing_origin: u64,
     #[cfg(feature = "audio-latency")]
     timing_session: u64,
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    sender_stages: sender_stage::Receipts,
     #[cfg(feature = "audio-latency")]
     latency: latency::Measurement,
     stopped: AtomicBool,
@@ -808,6 +814,8 @@ impl Session {
             timing_origin: monotonic_ns(),
             #[cfg(feature = "audio-latency")]
             timing_session: latency::session_id(),
+            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+            sender_stages: sender_stage::Receipts::default(),
             #[cfg(feature = "audio-latency")]
             latency: latency::Measurement::default(),
             stopped: AtomicBool::new(false),
@@ -1217,6 +1225,13 @@ impl Session {
                     .load()
                     .is_none_or(|previous| mark.can_replace(previous, cutoff))
             {
+                #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                {
+                    let scope=sender_stage::Scope::current(s);
+                    let stage=(scope.epoch==epoch).then(||sender_stage::CaptureStage {scope,staged:s.timing_now()});
+                    s.latency.capture.store_staged(mark,stage);
+                }
+                #[cfg(not(all(feature = "sender-stage-diagnostics", not(target_os = "android"))))]
                 s.latency.capture.store(mark);
             }
         })
@@ -1585,6 +1600,29 @@ impl Session {
             snapshot.observation = None;
         }
         snapshot
+    }
+
+    /// PC-only opt-in witness of the first accepted tagged-primary handoff.
+    /// This observer neither extends nor changes the qualified peer receipt.
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    pub fn sender_stage_snapshot(&self) -> Option<SenderStageObservation> {
+        self.sender_stage_snapshot_before_publish(|| {})
+    }
+
+    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+    fn sender_stage_snapshot_before_publish(&self, before_publish: impl FnOnce()) -> Option<SenderStageObservation> {
+        let s=&self.inner;
+        if s.stopped.load(Ordering::Acquire) || !s.connected.load(Ordering::Acquire) {return None;}
+        let scope=sender_stage::Scope::current(s);
+        let peer=self.latest_peer_presentation_snapshot();
+        let result=s.sender_stages.join(peer,scope,s.timing_now(),s.timing_origin)?;
+        if self.latest_peer_presentation_snapshot()!=peer {return None;}
+        before_publish();
+        let now=s.timing_origin.checked_add(s.timing_now())?;
+        (now<result.expires_at_ns && !s.stopped.load(Ordering::Acquire)
+            && s.connected.load(Ordering::Acquire)
+            && sender_stage::Scope::current(s)==scope
+            && !s.return_path.unconfirmed()).then_some(result)
     }
 
     #[cfg(feature = "audio-latency")]
@@ -2408,6 +2446,8 @@ impl Shared {
 
     #[cfg(feature = "audio-latency")]
     fn timing_now(&self) -> u64 {
+        #[cfg(all(test, feature = "sender-stage-diagnostics", not(target_os = "android")))]
+        if let Some(now)=sender_stage::test_now() {return now;}
         monotonic_ns().saturating_sub(self.timing_origin)
     }
 
@@ -2878,11 +2918,16 @@ fn transmit_with_clock_guarded(
                     // the next capture mark belongs to the following packet.
                     let carried =
                         latency::PendingTag::for_packet(&mut pending_tag, first, frames, epoch);
+                    // Diagnostic contention may omit a local stage receipt,
+                    // never the incumbent capture mark or wire timing tag.
                     if let Some(mark) = s.latency.capture.load() {
                         let cutoff = s.latency.capture_after.load(Ordering::Acquire);
                         if let Some(offset) =
                             mark.packet_offset(start, captured, epoch, cutoff)
                         {
+                            #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                            let captured_stage=s.latency.capture.load_staged()
+                                .filter(|(saved,_)| *saved==mark).and_then(|(_,stage)|stage);
                             let offset = layout.as_ref().map_or(offset, |layout| layout.codec_offset(offset));
                             let upper = s.timing_now();
                             if let Some(timing) = mark.origin.resolve(
@@ -2897,6 +2942,8 @@ fn transmit_with_clock_guarded(
                                     );
                                 }
                                 pending_tag = Some(latency::PendingTag {
+                                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                                    stage: captured_stage.and_then(|stage|sender_stage::EncodeStage::at(stage,sender_stage::Scope::current(s),upper)),
                                     decoded_frame: first
                                         + (offset / CHANNELS + encoder.delay_frames(encoding)) as u64,
                                     timing,
@@ -3086,6 +3133,12 @@ fn transmit_with_clock_guarded(
                 let primary_scope=s.return_scope(generation, input_source);
                 let primary_started = (signal && captured != 0 && continuous && !flushing && primary_scope.cutoff==source)
                     .then(|| evidence_time(clock()));
+                #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                // Conservative bracket of the guarded call, including sealing
+                // and any allowed retry; not an exact UDP syscall timestamp.
+                let handoff_lower = std::cell::Cell::new(None);
+                #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                let handoff_upper = std::cell::Cell::new(None);
                 let mut carries_repair = false;
                 let sent = repair.send(carrier, &encoded[..len], |protected, payload| {
                     carries_repair = protected;
@@ -3110,6 +3163,8 @@ fn transmit_with_clock_guarded(
                             && !s.capture_expired.load(Ordering::Acquire)
                             && s.connected.load(Ordering::Acquire)
                     };
+                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                    if stamp.is_some() {handoff_lower.set(Some(s.timing_now()));}
                     let sent = same_route()
                         && send(
                             peer.addr,
@@ -3117,6 +3172,8 @@ fn transmit_with_clock_guarded(
                             &body[..offset + payload.len()],
                             Some(&allowed),
                         );
+                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                    if sent && stamp.is_some() {handoff_upper.set(Some(s.timing_now()));}
                     if !sent && !same_route() {
                         s.dropped_capture.fetch_add((captured / CHANNELS) as u64, Ordering::Relaxed);
                     }
@@ -3127,6 +3184,15 @@ fn transmit_with_clock_guarded(
                     )
                 });
                 if sent {
+                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                    if stamp.is_some() && matches!(kind, Kind::TaggedLc3 | Kind::AfterSilence) {
+                        if let Some((tag,stage,lower,upper))=tag.and_then(|tag|Some((tag,tag.stage?,handoff_lower.get()?,handoff_upper.get()?))) {
+                            let scope=sender_stage::Scope::current(s);
+                            if !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
+                                s.sender_stages.record(stage,tag.timing(),lower,upper,scope);
+                            }
+                        }
+                    }
                     let sent_at = clock();
                     last_primary = Some(sent_at);
                     let sent_encoding = Some(SentEncoding {
