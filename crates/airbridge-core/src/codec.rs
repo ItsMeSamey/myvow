@@ -155,14 +155,6 @@ pub(crate) struct RateControl {
 }
 
 impl RateControl {
-    // Expire observation authority without changing the selected rate or recovery target.
-    pub(crate) fn expire_feedback_evidence(&mut self) {
-        self.clean = 0;
-        self.stable_rtt_reports = 0;
-        self.last_stable_rtt_ms = None;
-        self.rtt_floor = RttFloor::default();
-    }
-
     /// Reserve up to one eighth for repair while targeting the chosen primary rate.
     /// A congested link keeps its lower budget when the requested ceiling rises.
     pub(crate) fn select_bitrate(&mut self, kbps: u16) {
@@ -3960,29 +3952,6 @@ mod tests {
             assert_eq!(playback.applied_extra, 0);
             assert_eq!(playback.take_lost_packets(), if reordered { 0 } else { 6 });
         }
-    }
-
-    #[test]
-    fn expired_feedback_loses_clean_authority_but_keeps_selected_rate() {
-        let mut control=RateControl::default();
-        control.select_bitrate(160);
-        for tick in 0..7 { control.observe(0,Some((tick*250,8000))); }
-        assert!(control.stable_rtt_reports>=4);
-        let selected=control.rate.bitrate;
-        let target=control.recovery_target;
-        control.expire_feedback_evidence();
-        assert_eq!(control.rate.bitrate,selected);
-        assert_eq!(control.recovery_target,target);
-        assert_eq!(control.primary_kbps,160);
-        assert_eq!(control.clean,0);
-        assert_eq!(control.stable_rtt_reports,0);
-        control.observe(40,Some((10_000,8000)));
-        assert!(control.rate.bitrate<selected,"old clean streak cannot excuse a new isolated miss");
-        let reduced=control.rate.bitrate;
-        for tick in 0..7 { control.observe(0,Some((11_000+tick*250,8000))); }
-        assert_eq!(control.rate.bitrate,reduced);
-        control.observe(0,Some((13_000,8000)));
-        assert!(control.rate.bitrate>reduced);
     }
 
     #[test]

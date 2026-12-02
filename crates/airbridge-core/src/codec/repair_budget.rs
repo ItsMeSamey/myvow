@@ -82,7 +82,7 @@ impl ObservedRate {
         };
         if self
             .report
-            .is_some_and(|r| !now.fresh(r.received_at, MAX_WINDOW))
+            .is_some_and(|r| now.age_since(r.received_at).is_none_or(|age| age > MAX_WINDOW))
         {
             self.pause(now);
         }

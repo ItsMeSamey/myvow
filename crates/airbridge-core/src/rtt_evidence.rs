@@ -1,4 +1,7 @@
 //! Local RTT qualification only: wire parsing, liveness and probe cadence are unchanged.
+//! Admission to feedback retains the existing <=750 ms RTT gate. After admission,
+//! repair's original report (500/750 ms) and capacity (5 s) receipts govern its
+//! allowances; this does not add a second RTT expiry policy to each packet.
 use crate::evidence_time::{Stamp, Time};
 use std::sync::Mutex;
 use std::time::Duration;

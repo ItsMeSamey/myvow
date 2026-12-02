@@ -1792,7 +1792,8 @@ impl Session {
         let now_ms = s.elapsed_micros() / 1000;
         let report =
             |value: &AtomicU64| quality::read_report(now_ms, value.load(Ordering::Relaxed));
-        let peer_error_permille = evidence_time::peer_report(evidence_time::age_now(), s.peer_quality_report.load(Ordering::Relaxed));
+        let peer_report = s.peer_quality_report.load(Ordering::Relaxed);
+        let peer_error_permille = evidence_time::peer_report(evidence_time::age_now(), peer_report);
         let (peer, remote_disconnected, transition_ages, tx_audio_encoding, rx_audio_encoding) = {
             let address = s.peer.lock().unwrap();
             let (peer, remote_disconnected, transition_ages) =
@@ -2473,7 +2474,6 @@ fn transmit_with_clock(
     let mut last_encoding = None;
     let mut repair = codec::repair::AudioRepair::default();
     let mut last_feedback = 0;
-    let mut last_feedback_age: Option<AgeStamp> = None;
     let mut silence = silence_run::Sender::default();
     #[cfg(feature = "audio-latency")]
     let mut pending_tag: Option<latency::PendingTag> = None;
@@ -2497,8 +2497,6 @@ fn transmit_with_clock(
         };
         if previous != peer || measured_generation != generation {
             repair.reset();
-            control.expire_feedback_evidence();
-            last_feedback_age = None;
             last_primary = None;
             overlap_units = 0;
             silence = silence_run::Sender::default();
@@ -2534,11 +2532,6 @@ fn transmit_with_clock(
                     .native_sender_tick
                     .store(s.timing_now(), Ordering::Release);
             }
-            let age_now = evidence_time(now);
-            if last_feedback_age.is_some_and(|at| !age_now.fresh(at, Duration::from_millis(codec::RTT_FRESHNESS_MS))) {
-                control.expire_feedback_evidence();
-                last_feedback_age = None;
-            }
             if let Some(receipt) = s.feedback_receipt.snapshot(generation)
                 .filter(|receipt| receipt.report != last_feedback)
             {
@@ -2558,7 +2551,6 @@ fn transmit_with_clock(
                     false
                 };
                 if fresh_feedback {
-                    last_feedback_age = AgeStamp::from_ns(receipt.received_ns);
                     control.observe(feedback as u16, sampled.zip(fresh_rtt));
                 }
             }

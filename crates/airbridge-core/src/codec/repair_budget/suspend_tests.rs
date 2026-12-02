@@ -71,3 +71,19 @@ fn evidence_age_never_replaces_the_active_byte_denominator() {
     assert_eq!(run(250),16_000);
     assert_eq!(run(500),16_000);
 }
+
+#[test]
+fn prior_pairing_keeps_its_original_inclusive_boundary_but_spending_does_not() {
+    let start=Instant::now();
+    for (age_ms,paired_window) in [(750,true),(751,false)] {
+        let mut observed=ObservedRate::default();
+        observed.feedback(paired(start,0,0),Stamp::from(start),0,Some(RTT));
+        observed.primary_bytes=12_000;
+        observed.source_time=Duration::from_millis(750);
+        observed.feedback(paired(start,750,age_ms),Stamp::from(at(start,age_ms)),0,Some(RTT));
+        assert_eq!(observed.previous_clean.is_some(),paired_window);
+    }
+    let mut budget=funded_lower_source(start);
+    budget.base_credit=0;
+    assert!(!budget.can_repeat(paired(start,760,1260),1));
+}

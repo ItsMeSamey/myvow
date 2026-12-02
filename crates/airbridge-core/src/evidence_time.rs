@@ -1,4 +1,13 @@
 //! Local evidence age, independent of active-time byte accounting and pacing.
+//! Linux/Android BOOTTIME includes suspend. This fallible reader intentionally
+//! differs from preroll's infallible presentation helper: missing evidence fails
+//! closed. Other platforms supply no age permission here.
+//!
+//! Ingress starts at the first userspace BOOTTIME sample after recv returns;
+//! kernel residence, on-wire age, and a pause before that first read are unknown.
+//! A BOOTTIME/active/BOOTTIME bracket rejects a suspend or scheduling stall within
+//! the bracket. Its <=1 ms width bounds remaining clock-pair uncertainty; a
+//! shorter suspend indistinguishable inside that bound is not claimed detectable.
 use std::ops::{Add, Deref};
 use std::time::{Duration, Instant};
 
@@ -36,9 +45,10 @@ impl Time {
     // The denominator keeps the caller's active-time coordinate. This sample is
     // only an age check; it cannot qualify an RTT interval.
     pub(crate) fn live(active: Instant) -> Self {
-        Self { active, ..Self::capture() }.with_unpaired_active()
+        let sampled = Self::capture();
+        let age = sampled.active.checked_duration_since(active).and(sampled.age);
+        Self { active, age, uncertainty: Duration::MAX }
     }
-    fn with_unpaired_active(mut self) -> Self { self.uncertainty = Duration::MAX; self }
     pub(crate) fn capture() -> Self {
         let before = age_now();
         let active = Instant::now();
@@ -96,6 +106,11 @@ mod tests {
         assert_eq!(time.age,stamp(1));
         assert_eq!(time.uncertainty,Duration::from_millis(1));
         assert!(!time.fresh(Stamp::from_ns(2).unwrap(),Duration::from_secs(1)));
+        let report = crate::quality::pack_report(1000, Some(250));
+        assert_eq!(peer_report(Stamp::from_ns(1_749_000_000),report),Some(250));
+        assert_eq!(peer_report(Stamp::from_ns(1_750_000_000),report),None);
+        assert_eq!(peer_report(Stamp::from_ns(999_000_000),report),None);
+        assert_eq!(peer_report(None,report),None);
     }
 }
 
