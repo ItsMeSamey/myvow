@@ -1,7 +1,7 @@
 //! Real Session readers, publication locks and native-opening authority.
 use super::*;
 use crate::{
-    latency::{AudioTag, CaptureTiming},
+    latency::{AudioTag, CaptureTiming, ReceivedAudioTag},
     PlaybackTiming,
 };
 
@@ -213,13 +213,15 @@ fn inactive_drain_does_not_claim_output_and_startup_retires_timing_tags() {
     let shared = &session.inner;
     let route = shared.playout.recovery_epoch();
     let pcm = vec![2300; 480 * CHANNELS];
-    let tag = AudioTag {
+    let tag = ReceivedAudioTag::new(AudioTag {
         frame: 240,
         timing: CaptureTiming {
             time_ns: 123,
             uncertainty_ns: 0,
         },
-    };
+    }, shared.latency.presentation_admission(
+        shared.audio_evidence.link_generation.load(Ordering::Acquire),
+    ));
     assert_eq!(
         shared.enqueue_playback_with(route, &pcm, 0, |cursor, written| {
             shared.latency.playback.store_decoded(

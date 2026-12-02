@@ -214,12 +214,53 @@ impl AudioTag {
     }
 }
 
+/// Local authority of the binding that originally admitted a source mark.
+/// Clock conflict and reconvergence do not replace it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentationCommitment(NonZeroU64);
+
+impl PresentationCommitment {
+    fn from_generation(generation: u64) -> Option<Self> {
+        Some(Self(NonZeroU64::new(generation.checked_add(1)?)?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(NonZeroU64::new(1).unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_for_test(self) -> Self {
+        Self(NonZeroU64::new(self.0.get().checked_add(1).unwrap()).unwrap())
+    }
+}
+
+/// Raw source metadata stays present when it cannot support a timing reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceivedAudioTag {
+    pub(crate) frame: usize,
+    pub(crate) timing: CaptureTiming,
+    pub(crate) commitment: Option<PresentationCommitment>,
+}
+
+impl ReceivedAudioTag {
+    pub(crate) fn new(audio: AudioTag, commitment: Option<PresentationCommitment>) -> Self {
+        Self { frame: audio.frame, timing: audio.timing, commitment }
+    }
+
+    pub(crate) fn same_audio(self, other: Self) -> bool {
+        self.frame == other.frame && self.timing == other.timing
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocatedTag {
     pub(crate) cursor: usize,
     pub(crate) timing: CaptureTiming,
     pub(crate) epoch: u64,
     pub(crate) route_epoch: u64,
+    // Sender capture also uses TagSlot; only receive marks carry this authority.
+    pub(crate) commitment: Option<PresentationCommitment>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +334,7 @@ pub(crate) struct TagSlot {
     uncertainty: AtomicU64,
     epoch: AtomicU64,
     route_epoch: AtomicU64,
+    commitment: AtomicU64,
 }
 
 impl TagSlot {
@@ -304,6 +346,7 @@ impl TagSlot {
         self.uncertainty.store(tag.timing.uncertainty_ns, Relaxed);
         self.epoch.store(tag.epoch, Relaxed);
         self.route_epoch.store(tag.route_epoch, Relaxed);
+        self.commitment.store(tag.commitment.map_or(0, |token| token.0.get()), Relaxed);
         self.sequence.fetch_add(1, Release);
     }
 
@@ -320,6 +363,7 @@ impl TagSlot {
             },
             epoch: self.epoch.load(Relaxed),
             route_epoch: self.route_epoch.load(Relaxed),
+            commitment: NonZeroU64::new(self.commitment.load(Relaxed)).map(PresentationCommitment),
         };
         fence(Acquire);
         (self.sequence.load(Relaxed) == sequence).then_some(tag)
@@ -358,16 +402,18 @@ impl PlaybackTags {
         cursor: usize,
         written: usize,
         block_samples: usize,
-        tag: Option<AudioTag>,
+        tag: Option<ReceivedAudioTag>,
         epoch: u64,
         route_epoch: u64,
     ) -> Option<LocatedTag> {
         let tag = tag.filter(|tag| tag.frame < written / crate::CHANNELS)?;
+        let commitment = tag.commitment?;
         let located = LocatedTag {
             cursor: cursor.wrapping_add(tag.frame * crate::CHANNELS),
             timing: tag.timing,
             epoch,
             route_epoch,
+            commitment: Some(commitment),
         };
         (self.store(located) && written == block_samples).then_some(located)
     }
@@ -527,6 +573,7 @@ impl CaptureSlot {
             timing,
             epoch: mark.epoch,
             route_epoch: route,
+            commitment: None,
         });
     }
 
@@ -682,6 +729,7 @@ impl OffsetHistory {
 
 #[derive(Clone, Copy)]
 struct Presented {
+    commitment: PresentationCommitment,
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<QualifiedStage>,
     route: u64,
@@ -710,6 +758,7 @@ impl Presented {
 
 #[derive(Clone, Copy)]
 struct ObservedPresentation {
+    commitment: PresentationCommitment,
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<(u64, u64, LocatedTag)>,
     route: u64,
@@ -755,6 +804,7 @@ struct ClockBoundary {
 
 #[derive(Default)]
 struct Clock {
+    presentation_generation: u64,
     epoch: u64,
     evidence_epoch: u64,
     latest_probe_send: u64,
@@ -846,6 +896,11 @@ impl Clock {
     }
 
     fn qualify(&mut self, frame: &mut ObservedPresentation, now: u64) -> Qualification {
+        if PresentationCommitment::from_generation(self.presentation_generation)
+            != Some(frame.commitment)
+        {
+            return Qualification::Rejected;
+        }
         let device = frame.device;
         if self.clock_boundary.as_ref().is_some_and(|cut| {
             device.time_ns.saturating_sub(device.uncertainty_ns) <= cut.local
@@ -909,6 +964,7 @@ impl Clock {
             }
         }
         self.latest = Some(Presented {
+            commitment: frame.commitment,
             #[cfg(feature = "receive-burst-diagnostics")]
             stage: frame
                 .stage
@@ -1007,7 +1063,7 @@ impl PresentationHandoff {
         self.generation.fetch_add(1, AcqRel);
     }
 
-    fn store(&self, held: HeldPresentation) {
+    fn store(&self, held: HeldPresentation, presentation_generation: &AtomicU64) {
         if self.clock_conflict.load(Acquire) {
             return;
         }
@@ -1015,7 +1071,10 @@ impl PresentationHandoff {
             let Ok(mut slot) = slot.try_lock() else {
                 continue;
             };
-            if self.generation.load(Acquire) != held.generation {
+            if self.generation.load(Acquire) != held.generation
+                || PresentationCommitment::from_generation(presentation_generation.load(Acquire))
+                    != Some(held.frame.commitment)
+            {
                 break;
             }
             if slot.is_some_and(|old| {
@@ -1056,6 +1115,8 @@ impl PresentationHandoff {
             };
             if held.generation != generation
                 || held.epoch != clock.epoch
+                || PresentationCommitment::from_generation(clock.presentation_generation)
+                    != Some(held.frame.commitment)
                 || clock
                     .playback_route
                     .is_some_and(|current| current != held.frame.route)
@@ -1077,6 +1138,8 @@ impl PresentationHandoff {
 
 #[derive(Default)]
 pub(crate) struct Measurement {
+    presentation_generation: AtomicU64,
+    presentation_binding: AtomicU64,
     pub(crate) epoch: AtomicU64,
     pub(crate) peer_support: AtomicBool,
     pub(crate) capture: CaptureSlot,
@@ -1090,6 +1153,34 @@ pub(crate) struct Measurement {
 }
 
 impl Measurement {
+    // Called once at original authenticated admission, even when no mark is
+    // attached. A later tagged duplicate must retain that original scope.
+    pub(crate) fn presentation_admission(&self, binding: u64) -> Option<PresentationCommitment> {
+        self.presentation_admission_with(binding, || {})
+    }
+
+    fn presentation_admission_with(
+        &self,
+        binding: u64,
+        mut between_reads: impl FnMut(),
+    ) -> Option<PresentationCommitment> {
+        let generation = self.presentation_generation.load(Acquire);
+        let token = PresentationCommitment::from_generation(generation)?;
+        between_reads();
+        let observed_binding = self.presentation_binding.load(Acquire);
+        between_reads();
+        (observed_binding == binding
+            && self.presentation_generation.load(Acquire) == generation)
+            .then_some(token)
+    }
+
+    pub(crate) fn presentation_current(&self, token: Option<PresentationCommitment>) -> bool {
+        token.is_some()
+            && token == PresentationCommitment::from_generation(
+                self.presentation_generation.load(Acquire),
+            )
+    }
+
     #[cfg(test)]
     pub(crate) fn rebind(&self) {
         self.bind_feedback_link(0, 0, true);
@@ -1097,12 +1188,18 @@ impl Measurement {
 
     pub(crate) fn bind_feedback_link(&self, binding: u64, cutoff: u64, different_peer: bool) {
         let mut clock = self.clock.lock().unwrap();
+        // Disable admission before replacing the binding/token pair. The token
+        // never repeats, so a stable double-read cannot combine two bindings.
+        self.presentation_generation.store(u64::MAX, Release);
         self.handoff.retire();
+        // Saturation permanently withholds timing authority; never reuse a token.
+        let presentation_generation = clock.presentation_generation.saturating_add(1);
         if different_peer {
             self.handoff.clock_conflict.store(false, Release);
             self.peer_support.store(false, Release);
             self.last_rendered.store(0, Relaxed);
             *clock = Clock {
+                presentation_generation,
                 epoch: self.epoch.fetch_add(1, AcqRel).wrapping_add(1),
                 evidence_epoch: clock.evidence_epoch.wrapping_add(1),
                 peer_evidence_epoch: clock.peer_evidence_epoch,
@@ -1110,6 +1207,10 @@ impl Measurement {
                 ..Clock::default()
             };
         }
+        clock.presentation_generation = presentation_generation;
+        clock.latest = None;
+        clock.pending.fill(None);
+        clock.output_scope_revision = clock.output_scope_revision.wrapping_add(1);
         clock.feedback_link = binding;
         clock.reauthenticated_at = (!different_peer).then_some(cutoff);
         clock.feedback_route_ready = false;
@@ -1117,6 +1218,8 @@ impl Measurement {
         clock.peer_witness = 0;
         clock.peer_witness_withdrawn = false;
         clock.retire_peer_receipt();
+        self.presentation_binding.store(binding, Release);
+        self.presentation_generation.store(presentation_generation, Release);
     }
 
     pub(crate) fn begin_exchange(&self, epoch: u64, at: u64) -> bool {
@@ -1273,6 +1376,10 @@ impl Measurement {
         now: u64,
         #[cfg(feature = "receive-burst-diagnostics")] consent_generation: Option<u64>,
     ) -> Option<LatencyBounds> {
+        let commitment = tag.commitment?;
+        if !self.presentation_current(Some(commitment)) {
+            return None;
+        }
         if now
             .checked_sub(device.time_ns)
             .is_none_or(|age| age >= MAX_ANCHOR_AGE_NS)
@@ -1281,6 +1388,7 @@ impl Measurement {
         }
         let generation = self.handoff.generation.load(Acquire);
         let frame = ObservedPresentation {
+            commitment,
             #[cfg(feature = "receive-burst-diagnostics")]
             stage: consent_generation.map(|grant| (grant, generation, tag)),
             route: tag.route_epoch,
@@ -1291,18 +1399,22 @@ impl Measurement {
         };
         let Ok(mut clock) = self.clock.try_lock() else {
             let error = i128::from(tag.timing.uncertainty_ns) + i128::from(device.uncertainty_ns);
-            if self.epoch.load(Acquire) != tag.epoch || 2 * error > MAX_INTERVAL_NS {
+            if self.epoch.load(Acquire) != tag.epoch || 2 * error > MAX_INTERVAL_NS
+                || !self.presentation_current(Some(commitment))
+            {
                 return None;
             }
             self.handoff.store(HeldPresentation {
                 generation,
                 epoch: tag.epoch,
                 frame,
-            });
+            }, &self.presentation_generation);
             return None;
         };
         if self.handoff.clock_conflict.load(Relaxed)
             || clock.epoch != tag.epoch
+            || PresentationCommitment::from_generation(clock.presentation_generation)
+                != Some(commitment)
             || clock
                 .playback_route
                 .is_some_and(|route| route != tag.route_epoch)
@@ -1335,6 +1447,7 @@ impl Measurement {
         let clock = self.clock.try_lock().ok()?;
         let stage = clock.latest?.stage?;
         (stage.generation == generation
+            && self.presentation_current(stage.tag.commitment)
             && stage.evidence_epoch == clock.evidence_epoch
             && stage.handoff_generation == self.output_timing_generation()
             && !self.handoff.clock_conflict.load(Acquire)
@@ -1363,7 +1476,10 @@ impl Measurement {
         let now = now();
         self.handoff.drain(&mut clock, route, now);
         let observation = clock.latest.and_then(|frame| {
-            if frame.route != route || now.checked_sub(frame.local_time)? >= MAX_ANCHOR_AGE_NS {
+            if PresentationCommitment::from_generation(clock.presentation_generation)
+                != Some(frame.commitment)
+                || frame.route != route || now.checked_sub(frame.local_time)? >= MAX_ANCHOR_AGE_NS
+            {
                 return None;
             }
             let origin = timing_origin.checked_add(frame.local_time)?;
@@ -1455,6 +1571,8 @@ impl Measurement {
             Timing::Withdraw(generation)
         } else {
             clock.latest
+                .filter(|p| PresentationCommitment::from_generation(clock.presentation_generation)
+                    == Some(p.commitment))
                 .filter(|p| p.output_witness == Some(generation))
                 .and_then(|p| p.receipt(route, now))
                 .map_or(Timing::Keep(generation), |receipt| Timing::Sample(generation, receipt))
@@ -1470,7 +1588,8 @@ impl Measurement {
     fn receipt(&self, route: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
         let mut clock = self.clock.lock().unwrap();
         self.handoff.drain(&mut clock, route, now);
-        clock.latest?.receipt(route, now)
+        clock.latest.filter(|p| PresentationCommitment::from_generation(clock.presentation_generation)
+            == Some(p.commitment))?.receipt(route, now)
     }
 
     pub(crate) fn record_feedback_timing(&self, binding: u64, timing: Timing, now: u64) {
@@ -1676,6 +1795,7 @@ mod tests {
 
     fn playback_tag(cursor: usize) -> LocatedTag {
         LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor,
             timing: CaptureTiming {
                 time_ns: 100 * MS,
@@ -1689,10 +1809,10 @@ mod tests {
     #[test]
     fn enqueue_receipt_requires_a_full_block_and_an_accepted_playback_marker() {
         let tags = PlaybackTags::default();
-        let tag = Some(AudioTag {
+        let tag = Some(ReceivedAudioTag::new(AudioTag {
             frame: 1,
             timing: source(),
-        });
+        }, Some(PresentationCommitment::for_test())));
         let start = usize::MAX - 1;
         let located = tags.store_decoded(start, 4, 4, tag, 7, 12).unwrap();
         assert_eq!(
@@ -1865,6 +1985,7 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 84,
             epoch: 0,
             route_epoch: 4,
@@ -1932,6 +2053,7 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -1979,6 +2101,7 @@ mod tests {
         let observe = |at| {
             clock.present(
                 LocatedTag {
+                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     epoch: 0,
                     route_epoch: route,
@@ -2033,6 +2156,7 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             route_epoch: 4,
             epoch: 0,
@@ -2107,6 +2231,7 @@ mod tests {
             clock.reset_playback_route(4);
             trip(&clock, [1100, 1103, 1104, 1107]);
             let tag = LocatedTag {
+                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 epoch: 0,
                 route_epoch: 4,
@@ -2161,6 +2286,7 @@ mod tests {
             };
             let submit = |capture, radius, device_time, now| {
                 let tag = LocatedTag {
+                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     epoch: 0,
                     route_epoch: 4,
@@ -2230,6 +2356,7 @@ mod tests {
         trip(&m, [1120, 1120, 1121, 1123]);
         let observe = |at| {
             let tag = LocatedTag {
+                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 epoch: 0,
                 route_epoch: 4,
@@ -2255,6 +2382,7 @@ mod tests {
 
     fn clock_frame(m: &Measurement, capture: u64, at: u64) -> Option<LatencyBounds> {
         let tag = LocatedTag {
+            commitment: PresentationCommitment::from_generation(m.presentation_generation.load(Acquire)),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2283,6 +2411,7 @@ mod tests {
         };
         probe([1_000_000, 1_039_000, 1_040_000, 1_041_000]);
         let tag = LocatedTag {
+            commitment: m.presentation_admission(1),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2355,6 +2484,7 @@ mod tests {
     #[test]
     fn retained_local_history_keeps_its_pre_break_scope_until_original_expiry() {
         let m = Measurement::default();
+        let commitment = m.presentation_admission(0);
         m.reset_playback_route(4);
         trip(&m, [1000, 1001, 1002, 1003]);
         assert!(clock_frame(&m, 1000, 1050).is_some());
@@ -2364,12 +2494,151 @@ mod tests {
 
         trip(&m, [1100, 1101, 1102, 1103]);
         trip(&m, [1200, 1301, 1302, 1203]);
+        assert_eq!(m.presentation_admission(0), commitment);
         assert_eq!(snap(1210), original);
         assert_eq!(snap(2549), original);
         let expired = snap(2550);
         assert_eq!(expired.observation, None);
         assert_eq!(expired.scope.route, original.scope.route);
         assert_ne!(expired.scope.epoch, original.scope.epoch);
+    }
+
+    #[test]
+    fn binding_commitment_rejects_delayed_marks_with_unchanged_epoch_and_route() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        m.reset_playback_route(4);
+        trip(&m, [1000, 1001, 1002, 1003]);
+        let old = LocatedTag {
+            commitment: m.presentation_admission(1),
+            cursor: 0, epoch: 0, route_epoch: 4,
+            timing: CaptureTiming { time_ns: 1000 * MS, uncertainty_ns: MS },
+        };
+        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1050 * MS, uncertainty_ns: MS };
+        assert!(m.present(old, device, 1051 * MS).is_some());
+        let previous = m.presentation_snapshot(|| 4, || 1051 * MS, 0, 0);
+        m.bind_feedback_link(2, 1080 * MS, false);
+        assert_eq!(m.epoch.load(Acquire), 0);
+        assert_eq!(m.clock.lock().unwrap().playback_route, Some(4));
+        assert_eq!(m.presentation_admission(1), None);
+        assert!(!m.presentation_current(old.commitment));
+        assert_ne!(previous.scope, m.presentation_snapshot(|| 4, || 1081 * MS, 0, 0).scope);
+        let later = DeviceFrameTime { time_ns: 1170 * MS, ..device };
+        assert!(m.present(old, later, 1171 * MS).is_none());
+        assert!(m.latest(4, 1171 * MS).is_none());
+        let current = LocatedTag {
+            commitment: m.presentation_admission(2),
+            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
+            ..old
+        };
+        let bounds = m.present(current, later, 1171 * MS).unwrap();
+        assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(70 * MS)));
+    }
+
+    #[test]
+    fn binding_commitment_fences_contended_reports_before_and_after_rebind() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        m.reset_playback_route(4);
+        trip(&m, [1100, 1101, 1102, 1103]);
+        let old = LocatedTag {
+            commitment: m.presentation_admission(1),
+            cursor: 0, epoch: 0, route_epoch: 4,
+            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
+        };
+        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1170 * MS, uncertainty_ns: MS };
+        let busy = m.clock.lock().unwrap();
+        assert!(m.present(old, device, 1171 * MS).is_none());
+        assert!(m.handoff.available.load(Acquire));
+        drop(busy);
+        m.bind_feedback_link(2, 1172 * MS, false);
+        assert!(m.latest(4, 1173 * MS).is_none());
+        assert!(!m.handoff.available.load(Acquire));
+        let busy = m.clock.lock().unwrap();
+        assert!(m.present(old, device, 1174 * MS).is_none());
+        assert!(!m.handoff.available.load(Acquire));
+        drop(busy);
+        assert!(m.latest(4, 1174 * MS).is_none());
+    }
+
+    #[test]
+    fn binding_commitment_rejects_old_pending_calibration_without_retiring_clock() {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        m.reset_playback_route(4);
+        trip(&m, [1000, 1045, 1046, 1091]);
+        let old = LocatedTag {
+            commitment: m.presentation_admission(1),
+            cursor: 0, epoch: 0, route_epoch: 4,
+            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: 8 * MS },
+        };
+        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1170 * MS, uncertainty_ns: 2 * MS };
+        assert!(m.present(old, device, 1171 * MS).is_none());
+        let pending = m.clock.lock().unwrap().pending[0].unwrap();
+        m.bind_feedback_link(2, 1172 * MS, false);
+        {
+            let mut clock = m.clock.lock().unwrap();
+            assert!(clock.pending.iter().all(Option::is_none));
+            // The final qualification guard also refuses a deferred old record.
+            clock.pending[0] = Some(pending);
+        }
+        trip(&m, [1180, 1183, 1184, 1187]);
+        assert!(m.clock.lock().unwrap().pending.iter().all(Option::is_none));
+        assert!(m.latest(4, 1200 * MS).is_none());
+        assert!(clock_frame(&m, 1200, 1270).is_some());
+    }
+
+    #[test]
+    fn binding_admission_is_disabled_during_publication_and_never_wraps() {
+        let m = Measurement::default();
+        let initial = m.presentation_admission(0).unwrap();
+        m.presentation_generation.store(u64::MAX, Release);
+        m.presentation_binding.store(1, Release);
+        assert_eq!(m.presentation_admission(0), None);
+        assert_eq!(m.presentation_admission(1), None);
+        assert!(!m.presentation_current(Some(initial)));
+        m.presentation_generation.store(1, Release);
+        assert_eq!(m.presentation_admission(0), None);
+        assert_eq!(m.presentation_admission(1), Some(initial.next_for_test()));
+
+        {
+            let mut clock = m.clock.lock().unwrap();
+            clock.presentation_generation = u64::MAX - 1;
+        }
+        m.presentation_generation.store(u64::MAX - 1, Release);
+        let last = m.presentation_admission(1).unwrap();
+        m.bind_feedback_link(2, 0, false);
+        assert_eq!(m.presentation_admission(2), None);
+        assert!(!m.presentation_current(Some(last)));
+        m.bind_feedback_link(3, 0, false);
+        assert_eq!(m.presentation_admission(3), None);
+        assert_eq!(m.presentation_generation.load(Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn binding_cutover_between_admission_reads_only_withholds_timing() {
+        for cutover_read in [0, 1] {
+            let m = Measurement::default();
+            m.bind_feedback_link(1, 0, false);
+            let original = m.presentation_admission(1).unwrap();
+            let raw = AudioTag { frame: 3, timing: source() };
+            let mut read = 0;
+            let token = m.presentation_admission_with(1, || {
+                if read == cutover_read {
+                    // Even a renewed binding with the same external identifier
+                    // cannot combine the old token with successor admission.
+                    m.bind_feedback_link(1, 1000 * MS, false);
+                }
+                read += 1;
+            });
+            assert_eq!(token, None);
+            let received = ReceivedAudioTag::new(raw, token);
+            assert_eq!((received.frame, received.timing), (raw.frame, raw.timing));
+            assert_eq!(received.commitment, None);
+            let current = m.presentation_admission(1).unwrap();
+            assert_ne!(current, original);
+            assert!(m.presentation_current(Some(current)));
+        }
     }
 
     #[test]
@@ -2474,6 +2743,7 @@ mod tests {
         trip(&m, [1000, 1089, 1090, 1060]); // actual old offset +70 ms
         trip(&m, [1200, 1250, 1251, 1262]); // new actual offset 0, overlaps old bounds
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2541,6 +2811,7 @@ mod tests {
         trip(&clock, [1000, 1181, 1182, 1003]);
         let old = scopes(1003 * MS).0.scope.epoch;
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: CaptureTiming {
                 time_ns: 2300 * MS,
@@ -2575,6 +2846,7 @@ mod tests {
         let receiver = Measurement::default();
         trip(&receiver, [1_000, 1_051, 1_052, 1_015]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -2819,6 +3091,7 @@ mod tests {
         let clock = Measurement::default();
         trip(&clock, [1_000, 1_051, 1_052, 1_015]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -2955,6 +3228,7 @@ mod tests {
         let bounds = receiver
             .present(
                 LocatedTag {
+                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming {
                         time_ns: capture_time,
@@ -3030,6 +3304,7 @@ mod tests {
         let clock = Measurement::default();
         trip(&clock, [1_000, 1_045, 1_046, 1_091]);
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: CaptureTiming {
                 time_ns: 1_100 * MS,
@@ -3065,6 +3340,7 @@ mod tests {
     fn replacing_output_retires_pending_frames_and_accepts_an_equal_new_stamp() {
         let clock = Measurement::default();
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3122,6 +3398,7 @@ mod tests {
     fn pending_frames_are_bounded_and_a_withdrawn_frame_cannot_reenter() {
         let clock = Measurement::default();
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3161,6 +3438,7 @@ mod tests {
     fn asymmetric_stamps_bound_known_delay_and_expire() {
         let clock = Measurement::default();
         let tag = LocatedTag {
+            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3226,6 +3504,7 @@ mod tests {
                 let presented = received + 5 * MS;
                 let captured = presented - 80 * MS;
                 let tag = LocatedTag {
+                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming {
                         time_ns: remote(captured),
@@ -3393,6 +3672,7 @@ mod tests {
 
                 let presented = returned + 5 * MS;
                 let tag = LocatedTag {
+                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming { time_ns: remote(presented - 80 * MS), uncertainty_ns: MS },
                     epoch: 0,
@@ -3465,6 +3745,7 @@ mod tests {
             trip(&clock, [sent, remote, remote, sent + outbound + 10]);
             let at = (sent + outbound + 15) * MS;
             let tag = LocatedTag {
+                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 timing: CaptureTiming { time_ns: at - 30 * MS, uncertainty_ns: 8 * MS },
                 epoch: 0,
@@ -3479,15 +3760,18 @@ mod tests {
     #[test]
     fn broad_exchange_between_post_step_short_probes_allows_recovery() {
         let clock = Measurement::default();
+        let commitment = clock.presentation_admission(0);
         clock.reset_playback_route(4);
         trip(&clock, [1_000, 1_051, 1_051, 1_002]);
         assert!(clock_frame(&clock, 1_000, 1_030).is_some());
         // The new +150 ms clock contradicts the original +50 ms anchor.
         trip(&clock, [1_350, 1_501, 1_501, 1_352]);
+        assert_eq!(clock.presentation_admission(0), commitment);
         assert!(clock.latest(4, 1_353 * MS).is_none());
         trip(&clock, [1_700, 1_960, 1_960, 1_820]);
         assert!(clock.latest(4, 1_821 * MS).is_none());
         trip(&clock, [2_050, 2_201, 2_201, 2_052]);
+        assert_eq!(clock.presentation_admission(0), commitment);
         assert!(clock_frame(&clock, 1_000, 1_030).is_none());
         let bounds = clock_frame(&clock, 2_320, 2_250).expect("two post-step short anchors recover");
         assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(80 * MS)));

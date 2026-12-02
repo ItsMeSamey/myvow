@@ -185,6 +185,8 @@ fn run_with_delivery(
                 }
             }
             let tag = AudioTag {
+                commitment: shared.latency.presentation_admission(
+                    shared.audio_evidence.link_generation.load(Ordering::Acquire)),
                 frame: 240 + crate::lc3::DELAY_FRAMES,
                 timing: CaptureTiming {
                     time_ns: seq * 10_000_000 + 5_000_000,

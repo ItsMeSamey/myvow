@@ -28,13 +28,15 @@ impl Shared {
     fn stage_standby_marker(&self, slot: StagedSlot, tag: Option<AudioTag>) {
         // Store the optional marker before the original's release CAS. A callback
         // can see this marker only if it reads the corresponding original winner.
-        if let Some(tag) = tag.filter(|t| t.frame < FRAME_SAMPLES / crate::CHANNELS) {
+        if let Some(tag) = tag.filter(|t| t.frame < FRAME_SAMPLES / crate::CHANNELS
+            && self.latency.presentation_current(t.commitment)) {
             let mark = &self.standby_delivery.marks[slot.ticket.bank];
             mark.source.store(crate::latency::LocatedTag {
                 cursor: slot.cursor.wrapping_add(tag.frame * crate::CHANNELS),
                 timing: tag.timing,
                 epoch: slot.latency_epoch,
                 route_epoch: slot.route,
+                commitment: tag.commitment,
             });
             mark.delivery_generation
                 .store(slot.delivery_generation, Ordering::Relaxed);
@@ -139,7 +141,9 @@ impl Shared {
                 {
                     return None;
                 }
-                if tag.route_epoch != route_epoch || tag.epoch != epoch {
+                if tag.route_epoch != route_epoch || tag.epoch != epoch
+                    || !self.latency.presentation_current(tag.commitment)
+                {
                     return None;
                 }
                 let (frame, interpolation) = mapping.output_for(tag.cursor)?;
@@ -147,7 +151,8 @@ impl Shared {
                 Some((frame, tag))
             })
             .max_by_key(|(frame, _)| *frame);
-        candidate.filter(|_| delivery.generation.load(Ordering::Acquire) == generation)
+        candidate.filter(|(_, tag)| delivery.generation.load(Ordering::Acquire) == generation
+            && self.latency.presentation_current(tag.commitment))
     }
 }
 
@@ -467,6 +472,8 @@ mod tests {
             let slot = shared.standby_arm(route, &[15; FRAME_SAMPLES]).unwrap();
             let tag = AudioTag {
                 frame: 0,
+                commitment: shared.latency.presentation_admission(
+                    shared.audio_evidence.link_generation.load(Ordering::Acquire)),
                 timing: crate::latency::CaptureTiming {
                     time_ns: 73_000_000,
                     uncertainty_ns: 120,
@@ -516,7 +523,8 @@ mod tests {
         assert!(shared.standby_offer(
             slot,
             &[712; FRAME_SAMPLES],
-            Some(AudioTag { frame: 2, timing })
+            Some(AudioTag { frame: 2, timing, commitment: shared.latency.presentation_admission(
+                shared.audio_evidence.link_generation.load(Ordering::Acquire)) })
         ));
         let output = session.pull_playback_timed(&mut [0; FRAME_SAMPLES * 3]);
         assert!(output.samples >= 3 * crate::CHANNELS && output.samples < FRAME_SAMPLES * 3);
@@ -528,6 +536,48 @@ mod tests {
             shared.standby_delivery.generation.load(Ordering::Acquire),
             slot.delivery_generation
         );
+    }
+
+    #[cfg(feature = "audio-latency")]
+    #[test]
+    fn binding_presentation_fence_preserves_standby_pcm_and_rejects_old_marker() {
+        let mut ordinary_pcm = None;
+        for cutover in 0..3 {
+            let session = active_route();
+            let shared = &session.inner;
+            let binding = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+            let route = shared.playout.playing_route().unwrap();
+            let prior = shared.playback.len();
+            let slot = shared.standby_arm(route, &[15; FRAME_SAMPLES]).unwrap();
+            let tag = AudioTag {
+                frame: 0,
+                timing: crate::latency::CaptureTiming {
+                    time_ns: 73_000_000,
+                    uncertainty_ns: 120,
+                },
+                commitment: shared.latency.presentation_admission(binding),
+            };
+            assert!(tag.commitment.is_some());
+            assert_eq!(shared.enqueue_playback(&[75; FRAME_SAMPLES]), FRAME_SAMPLES);
+            shared.playback.discard(prior);
+            if cutover == 1 {
+                shared.latency.bind_feedback_link(binding + 1, 0, false);
+            }
+            assert!(shared.standby_offer(slot, &[2000; FRAME_SAMPLES], Some(tag)));
+            if cutover == 2 {
+                shared.latency.bind_feedback_link(binding + 1, 0, false);
+            }
+            let mut pcm = [0; 32];
+            let output = session.pull_playback_timed(&mut pcm);
+            assert_eq!(output.samples, pcm.len());
+            assert_eq!(output.marker.is_some(), cutover == 0);
+            assert_eq!(shared.playout.playing_route(), Some(route));
+            if let Some(expected) = ordinary_pcm {
+                assert_eq!(pcm, expected);
+            } else {
+                ordinary_pcm = Some(pcm);
+            }
+        }
     }
 
     #[test]

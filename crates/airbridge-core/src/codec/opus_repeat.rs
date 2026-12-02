@@ -17,6 +17,8 @@ pub(super) struct OpusRepeat {
     data: [u8; MAX_PACKET],
     len: usize,
     tag: Option<AudioTag>,
+    #[cfg(feature = "audio-latency")]
+    presentation: Option<crate::latency::PresentationCommitment>,
     conflicting: bool,
 }
 
@@ -31,6 +33,8 @@ impl Playback {
         bytes: &[u8],
         tag: Option<AudioTag>,
         now: Instant,
+        #[cfg(feature = "audio-latency")]
+        presentation: Option<crate::latency::PresentationCommitment>,
     ) -> Arrival {
         let (Some(next), Some(deadline), Some(route)) =
             (self.next, self.deadline, self.measured_hold.route)
@@ -50,14 +54,18 @@ impl Playback {
             return Arrival::Ignored;
         }
         #[cfg(feature = "audio-latency")]
-        let tag = tag.filter(|tag| tag.frame < FRAME_SAMPLES / CHANNELS);
+        let tag = tag.filter(|tag| tag.frame < FRAME_SAMPLES / CHANNELS).map(|mut tag| {
+            tag.commitment = presentation;
+            tag
+        });
 
         let slot = &mut self.opus_repeats[repeat_index(sequence)];
         if let Some(repeat) = slot
             .as_mut()
             .filter(|repeat| repeat.route == route && repeat.sequence == sequence)
         {
-            repeat.conflicting |= &repeat.data[..repeat.len] != bytes || repeat.tag != tag;
+            repeat.conflicting |= &repeat.data[..repeat.len] != bytes
+                || !same_optional_audio_tag(repeat.tag, tag);
             return Arrival::Ignored;
         }
         // Within the live window no two ordinals have the same index.
@@ -71,9 +79,27 @@ impl Playback {
             data,
             len: bytes.len(),
             tag,
+            #[cfg(feature = "audio-latency")]
+            presentation,
             conflicting: false,
         });
         Arrival::Repeat
+    }
+
+    #[cfg(feature = "audio-latency")]
+    pub(super) fn matching_opus_repeat_presentation(
+        &self,
+        sequence: u64,
+        bytes: &[u8],
+    ) -> Option<Option<crate::latency::PresentationCommitment>> {
+        // This preserves first-admission timing ownership, not repeat eligibility.
+        // Even a subsequently conflicted/late copy cannot give the same native
+        // source a newer commitment. Native audio still follows its usual path.
+        self.opus_repeats[repeat_index(sequence)].as_ref()
+            .filter(|repeat| repeat.sequence == sequence
+                && self.measured_hold.route == Some(repeat.route)
+                && &repeat.data[..repeat.len] == bytes)
+            .map(|repeat| repeat.presentation)
     }
 
     pub(super) fn take_opus_repeat(
@@ -123,6 +149,8 @@ impl Playback {
                 len: repeat.len,
                 protected: false,
                 tag: repeat.tag,
+                #[cfg(feature = "audio-latency")]
+                presentation: repeat.presentation,
             })
     }
 

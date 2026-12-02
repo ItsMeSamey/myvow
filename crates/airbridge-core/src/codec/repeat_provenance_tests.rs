@@ -55,6 +55,7 @@ fn render(playback: &mut Playback) -> (Vec<i16>, bool, Option<AudioTag>) {
 #[cfg(feature = "audio-latency")]
 fn source_tag() -> Option<AudioTag> {
     Some(AudioTag {
+        commitment: Some(crate::latency::PresentationCommitment::for_test()),
         frame: 31,
         timing: crate::latency::CaptureTiming {
             time_ns: 15_000_000,
@@ -366,3 +367,95 @@ fn conflicting_copy_and_malformed_upgrade_cannot_change_queued_audio() {
 
 #[path = "grace_render_tests.rs"]
 mod grace_render_tests;
+
+#[cfg(feature = "audio-latency")]
+#[test]
+fn original_upgrade_keeps_first_admission_scope_including_an_untagged_repeat() {
+    use crate::latency::PresentationCommitment;
+    let encoded = units(2);
+    let first = PresentationCommitment::for_test();
+    let successor = first.next_for_test();
+    for (initially_tagged, first_scope, next_scope) in [
+        (true, Some(first), successor),
+        (false, Some(first), successor),
+        (false, None, successor),
+        (false, Some(first), first),
+    ] {
+        let start = Instant::now();
+        let mut reference = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        let mut observed = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        let primer = packet(0, &encoded[0], None);
+        for playback in [&mut reference, &mut observed] {
+            playback.ingest(&primer, start);
+            render(playback);
+        }
+        let body = packet(1, &encoded[1], None);
+        let at = start + FRAME_TIME;
+        let mut prior = source_tag().unwrap();
+        prior.commitment = first_scope;
+        let mut incoming = prior;
+        incoming.commitment = Some(next_scope);
+        assert_eq!(observed.ingest_record_at(&body, at,
+            initially_tagged.then_some(prior), true, None, None, first_scope),
+            Arrival::Repeat);
+        let later = at + Duration::from_millis(1);
+        assert_eq!(observed.ingest_record_at(&body, later, Some(incoming), false,
+            None, None, Some(next_scope)), Arrival::Accepted { signal: true });
+        assert_eq!(observed.blocks[0].presentation, first_scope);
+        assert_eq!(reference.ingest_record_at(&body, later, Some(prior), false,
+            None, None, first_scope), Arrival::Accepted { signal: true });
+        let (pcm, missed, tag) = render(&mut observed);
+        let expected = render(&mut reference);
+        assert_eq!((pcm, missed), (expected.0, expected.1));
+        assert_eq!(tag, Some(prior), "unqualified timing must not erase wire tag presence");
+    }
+}
+
+#[cfg(feature = "audio-latency")]
+#[test]
+fn rebind_between_admission_snapshot_and_decode_cannot_restamp_an_original() {
+    use crate::latency::Measurement;
+    let encoded = units(3);
+    for rebind_before_insertion in [false, true] {
+        let start = Instant::now();
+        let measurement = Measurement::default();
+        measurement.bind_feedback_link(10, 100, false);
+        let original_scope = measurement.presentation_admission(10);
+        assert!(original_scope.is_some());
+        let mut reference = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        let mut observed = Playback::new(PrimaryDecoder::new().unwrap(), start);
+        let primer = packet(0, &encoded[0], None);
+        for playback in [&mut reference, &mut observed] {
+            playback.ingest(&primer, start);
+            render(playback);
+        }
+        let body = packet(1, &encoded[1], None);
+        let mut original = source_tag().unwrap();
+        original.commitment = original_scope;
+        if rebind_before_insertion {
+            measurement.bind_feedback_link(11, 200, false);
+        }
+        assert_eq!(observed.ingest_record_at(&body, start + FRAME_TIME,
+            Some(original), false, None, None, original_scope),
+            Arrival::Accepted { signal: true });
+        reference.ingest_record_at(&body, start + FRAME_TIME,
+            Some(original), false, None, None, original_scope);
+        if !rebind_before_insertion {
+            measurement.bind_feedback_link(11, 200, false);
+        }
+        let played = render(&mut observed);
+        assert_eq!(played, render(&mut reference));
+        let tag = played.2.expect("wire tag presence must not change audio selection");
+        assert_eq!(tag.commitment, original_scope);
+        assert!(!measurement.presentation_current(tag.commitment));
+
+        let current_scope = measurement.presentation_admission(11);
+        let current = AudioTag { commitment: current_scope, ..original };
+        let body = packet(2, &encoded[2], None);
+        assert_eq!(observed.ingest_record_at(&body, start + FRAME_TIME * 2,
+            Some(current), false, None, None, current_scope),
+            Arrival::Accepted { signal: true });
+        let fresh = render(&mut observed).2.unwrap();
+        assert!(measurement.presentation_current(fresh.commitment));
+    }
+}

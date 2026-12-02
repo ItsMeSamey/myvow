@@ -1148,6 +1148,9 @@ fn timing_keeps_the_rendered_tag_while_the_next_pcm_write_is_uncommitted() {
     s.connected.store(true, Ordering::Release);
     let route_epoch = s.playout.recovery_epoch();
     let epoch = s.latency.epoch.load(Ordering::Acquire);
+    let commitment = s.latency.presentation_admission(
+        s.audio_evidence.link_generation.load(Ordering::Acquire),
+    );
     let publish = |cursor, time_ns| {
         s.latency.playback.store(latency::LocatedTag {
             cursor,
@@ -1157,6 +1160,7 @@ fn timing_keeps_the_rendered_tag_while_the_next_pcm_write_is_uncommitted() {
             },
             epoch,
             route_epoch,
+            commitment,
         });
     };
     let old_pcm = [11_900; PLAYOUT_TARGET_FRAMES * CHANNELS];
@@ -1204,6 +1208,9 @@ fn timing_only_selects_pcm_from_the_current_output_route() {
     let s = &session.inner;
     s.connected.store(true, Ordering::Release);
     let epoch = s.latency.epoch.load(Ordering::Acquire);
+    let commitment = s.latency.presentation_admission(
+        s.audio_evidence.link_generation.load(Ordering::Acquire),
+    );
     let pcm = [11_900; PLAYOUT_TARGET_FRAMES * CHANNELS];
     let enqueue = |route_epoch, time_ns| {
         assert_eq!(
@@ -1216,6 +1223,7 @@ fn timing_only_selects_pcm_from_the_current_output_route() {
                     },
                     epoch,
                     route_epoch,
+                    commitment,
                 });
             }),
             pcm.len()

@@ -1440,7 +1440,9 @@ impl Session {
             .latency
             .playback
             .latest_match(s.playback.read_cursor(), |mut tag| {
-                if tag.route_epoch != route_epoch || tag.epoch != epoch {
+                if tag.route_epoch != route_epoch || tag.epoch != epoch
+                    || !s.latency.presentation_current(tag.commitment)
+                {
                     return None;
                 }
                 let (frame, interpolation) = rendered.source?.output_for(tag.cursor)?;
@@ -1453,6 +1455,7 @@ impl Session {
             .filter(|(_, tag)| {
                 if route_epoch != s.playout.recovery_epoch()
                     || epoch != s.latency.epoch.load(Ordering::Acquire)
+                    || !s.latency.presentation_current(tag.commitment)
                 {
                     return false;
                 }
@@ -4276,7 +4279,8 @@ impl Receiver {
         &mut self,
         s: &Shared,
         payload: &[u8],
-        tag: Option<codec::AudioTag>,
+        #[cfg(feature = "audio-latency")] tag: Option<latency::AudioTag>,
+        #[cfg(not(feature = "audio-latency"))] tag: Option<codec::AudioTag>,
         repeat: bool,
         ingress: EvidenceTime,
         #[cfg(test)] received_at: Option<Instant>,
@@ -4291,15 +4295,23 @@ impl Receiver {
         let now = received_at.unwrap_or_else(return_probe::control_now);
         #[cfg(not(test))]
         let now = return_probe::control_now();
+        // Preserve the original receive scope even if this unit has no tag.
+        // A tagged upgrade cannot acquire a successor presentation scope.
+        #[cfg(feature = "audio-latency")]
+        let presentation = s.latency.presentation_admission(self.returns.generation);
+        #[cfg(feature = "audio-latency")]
+        let tag = tag.map(|tag| latency::ReceivedAudioTag::new(tag, presentation));
         let mut arrival =
             self.opus
-                .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
+                .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress),
+                    #[cfg(feature = "audio-latency")] presentation);
         if arrival == codec::Arrival::SettleBeforeRestart {
             // Retire the old, already-published interval before an intake can
             // reset predictive state. Re-evaluate the same authenticated packet
             // against the resulting source cursor.
             self.schedule_opus_with_budget(s, now, 1);
-            arrival = self.opus.ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
+            arrival = self.opus.ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress),
+                #[cfg(feature = "audio-latency")] presentation);
             debug_assert_ne!(arrival, codec::Arrival::SettleBeforeRestart);
         }
         match arrival {
@@ -4468,7 +4480,7 @@ impl Receiver {
                             cursor,
                             written,
                             pcm.len(),
-                            tag,
+                            tag.filter(|tag| s.latency.presentation_current(tag.commitment)),
                             epoch,
                             route_epoch,
                         );

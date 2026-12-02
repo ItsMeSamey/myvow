@@ -71,6 +71,9 @@ impl SilenceSpan {
 
 pub(crate) struct FollowingAudio<'a> {
     pub(crate) span: Option<SilenceSpan>,
+    #[cfg(feature = "audio-latency")]
+    pub(crate) tag: Option<crate::latency::AudioTag>,
+    #[cfg(not(feature = "audio-latency"))]
     pub(crate) tag: Option<codec::AudioTag>,
     pub(crate) audio: &'a [u8],
 }

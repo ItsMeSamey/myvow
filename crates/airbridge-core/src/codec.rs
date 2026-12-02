@@ -54,7 +54,7 @@ mod silence_integration_tests;
 mod silence_repair_tests;
 
 #[cfg(feature = "audio-latency")]
-pub(super) use crate::latency::AudioTag;
+pub(super) use crate::latency::ReceivedAudioTag as AudioTag;
 #[cfg(feature = "receive-burst-diagnostics")]
 use crate::receive_burst::{
     ConcealCause, Control as BurstControl, Kind as BurstKind, Observer as BurstObserver,
@@ -62,6 +62,26 @@ use crate::receive_burst::{
 use crate::{CHANNELS, SAMPLE_RATE};
 #[cfg(not(feature = "audio-latency"))]
 pub(super) type AudioTag = ();
+
+// Local presentation ownership is not part of the authenticated wire tag.
+fn same_audio_tag(left: AudioTag, right: AudioTag) -> bool {
+    #[cfg(feature = "audio-latency")]
+    {
+        left.same_audio(right)
+    }
+    #[cfg(not(feature = "audio-latency"))]
+    {
+        left == right
+    }
+}
+
+fn same_optional_audio_tag(left: Option<AudioTag>, right: Option<AudioTag>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => same_audio_tag(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
 
 pub(crate) const FRAME_SAMPLES: usize = SAMPLE_RATE as usize / 100 * CHANNELS;
 const RAMP_FRAMES: usize = SAMPLE_RATE as usize / 1000 * 2;
@@ -343,6 +363,8 @@ struct Block {
     len: usize,
     protected: bool,
     tag: Option<AudioTag>,
+    #[cfg(feature = "audio-latency")]
+    presentation: Option<crate::latency::PresentationCommitment>,
 }
 
 impl Block {
@@ -1391,7 +1413,10 @@ impl Playback {
         repeat: bool,
         capacity: Option<OutputCapacity>,
     ) -> Arrival {
-        self.ingest_record_at(body, now, tag, repeat, capacity, None)
+        self.ingest_record_at(body, now, tag, repeat, capacity, None,
+            #[cfg(feature = "audio-latency")]
+            tag.map_or(Some(crate::latency::PresentationCommitment::for_test()),
+                |tag| tag.commitment))
     }
 
     pub(crate) fn ingest_record_at(
@@ -1402,6 +1427,8 @@ impl Playback {
         repeat: bool,
         capacity: Option<OutputCapacity>,
         ingress: Option<crate::EvidenceTime>,
+        #[cfg(feature = "audio-latency")]
+        presentation: Option<crate::latency::PresentationCommitment>,
     ) -> Arrival {
         let Some((header, bytes)) = body.split_at_checked(HEADER) else {
             return Arrival::Ignored;
@@ -1411,7 +1438,9 @@ impl Playback {
             return Arrival::Ignored;
         };
         if repeat && format == PrimaryFormat::Opus {
-            return self.ingest_opus_repeat(word, bytes, tag, now);
+            return self.ingest_opus_repeat(word, bytes, tag, now,
+                #[cfg(feature = "audio-latency")]
+                presentation);
         }
         let protected = word & REPAIR != 0;
         let signal = word & SIGNAL != 0;
@@ -1447,6 +1476,18 @@ impl Playback {
             u64::from(word & SEQUENCE_MASK),
             self.next.or(self.highest_received),
         );
+        #[cfg(feature = "audio-latency")]
+        let presentation = if format == PrimaryFormat::Opus && !repeat {
+            self.matching_opus_repeat_presentation(sequence, parts.primary())
+                .unwrap_or(presentation)
+        } else {
+            presentation
+        };
+        #[cfg(feature = "audio-latency")]
+        let tag = tag.map(|mut tag| {
+            tag.commitment = presentation;
+            tag
+        });
         if self.schedule.awaiting_first_reader && self.next.is_some_and(|next| sequence >= next) {
             // A later packet proves a gap but may have overtaken its predecessor.
             // The unopened device gives us the normal reorder opportunity.
@@ -1531,6 +1572,8 @@ impl Playback {
                 len: bytes.len(),
                 protected,
                 tag,
+                #[cfg(feature = "audio-latency")]
+                presentation,
             }
         };
         if sequence < next && !repeat && format.is_lc3()
@@ -1600,7 +1643,7 @@ impl Playback {
             self.provisional.iter().position(|slot| slot.packet == sequence
                 && slot.repeat_rate.and_then(|k| self.repeat_rates[usize::from(k)].as_ref()).is_some_and(|r| r.live && r.format == format
                     && r.slots == slots && r.next_slots == next_slots
-                    && !matches!((tag, r.tag), (Some(a), Some(b)) if a != b)
+                    && !matches!((tag, r.tag), (Some(a), Some(b)) if !same_audio_tag(a, b))
                     && &r.primary[..r.len] == parts.primary()))
         } else { None };
         if let Some(i) = matched_rate {
@@ -1642,7 +1685,7 @@ impl Playback {
                 || block.format != format
                 || block.next_slots != next_slots
                 || block.parts().primary() != parts.primary()
-                || matches!((tag, block.tag), (Some(a), Some(b)) if a != b)
+                || matches!((tag, block.tag), (Some(a), Some(b)) if !same_audio_tag(a, b))
             {
                 #[cfg(feature = "receive-burst-diagnostics")]
                 burst_arrival!(BurstKind::Ignore);
@@ -1656,6 +1699,11 @@ impl Playback {
             // A late upgrade can confirm receipt. Only metadata that arrived
             // with the winning bytes may be published to the physical reader.
             if !self.open_source.is_some_and(|open| open.sequence == sequence && now > open.cutoff) {
+                #[cfg(feature = "audio-latency")]
+                let tag = tag.map(|mut tag| {
+                    tag.commitment = block.presentation;
+                    tag
+                });
                 block.tag = tag.or(block.tag);
             }
             if let Some(open) = &mut self.open_source {
@@ -3752,7 +3800,7 @@ mod tests {
             let body = packet(&mut encoder, u64::from(slots), slots, slots);
             let input_frames = FRAME_SAMPLES * usize::from(slots) / CHANNELS;
             for frame in [0, input_frames / 4, input_frames - 1, input_frames] {
-                let tag = AudioTag { frame, timing };
+                let tag = AudioTag { frame, timing, commitment: Some(crate::latency::PresentationCommitment::for_test()) };
                 for fade_in in [false, true] {
                     let mut playback = Playback::new(PrimaryDecoder::new().unwrap(), arrived);
                     playback.ingest(&primer, arrived);
