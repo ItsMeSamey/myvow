@@ -335,6 +335,23 @@ internal data class BridgeSnapshot(
     ): Boolean = session != null && routeSession === session && revision === currentRevision &&
         (remote == null || remoteSendRequest === remote)
 
+    fun withStatusObservation(
+        status: NativeStats,
+        routes: LatencyRoutes,
+        poll: MetricPollTime,
+        waitingForAudio: Boolean,
+        recovering: Boolean,
+        waitingOnSpeaker: Boolean,
+    ): BridgeSnapshot = copy(
+        phase = if (status.peer == null) Phase.WAITING else Phase.CONNECTED,
+        stats = status,
+        sampledLatencyRoutes = routes,
+        metricPollTime = poll,
+        waitingForAudio = waitingForAudio,
+        recovering = recovering,
+        playbackOpeningVisible = waitingOnSpeaker && controlsPlan?.receive == true,
+    )
+
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending && plan != null && plan.source == null
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending

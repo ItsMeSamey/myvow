@@ -2210,7 +2210,7 @@ impl App {
         }
         let (codec, bitrate) = live.stats.tx_audio_encoding?;
         Some(format!(
-            "Currently sending {} at {} kb/s",
+            "Sending {} · {} kb/s encoder target",
             match codec {
                 SendCodec::Lc3 => "LC3",
                 SendCodec::Opus => "Opus",
