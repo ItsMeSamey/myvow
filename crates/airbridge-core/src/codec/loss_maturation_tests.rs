@@ -356,12 +356,22 @@ fn repeat_rate_pool_saturation_preserves_older_observations_and_reuses_a_resolve
                 playback.ingest(body, now),
                 Arrival::Accepted { signal: true }
             );
-            let mut supplied = 0;
+            let old_applied = playback.applied_extra;
+            let expected_growth = playback
+                .effective_target_extra()
+                .saturating_sub(old_applied)
+                .min(SLEW_FRAMES);
+            let originals = playback.decode_evidence.original_frames;
+            let mut publication = None;
             playback.drain(now, |pcm, concealed| {
                 assert!(!concealed);
-                supplied += pcm.len();
+                assert!(publication.replace(pcm.len()).is_none());
             });
-            assert_eq!(supplied, FRAME_SAMPLES);
+            let growth = playback.applied_extra.saturating_sub(old_applied);
+            assert_eq!(growth, expected_growth);
+            assert_eq!(publication, Some(FRAME_SAMPLES + growth * CHANNELS));
+            assert_eq!(playback.decode_evidence.original_frames - originals, FRAMES);
+            assert_eq!(playback.next, Some(seq as u64 + 1));
         }
     };
     let maturity = at + LATE_GRACE;
