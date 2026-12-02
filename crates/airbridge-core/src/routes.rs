@@ -289,6 +289,18 @@ impl RouteState {
         }
     }
 
+    pub(crate) fn resume_starts_if(&self, eligible: impl FnOnce(Option<Instant>) -> bool) -> bool {
+        let mut data = self.data.lock().unwrap();
+        let send_stop = data.routes[AudioRoute::Send as usize].inbound.as_ref()
+            .filter(|request| !request.request.intent.enabled() && request.result.is_none())
+            .map(|request| request.deadline);
+        if !eligible(send_stop) {
+            return false;
+        }
+        data.starts_paused = false;
+        true
+    }
+
     fn request(&self, route: AudioRoute, intent: AudioRouteIntent, now: Instant) -> io::Result<()> {
         let mut data = self.data.lock().unwrap();
         if !data.connected || (data.starts_paused && intent.enabled()) {

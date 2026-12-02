@@ -249,6 +249,7 @@ pub(super) struct State {
     pub episode: Option<Episode>,
     pub native_original: Option<crate::playback_owner::NativeOriginal>,
     pub receive_only: bool,
+    pub receive_only_confirmation: Option<(u64, AgeStamp)>,
 }
 impl State {
     // A replay-admitted current-peer datagram owns the ordinary receive timer.

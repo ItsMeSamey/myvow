@@ -1665,8 +1665,11 @@ class BridgeService : Service() {
         }
     }
 
-    private fun openCapture(source: AudioSource, grant: Intent?, remote: AudioRouteRequest?) {
-        check(active)
+    private fun openCapture(
+        source: AudioSource, grant: Intent?, remote: AudioRouteRequest?,
+        stillCurrent: () -> Boolean = { true },
+    ) {
+        check(active && stillCurrent())
         check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.PLAYBACK && projection == null) {
             val manager = requireNotNull(getSystemService(MediaProjectionManager::class.java))
@@ -1683,13 +1686,13 @@ class BridgeService : Service() {
             projectionCallback = callback
             current.registerCallback(callback, worker)
         }
-        check(active)
+        check(active && stillCurrent())
         check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.MICROPHONE && startNativeMicrophone()) {
             nativeMicrophone = true
         } else {
             startPlatformCapture(source) {
-                check(active)
+                check(active && stillCurrent())
                 check(remote == null || canApplyRemoteRoute(remote))
             }
         }
@@ -1796,8 +1799,10 @@ class BridgeService : Service() {
         false
     }
 
-    private fun captureRecoveryAllowed(): Boolean = active && !transportCapturePaused && !sendRoutePending &&
+    private fun captureStartAllowed(): Boolean = active && !sendRoutePending &&
         workerSendRequest.pending?.let { !it.enabled && isCurrentRouteRequest(it) } != true
+
+    private fun captureRecoveryAllowed(): Boolean = !transportCapturePaused && captureStartAllowed()
 
     private fun recoverNativeMicrophone(): Boolean {
         if (!nativeMicrophone || !captureRecoveryAllowed()) return false
@@ -1832,15 +1837,31 @@ class BridgeService : Service() {
             return
         }
         if (!transportCapturePaused || stats.peer == null) return
-        transportCapturePaused = false
-        if (source == null || sendRoutePending || !isCurrentSession(handle)) return
+        if (source == null) {
+            transportCapturePaused = false
+            return
+        }
+        val owner = workerLink ?: return
+        val revision = peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND)
+        fun stillCurrent(): Boolean = isCurrentSession(handle) &&
+            workerLink === owner && BridgeRuntime.desiredLink === owner &&
+            workerPlan?.source == source && captureStartAllowed() &&
+            peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === revision
+        if (!stillCurrent()) return
         try {
             requireCapturePermission(source)
-            openCapture(source, null, null)
+            openCapture(source, null, null, ::stillCurrent)
+            if (!stillCurrent()) {
+                closeCapture(retainProjection = source == AudioSource.PLAYBACK)
+                return
+            }
+            transportCapturePaused = false
         } catch (_: Exception) {
-            captureEnded(captureGeneration, "Could not resume audio capture.")
+            if (stillCurrent()) captureEnded(captureGeneration, "Could not resume audio capture.")
+            else closeCapture(retainProjection = source == AudioSource.PLAYBACK)
         } catch (_: LinkageError) {
-            captureEnded(captureGeneration, "Could not resume audio capture.")
+            if (stillCurrent()) captureEnded(captureGeneration, "Could not resume audio capture.")
+            else closeCapture(retainProjection = source == AudioSource.PLAYBACK)
         }
     }
 

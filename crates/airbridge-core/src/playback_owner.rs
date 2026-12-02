@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Weak,
 };
 
@@ -39,6 +39,17 @@ impl PlaybackOwner {
         })
     }
 
+    /// Check both native ownership and the route that rendered this buffer.
+    #[cfg(feature = "audio-latency")]
+    pub fn allows_timed_handoff(&self, timing: crate::PlaybackTiming) -> bool {
+        if timing.samples == 0 {
+            return self.allows_handoff();
+        }
+        self.allows_handoff() && self.session.upgrade().is_some_and(|s| {
+            timing.session == s.timing_session && timing.route_epoch == s.playout.recovery_epoch()
+        })
+    }
+
     /// Fence this output even if a device stop or join has yet to finish.
     pub fn revoke(&self) {
         if let Some(s) = self.session.upgrade() {
@@ -63,24 +74,42 @@ pub(super) struct State {
     retained_route: AtomicU64,
     retained_active_limit: AtomicU64,
     retained_age_limit: AtomicU64,
+    completed_readers: AtomicU64,
+    successor_after_reader: AtomicU64,
 }
 
 impl State {
+    pub(super) fn completed_reader_counter(&self) -> &AtomicU64 {
+        &self.completed_readers
+    }
+
+    pub(super) fn fence_readers(&self, reading: &AtomicBool) {
+        let completed = self.completed_readers.load(Ordering::Acquire);
+        if reading.load(Ordering::Acquire) {
+            self.successor_after_reader.store(completed.saturating_add(1), Ordering::Release);
+        }
+    }
+
+    pub(super) fn publication_ready(&self) -> bool {
+        self.completed_readers.load(Ordering::Acquire)
+            >= self.successor_after_reader.load(Ordering::Acquire)
+    }
+
     pub(super) fn active(&self) -> Option<u64> {
         let state = self.output.load(Ordering::Acquire);
         (state % 4 == 1).then_some(state)
     }
 
     pub(super) fn retain(&self, native: NativeOriginal, start: Instant) {
-        self.refresh(native, start);
+        self.refresh(native.received, start);
         self.retained_route.store(native.route, Ordering::Relaxed);
         self.retained.store(native.owner, Ordering::Release);
     }
 
-    pub(super) fn refresh(&self, native: NativeOriginal, start: Instant) {
-        let active_limit = active_ns(native.received.active, start)
+    pub(super) fn refresh(&self, received: EvidenceTime, start: Instant) {
+        let active_limit = active_ns(received.active, start)
             .saturating_add(LINK_TIMEOUT.as_nanos() as u64);
-        let age_limit = native.received.age.map_or(0, |at| {
+        let age_limit = received.age.map_or(0, |at| {
             at.ns().saturating_add(LINK_TIMEOUT.as_nanos() as u64)
         });
         self.retained_active_limit.store(active_limit, Ordering::Relaxed);

@@ -1085,9 +1085,9 @@ fn run_paired(
             if handoff.is_some() || route_superseded() || cancelled() {
                 Ok(EndpointStatus::Opening)
             } else {
-                stream.playback(session, &mut preroll, || {
+                stream.playback(session, &mut preroll, |timing| {
                     !route_superseded() && !cancelled()
-                        && playback_owner.as_ref().is_none_or(|owner| owner.allows_handoff())
+                        && playback_owner.as_ref().is_none_or(|owner| owner.allows_timed_handoff(timing))
                 })?;
                 Ok(EndpointStatus::Running)
             }
@@ -2119,7 +2119,7 @@ impl SoundStream {
         &mut self,
         session: &Session,
         preroll: &mut Option<airbridge_core::PlaybackPreroll>,
-        current: impl Fn() -> bool,
+        current: impl Fn(airbridge_core::PlaybackTiming) -> bool,
     ) -> Result<(), &'static str> {
         self.playback_startup
             .get_or_insert_with(|| session.begin_playback_startup());
@@ -2169,7 +2169,7 @@ impl SoundStream {
                     let marker = self
                         .presentation
                         .write_marker(&mut self.stream, timing, len);
-                    if !current() {
+                    if !current(timing) {
                         return Ok((false, None));
                     }
                     self.stream

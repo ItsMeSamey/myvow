@@ -681,8 +681,8 @@ fn obsolete_retained_callback_silences_its_delivery_without_discarding_rebound_p
         &mut codec::PrimaryEncoder::new().unwrap());
     rx.return_tick_with(s, t(7350), || t(7350));
     assert!(session.is_receive_only());
-    // Rebind after the old callback starts reading source operands but before
-    // it returns the buffer. New PCM is already enqueued on the new floor.
+    // Rebind once the old callback starts reading. Successor PCM is held
+    // until this specific callback finishes.
     let mut concurrent_floor = None;
     let mut pcm = [0; 96 * CHANNELS];
     let mut after = [0; 96 * CHANNELS];
@@ -695,8 +695,8 @@ fn obsolete_retained_callback_silences_its_delivery_without_discarding_rebound_p
                 if concurrent_floor.is_none() {
                     s.set_peer(Some(peer));
                     let floor = s.playback_floor.load(Ordering::Acquire);
-                    assert_eq!(s.enqueue_playback(&[1700; 2 * codec::FRAME_SAMPLES]),
-                        2 * codec::FRAME_SAMPLES);
+                    assert!(!s.playback_owner.publication_ready());
+                    assert_eq!(s.enqueue_playback(&[1700; codec::FRAME_SAMPLES]), 0);
                     concurrent_floor = Some(floor);
                 }
             },
@@ -706,7 +706,101 @@ fn obsolete_retained_callback_silences_its_delivery_without_discarding_rebound_p
     let floor = concurrent_floor.expect("the actually rendered callback must race reset");
     assert_eq!(old, Some(0));
     assert!(pcm.iter().all(|&sample| sample == 0));
+    let next_reader = crate::CallbackGuard::acquire_playback(s).unwrap();
+    assert!(s.playback_owner.publication_ready(),
+        "the next callback cannot keep the previous reader's fence alive");
+    assert_eq!(s.enqueue_playback(&[1700; 2 * codec::FRAME_SAMPLES]), 2 * codec::FRAME_SAMPLES);
+    drop(next_reader);
     assert_eq!(s.playback.write_cursor().wrapping_sub(floor), 2 * codec::FRAME_SAMPLES);
     assert!(session.pull_playback(&mut after) > 0);
     assert!(after.iter().any(|&sample| sample != 0));
+}
+
+#[test]
+fn quiet_current_ingress_retains_receive_and_fresh_echo_restores_transport_in_place() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    let scope = continue_on_socket(&mut rx, &session, base, true);
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    feed_current_audio(&session, &remote, &mut rx, peer, base, 7100, 0, 0..23,
+        &mut codec::PrimaryEncoder::new().unwrap());
+    let probe = |ms| {
+        let sent = t(ms);
+        let cookie = sent.active.duration_since(s.start).as_micros() as u64;
+        let token = s.rtt_evidence.begin(scope.generation, cookie, sent);
+        s.rtt_evidence.complete(token, true);
+        cookie
+    };
+    let old_cookie = probe(7349);
+    rx.return_tick_with(s, t(7350), || t(7350));
+    assert!(session.is_receive_only());
+
+    let before = (s.playout.recovery_epoch(), s.playback_floor.load(Ordering::Acquire),
+        s.playback.write_cursor(), rx.first_counter);
+    let span = crate::silence_run::SilenceSpan {
+        first: 23, end: 30, format: codec::PrimaryEncoding::new(64_000, 1).format, unit_bytes: 80,
+    };
+    with_control_clock(t(8_000).active, || {
+        receive(&mut rx, s, peer, t(8_000), seal(&remote, Kind::SilenceSpan, &span.bytes()));
+    });
+    assert_eq!(rx.returns.last.unwrap().active, t(8_000).active);
+    for tick in [9_500, 11_000, 12_500] {
+        with_control_clock(t(tick).active, || {
+            receive(&mut rx, s, peer, t(tick), seal(&remote, Kind::Ping, &tick.to_le_bytes()));
+            assert!(session.stats().receive_only && session.stats().rtt_ms.is_none());
+        });
+    }
+    let old_pong = seal(&remote, Kind::Pong, &(old_cookie | crate::PING_CAPABILITIES).to_le_bytes());
+    with_control_clock(t(12_510).active, || receive(&mut rx, s, peer, t(12_510), old_pong));
+    assert!(session.is_receive_only());
+
+    let cookie = probe(12_520);
+    with_control_clock(t(12_525).active, || {
+        receive(&mut rx, s, peer, t(12_525), seal(&remote, Kind::AudioRouteRequest,
+            &packet(12, AudioRoute::Send, AudioRouteIntent::StopLive as u8)));
+    });
+    let pong = seal(&remote, Kind::Pong, &(cookie | crate::PING_CAPABILITIES).to_le_bytes());
+    with_control_clock(t(12_530).active, || receive(&mut rx, s, peer, t(12_530), pong.clone()));
+    assert!(session.is_receive_only(), "a current Stop must win over positive transport proof");
+    session.revoke_capture_handoff();
+    let stop = session.take_audio_route_requests().pop().unwrap();
+    session.complete_audio_route_request(stop.request_id, AudioRouteResult::Applied);
+    with_control_clock(t(12_535).active, || {
+        receive(&mut rx, s, peer, t(12_535), pong);
+        assert!(!session.is_receive_only() && session.has_authenticated_peer());
+        assert_eq!(session.stats().rtt_ms, Some(10.0));
+        assert_eq!(session.push_capture(&[100; codec::FRAME_SAMPLES]), 0);
+    });
+    assert_eq!(rx.returns.generation, scope.generation);
+    assert_eq!((s.playout.recovery_epoch(), s.playback_floor.load(Ordering::Acquire),
+        s.playback.write_cursor(), rx.first_counter), before);
+}
+
+#[test]
+fn rebind_before_retained_callback_read_defers_successor_publication_once() {
+    let (session, remote, mut rx, peer, base) = bound();
+    let s = &session.inner;
+    let t = |ms| EvidenceTime::model(base + Duration::from_millis(ms));
+    continue_on_socket(&mut rx, &session, base, false);
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+    feed_current_audio(&session, &remote, &mut rx, peer, base, 7100, 0, 0..23,
+        &mut codec::PrimaryEncoder::new().unwrap());
+    rx.return_tick_with(s, t(7350), || t(7350));
+    crate::tests::primary_return_blackout::on_before_playback_read(move |s| {
+        assert!(s.playback_reading.load(Ordering::Acquire));
+        s.set_peer(Some(peer));
+        assert!(!s.playback_owner.publication_ready());
+        assert_eq!(s.enqueue_playback(&[1400; codec::FRAME_SAMPLES]), 0);
+    });
+    let mut pcm = [1; 240 * CHANNELS];
+    assert_eq!(session.pull_playback(&mut pcm), 0);
+    assert!(pcm.iter().all(|&sample| sample == 0));
+    let next_callback = crate::CallbackGuard::acquire_playback(s).unwrap();
+    assert!(s.playback_owner.publication_ready());
+    assert_eq!(s.enqueue_playback(&[1400; 2 * codec::FRAME_SAMPLES]), 2 * codec::FRAME_SAMPLES);
+    drop(next_callback);
+    assert!(session.pull_playback(&mut pcm) != 0);
 }

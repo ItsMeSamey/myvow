@@ -1106,7 +1106,7 @@ unsafe extern "C" fn render(
     // already-started callback look newer when its result gets published.
     let window_start = callback.output_shortfall.window_start();
     let (timing, shortfall) = session.pull_playback_timed_for_output(output, callback.route_id);
-    if callback.playback_owner.as_ref().is_some_and(|owner| !owner.allows_handoff()) {
+    if callback.playback_owner.as_ref().is_some_and(|owner| !owner.allows_timed_handoff(timing)) {
         output.fill(0);
         callback.finish_output(frames as u64, false);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;

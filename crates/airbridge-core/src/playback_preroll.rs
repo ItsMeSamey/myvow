@@ -145,7 +145,7 @@ impl PlaybackPreroll {
         let Some(shared) = engine.upgrade() else {
             return false;
         };
-        let Some(_guard) = CallbackGuard::acquire(&shared.playback_reading) else {
+        let Some(_guard) = CallbackGuard::acquire_playback(&shared) else {
             return false;
         };
         shared
@@ -294,7 +294,7 @@ impl PlaybackStartup {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
-        let Some(_read) = CallbackGuard::acquire(&shared.playback_reading) else {
+        let Some(_read) = CallbackGuard::acquire_playback(&shared) else {
             return false;
         };
         let Ok(_publication) = shared.playback_publication.try_lock() else {
@@ -328,7 +328,7 @@ impl PlaybackStartup {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
-        let Some(_read) = CallbackGuard::acquire(&shared.playback_reading) else {
+        let Some(_read) = CallbackGuard::acquire_playback(&shared) else {
             return false;
         };
         let Ok(_publication) = shared.playback_publication.try_lock() else {

@@ -1753,7 +1753,7 @@ impl Session {
         // itself after the callback spends time rendering its ordinary prefix.
         let s = &self.inner;
         let device_generation = s.playout.device_generation();
-        let Some(_guard) = CallbackGuard::acquire(&s.playback_reading) else {
+        let Some(_guard) = CallbackGuard::acquire_playback(s) else {
             if samples.len() >= CHANNELS {
                 s.invalidate_standby();
                 if rendering && !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
@@ -1772,8 +1772,13 @@ impl Session {
             return None;
         };
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
+        let route = s.playout.recovery_epoch();
         let retained = s.playback_owner.retained_id();
         if !s.playback_live() {
+            if retained != 0 || !s.playback_owner.publication_ready() {
+                samples.fill(0);
+                return Some(finish(playout::Rendered::default(), false));
+            }
             s.invalidate_standby();
             s.playout.stop_device_buffer();
             s.playback.break_demand_continuity();
@@ -1784,6 +1789,8 @@ impl Session {
             return Some(result);
         }
 
+        #[cfg(test)]
+        tests::primary_return_blackout::before_playback_read(s);
         s.playout.apply_reset();
         s.playback
             .discard_before(s.playback_floor.load(Ordering::Acquire));
@@ -1803,8 +1810,9 @@ impl Session {
             .render_with_support::<TRACE>(&s.playback, samples, s.playout_target_frames(), support);
         // An owner may be revoked while the callback is rendering.
         let current = s.playback_owner.retained_id();
-        if (retained != 0 && (retained != current
-            || binding != s.audio_evidence.link_generation.load(Ordering::Acquire)))
+        if (retained != 0 && (s.playback_owner.active() != Some(retained)
+            || binding != s.audio_evidence.link_generation.load(Ordering::Acquire)
+            || route != s.playout.recovery_epoch() || !s.playback_live()))
             || (current != 0 && !s.retained_playback_live())
         {
             s.playback.end_demand_callback();
@@ -2082,18 +2090,27 @@ impl Drop for Session {
     }
 }
 
-struct CallbackGuard<'a>(&'a AtomicBool);
+struct CallbackGuard<'a>(&'a AtomicBool, Option<&'a AtomicU64>);
 
 impl<'a> CallbackGuard<'a> {
     fn acquire(flag: &'a AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        Some(Self(flag))
+        Some(Self(flag, None))
+    }
+
+    fn acquire_playback(s: &'a Shared) -> Option<Self> {
+        let mut guard = Self::acquire(&s.playback_reading)?;
+        guard.1 = Some(s.playback_owner.completed_reader_counter());
+        Some(guard)
     }
 }
 
 impl Drop for CallbackGuard<'_> {
     fn drop(&mut self) {
+        if let Some(completed) = self.1 {
+            completed.fetch_add(1, Ordering::Release);
+        }
         self.0.store(false, Ordering::Release);
     }
 }
@@ -2224,10 +2241,12 @@ impl Shared {
     }
 
     fn retained_playback_live(&self) -> bool {
-        self.playback_owner.retained() && !self.stopped.load(Ordering::Acquire)
-            && self.playback_owner.retained_live(
-                self.playout.recovery_epoch(), self.start, return_probe::deadline_now(),
-            )
+        self.playback_owner.retained() && self.retained_playback_live_at(return_probe::deadline_now())
+    }
+
+    fn retained_playback_live_at(&self, now: EvidenceTime) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && self.playback_owner.retained_live(self.playout.recovery_epoch(), self.start, now)
     }
 
     fn playback_live(&self) -> bool {
@@ -2318,7 +2337,7 @@ impl Shared {
         // Only the receiver and route control take this lock. A reset either includes
         // this write in its discard floor or makes the producer's epoch stale.
         let _publication = self.playback_publication.lock().unwrap();
-        if route_epoch != self.playout.recovery_epoch()
+        if route_epoch != self.playout.recovery_epoch() || !self.playback_owner.publication_ready()
             || (self.playback_owner.retained() && !self.playback_live())
         {
             return 0;
@@ -2504,6 +2523,7 @@ impl Shared {
             if !reset_after_publication {
                 // Fence the old device before the new ordinary binding can
                 // read from the same physical output queue.
+                self.playback_owner.fence_readers(&self.playback_reading);
                 self.playback_owner.clear_retained();
                 self.reset_playback();
                 self.routes.set_starts_paused(false);
@@ -2942,10 +2962,6 @@ fn transmit_with_clock_guarded(
                         |addr, kind, body| try_repeat(addr, kind, body, Some(&current)),
                         generation,
                     );
-                    // A verified handshake can restore the ordinary binding.
-                    if matches!(s.mode, Mode::Join(_)) {
-                        try_repeat(peer.addr, Kind::Hello, &[], Some(&current));
-                    }
                     heartbeat = now + HEARTBEAT;
                 }
                 s.routes.transmit(peer.epoch, now, |kind, body| {
@@ -3688,8 +3704,8 @@ impl Receiver {
 
     fn expiry_due(&self, now: Instant) -> bool {
         if self.returns.receive_only {
-            return self.returns.native_original
-                .is_none_or(|native| now.saturating_duration_since(native.received.active) >= LINK_TIMEOUT);
+            return self.returns.last
+                .is_none_or(|last| now.saturating_duration_since(last.active) >= LINK_TIMEOUT);
         }
         self.peer.is_some()
             && self
@@ -3725,15 +3741,50 @@ impl Receiver {
         let generation = self.returns.generation;
         let current_scope = || s.return_scope(generation, s.capture_source.load(Ordering::Acquire));
         let scope = current_scope();
-        let live = |address: &PeerAddress| {
+        let live_binding = |address: &PeerAddress| {
             address.current == Some(peer)
                 && !address.retired_unbound
                 && s.audio_evidence.link_generation.load(Ordering::Acquire) == scope.generation
                 && !s.stopped.load(Ordering::Acquire)
-                && current_scope() == scope
+                && !s.remote_disconnected.load(Ordering::Acquire)
         };
+        let live = |address: &PeerAddress| live_binding(address) && current_scope() == scope;
         if self.returns.receive_only {
-            if s.retained_playback_live() && self.current_native_output(s, now).is_some() {
+            if s.retained_playback_live_at(now) {
+                let evidence = self.returns.receive_only_confirmation
+                    .or_else(|| s.rtt_evidence.fence().zip(now.age));
+                self.returns.receive_only_confirmation = evidence;
+                if let Some((echo, rtt)) = evidence.and_then(|(fence, entered)| {
+                    s.rtt_evidence.confirmed_after(generation, fence, entered, now)
+                }) {
+                    let Some(address) = s.try_peer_address() else { return; };
+                    if s.routes.resume_starts_if(|stop_deadline| {
+                        let committed = commit();
+                        live(&address) && s.retained_playback_live_at(committed)
+                            && stop_deadline.is_none_or(|end| committed.active >= end)
+                            && committed.active >= echo.active
+                            && echo.age.is_some_and(|age| {
+                                committed.age_since(age).is_some_and(|age| age <= Duration::from_millis(750))
+                            })
+                    }) {
+                        self.returns.receive_only = false;
+                        self.returns.receive_only_confirmation = None;
+                        let confirmed = self.returns.last.filter(|last| last.active > echo.active)
+                            .unwrap_or(echo);
+                        self.returns.last = Some(confirmed);
+                        self.last_seen = confirmed.active;
+                        s.rtt_micros.store(rtt + 1, Ordering::Relaxed);
+                        let observed = echo.active.saturating_duration_since(s.start).as_millis() as u64;
+                        s.rtt_observed_ms.store(1 + observed, Ordering::Release);
+                        // Only transport recovered. Source revocation and
+                        // platform consent remain independently authoritative.
+                        s.connected.store(true, Ordering::Release);
+                        s.playback_owner.clear_retained();
+                        s.return_path.clear();
+                        drop(address);
+                        s.wake_sender();
+                    }
+                }
                 return;
             }
         } else if let Some(mut episode) = self.returns.episode {
@@ -3849,7 +3900,7 @@ impl Receiver {
         if self.returns.episode.is_some_and(|episode| episode.continuing) {
             let Some(address) = s.try_peer_address() else { return; };
             let committed = commit();
-            if live(&address) {
+            if live_binding(&address) {
                 if let Some(native) = self.current_native_output(s, committed).filter(|native| {
                     self.returns.episode.is_some_and(|episode| {
                         episode.expired(committed) && native.received.active > episode.original_entry.active
@@ -3857,14 +3908,16 @@ impl Receiver {
                                 .is_some_and(|(received, entered)| received > entered)
                     })
                 }) {
-                    // The outgoing grant's original clock already expired.
-                    // Publish RX first so a callback cannot see a false gap.
+                    // The outgoing transport probe reached its original cutoff.
+                    // Preserve RX before closing the ordinary transport path.
                     s.playback_owner.retain(native, s.start);
                     s.connected.store(false, Ordering::Release);
                     s.routes.set_starts_paused(true);
                     s.discard_unconfirmed_capture();
                     self.returns.episode = None;
                     self.returns.receive_only = true;
+                    self.returns.last = Some(native.received);
+                    self.returns.receive_only_confirmation = s.rtt_evidence.fence().zip(committed.age);
                     drop(address);
                     s.wake_sender();
                     return;
@@ -4173,6 +4226,9 @@ impl Receiver {
         let Some(peer) = self.peer else {
             return false;
         };
+        if !s.playback_owner.publication_ready() {
+            return self.opus.active();
+        }
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let owner = s.playback_owner.active();
         self.sync_playback_policy(s);
@@ -4317,9 +4373,6 @@ impl Receiver {
                 let native = playback_owner::NativeOriginal { owner, route, received };
                 if native.fresh(return_probe::now()) {
                     self.returns.native_original = Some(native);
-                    if self.returns.receive_only {
-                        s.playback_owner.refresh(native, s.start);
-                    }
                 }
             }
         }
@@ -4474,7 +4527,7 @@ impl Receiver {
             }
             self.latest_bound_counter = self.latest_bound_counter.max(frame.nonce_sequence);
             // Renewed Hello and unverified Confirm traffic cannot extend an old link.
-            if !self.returns.receive_only && !matches!(
+            if !matches!(
                 frame.kind,
                 Kind::Hello | Kind::Challenge | Kind::Confirm | Kind::Established
             ) {
@@ -4489,7 +4542,19 @@ impl Receiver {
                     }
                     accepted
                 } else { handled_at };
-                if self.returns.ordinary(feedback_ingress,accepted_at) {
+                if self.returns.receive_only {
+                    if s.retained_playback_live_at(accepted_at)
+                        && self.returns.last.is_some_and(|last| {
+                            feedback_ingress.active > last.active && feedback_ingress.age > last.age
+                        })
+                        && feedback_ingress.age.is_some_and(|at| accepted_at.fresh(at, LINK_TIMEOUT))
+                        && accepted_at.active.checked_duration_since(feedback_ingress.active)
+                            .is_some_and(|age| age < LINK_TIMEOUT)
+                    {
+                        self.returns.last = Some(feedback_ingress);
+                        s.playback_owner.refresh(feedback_ingress, s.start);
+                    }
+                } else if self.returns.ordinary(feedback_ingress, accepted_at) {
                     self.last_seen = self.returns.last.unwrap().active;
                 }
                 self.activity.handled(frame.kind, handled_at.active);
@@ -4597,7 +4662,7 @@ impl Receiver {
                         self.receive_silence(s, span, now);
                     }
                 }
-                Kind::Pong if !self.returns.receive_only => {
+                Kind::Pong => {
                     let received_us = s.elapsed_micros();
                     #[cfg(test)]
                     let received_us = received_at.map_or(received_us, |at| at.saturating_duration_since(s.start).as_micros() as u64);
@@ -4613,7 +4678,7 @@ impl Receiver {
                     {
                         let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
                         s.rtt_evidence.pong_with_echo(generation,sent_at,feedback_ingress,rtt,rtt_evidence::Echo::observed(frame.payload,sent_at));
-                        if self.returns.episode.is_none() {
+                        if self.returns.episode.is_none() && !self.returns.receive_only {
                             s.rtt_micros.store(rtt + 1, Ordering::Relaxed);
                             s.rtt_observed_ms
                                 .store(1 + received_us / 1000, Ordering::Release);
@@ -4673,7 +4738,7 @@ impl Receiver {
                 }
                 _ => {}
             }
-            if self.returns.poll_before_drain(handled_at) {
+            if self.returns.receive_only || self.returns.poll_before_drain(handled_at) {
                 self.return_tick(s, handled_at);
             }
             return;

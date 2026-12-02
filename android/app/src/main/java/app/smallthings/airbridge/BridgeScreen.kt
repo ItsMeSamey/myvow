@@ -1591,7 +1591,7 @@ internal class BridgeScreen(
         }
 
         val status = when {
-            stats?.receiveOnly == true -> "Receiving audio · Sending paused"
+            stats?.receiveOnly == true -> "Sending paused"
             reconnecting ->
                 "${selected?.name ?: discovery.reconnectingName.orEmpty()} · Reconnecting…"
             lastState.phase == Phase.STOPPING -> "Disconnecting…"

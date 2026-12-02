@@ -2309,7 +2309,7 @@ fn selected_peer(app: &App) -> Option<&Peer> {
 
 fn selected_status(app: &App) -> Option<&'static str> {
     if app.live.as_ref().is_some_and(|live| live.stats.receive_only) {
-        Some("Receiving audio · Sending paused")
+        Some("Sending paused")
     } else if app.recovering().is_some() {
         Some("Reconnecting")
     } else if app

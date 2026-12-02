@@ -31,7 +31,8 @@ impl codec::DemandOutput for Shared {
                 return None;
             }
         }
-        if eligible != Some(route) || route != receipt.route || deadline > expires
+        if !self.playback_owner.publication_ready()
+            || eligible != Some(route) || route != receipt.route || deadline > expires
             || self.stopped.load(Ordering::Acquire) || !self.playback_live()
         {
             return None;

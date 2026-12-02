@@ -203,7 +203,7 @@ impl Shared {
         let floor = self.playback_floor.load(Ordering::Acquire);
         let prefilled = self.playback.output_depths(floor).1 >= FRAME_SAMPLES && self.standby_route_exists(route);
         if self.stopped.load(Ordering::Acquire)
-            || !self.playback_live()
+            || !self.playback_live() || !self.playback_owner.publication_ready()
             || !prefilled && self.playout.playing_route() != Some(route)
             || self.playback_reading.load(Ordering::Acquire)
             || self.playback.len() > playout::BUFFER_SAMPLES - FRAME_SAMPLES
