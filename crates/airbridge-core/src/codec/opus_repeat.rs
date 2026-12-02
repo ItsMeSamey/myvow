@@ -1,5 +1,9 @@
 use super::*;
 
+// Match the ordinary Opus disorder window. Only the native LC3 queue can
+// extend beyond it. Compressed storage is capped at 12 * MAX_PACKET bytes.
+pub(super) const OPUS_REPEAT_WINDOW: usize = MAX_REORDER as usize;
+
 pub(crate) fn is_opus_record(body: &[u8]) -> bool {
     body.first_chunk::<HEADER>()
         .and_then(|header| PrimaryFormat::from_header(u32::from_le_bytes(*header)))
@@ -7,9 +11,17 @@ pub(crate) fn is_opus_record(body: &[u8]) -> bool {
 }
 
 pub(super) struct OpusRepeat {
-    block: Block,
+    sequence: u64,
     route: u64,
+    received: Instant,
+    data: [u8; MAX_PACKET],
+    len: usize,
+    tag: Option<AudioTag>,
     conflicting: bool,
+}
+
+fn repeat_index(sequence: u64) -> usize {
+    (sequence % OPUS_REPEAT_WINDOW as u64) as usize
 }
 
 impl Playback {
@@ -26,8 +38,9 @@ impl Playback {
             return Arrival::Ignored;
         };
         let sequence = unwrap_sequence(u64::from(word & SEQUENCE_MASK), Some(next));
-        if sequence != next
-            || now > deadline
+        if sequence < next
+            || sequence - next >= OPUS_REPEAT_WINDOW as u64
+            || (sequence == next && now > deadline)
             || !self.can_repeat_opus()
             || word & (SIGNAL | REPAIR | LONG_NEXT) != SIGNAL
             || self.blocks.iter().any(|block| block.sequence == sequence)
@@ -39,35 +52,25 @@ impl Playback {
         #[cfg(feature = "audio-latency")]
         let tag = tag.filter(|tag| tag.frame < FRAME_SAMPLES / CHANNELS);
 
-        if let Some(repeat) = self
-            .opus_repeat
+        let slot = &mut self.opus_repeats[repeat_index(sequence)];
+        if let Some(repeat) = slot
             .as_mut()
-            .filter(|repeat| repeat.route == route && repeat.block.sequence == sequence)
+            .filter(|repeat| repeat.route == route && repeat.sequence == sequence)
         {
-            repeat.conflicting |=
-                repeat.block.parts().primary() != bytes || repeat.block.tag != tag;
+            repeat.conflicting |= &repeat.data[..repeat.len] != bytes || repeat.tag != tag;
             return Arrival::Ignored;
         }
+        // Within the live window no two ordinals have the same index.
+        // A retired ordinal at this index can be overwritten.
         let mut data = [0; MAX_PACKET];
         data[..bytes.len()].copy_from_slice(bytes);
-        self.opus_repeat = Some(OpusRepeat {
-            block: Block {
-                signal: true,
-                delivery: Delivery::Repeat,
-                format: PrimaryFormat::Opus,
-                sequence,
-                received: now,
-                first_received: now,
-                expires: deadline,
-                repeat_decision_limit: None,
-                slots: 1,
-                next_slots: 1,
-                data,
-                len: bytes.len(),
-                protected: false,
-                tag,
-            },
+        *slot = Some(OpusRepeat {
+            sequence,
             route,
+            received: now,
+            data,
+            len: bytes.len(),
+            tag,
             conflicting: false,
         });
         Arrival::Repeat
@@ -82,23 +85,44 @@ impl Playback {
     ) -> Option<Block> {
         // Keep the copy out of the native queue until the ordinary source decision.
         // A candidate never supplies future-packet FEC or opens a longer wait.
-        let repeat = self.opus_repeat.take()?;
+        let slot = &mut self.opus_repeats[repeat_index(sequence)];
+        if slot
+            .as_ref()
+            .is_none_or(|repeat| repeat.sequence != sequence)
+        {
+            return None;
+        }
+        let repeat = slot.take().unwrap();
         if !ordinary_missing
             || repeat.conflicting
             || !self.can_repeat_opus()
             || self.measured_hold.route != Some(repeat.route)
-            || repeat.block.sequence != sequence
-            || repeat.block.received > deadline
+            || repeat.received > deadline
         {
             return None;
         }
         self.decoder
             .decode_opus_repeat(
                 &mut self.opus_repeat_decoder,
-                repeat.block.parts().primary(),
+                &repeat.data[..repeat.len],
                 pcm,
             )
-            .then_some(repeat.block)
+            .then_some(Block {
+                signal: true,
+                delivery: Delivery::Repeat,
+                format: PrimaryFormat::Opus,
+                sequence,
+                received: repeat.received,
+                first_received: repeat.received,
+                expires: deadline,
+                repeat_decision_limit: None,
+                slots: 1,
+                next_slots: 1,
+                data: repeat.data,
+                len: repeat.len,
+                protected: false,
+                tag: repeat.tag,
+            })
     }
 
     fn can_repeat_opus(&self) -> bool {

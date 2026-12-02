@@ -2,13 +2,17 @@ use super::*;
 use crate::{OpusSignal, SendChannels};
 
 fn packets() -> Vec<Vec<u8>> {
+    encode_packets(0)
+}
+
+fn encode_packets(loss_percent: i32) -> Vec<Vec<u8>> {
     let mut encoder = Encoder::new().unwrap();
     encoder
         .configure_input(SendChannels::Stereo, OpusSignal::Music)
         .unwrap();
     let rate = Rate {
         bitrate: 96_000,
-        loss_percent: 0,
+        loss_percent,
     };
     let frames = FRAME_SAMPLES / CHANNELS;
     (0..6)
@@ -231,8 +235,16 @@ fn opus_repeat_cannot_open_cold_or_retired_source_or_bypass_the_cutoff() {
     assert_eq!(source, 2);
     let before = due - Duration::from_millis(1);
     let after = due + Duration::from_millis(1);
+    let mut outside = packets[3].clone();
+    outside[..HEADER].copy_from_slice(&typed_header(
+        source + MAX_REORDER,
+        true,
+        1,
+        PrimaryFormat::Opus,
+        false,
+    ));
     assert_eq!(
-        playback.ingest_repeat(&packets[3], before, None),
+        playback.ingest_repeat(&outside, before, None),
         Arrival::Ignored
     );
     assert_eq!(
@@ -293,4 +305,162 @@ fn failed_opus_repeat_decode_leaves_live_plc_and_return_identical() {
         1
     );
     assert_eq!(pcm, expected);
+}
+
+#[test]
+fn buffered_opus_repeat_waits_through_two_ordinary_source_decisions() {
+    let packets = packets();
+    let start = Instant::now();
+    let mut baseline = make_playback(start).with_protection_floor(100);
+    let mut repaired = make_playback(start).with_protection_floor(100);
+    for playback in [&mut baseline, &mut repaired] {
+        assert_eq!(playback.hold(), Duration::from_millis(36));
+        for (sequence, packet) in packets[..4].iter().enumerate() {
+            native(playback, packet, start + FRAME_TIME * sequence as u32, None);
+        }
+        assert!(!render(playback, start + Duration::from_millis(36)).1);
+    }
+    native(
+        &mut baseline,
+        &packets[4],
+        start + FRAME_TIME * 4,
+        source_tag(),
+    );
+    for playback in [&mut baseline, &mut repaired] {
+        assert!(!render(playback, start + Duration::from_millis(46)).1);
+    }
+    let copy_at = start + FRAME_TIME * 4 + Duration::from_millis(7);
+    let (source, due) = repaired.source_deadline_for_test().unwrap();
+    assert_eq!(source, 2);
+    assert_eq!(repaired.highest_received, Some(3));
+    assert_eq!(
+        repaired.ingest_repeat(&packets[4], copy_at, source_tag()),
+        Arrival::Repeat
+    );
+    assert_eq!(repaired.source_deadline_for_test(), Some((source, due)));
+    assert_eq!(repaired.highest_received, Some(3));
+    assert_eq!(repaired.blocks.len(), 2);
+    for sequence in 2..=4 {
+        let (actual, due) = repaired.source_deadline_for_test().unwrap();
+        assert_eq!(actual, sequence);
+        assert_eq!(baseline.source_deadline_for_test(), Some((actual, due)));
+        assert_eq!(render(&mut repaired, due), render(&mut baseline, due));
+    }
+    assert_eq!(
+        repaired.decode_evidence.repeat_frames,
+        (FRAME_SAMPLES / CHANNELS) as u64
+    );
+    assert_eq!(repaired.hold(), Duration::from_millis(36));
+    assert_eq!(
+        repaired.source_deadline_for_test(),
+        baseline.source_deadline_for_test()
+    );
+}
+
+#[test]
+fn opus_repeat_window_matches_the_native_disorder_boundary() {
+    let packets = packets();
+    let start = Instant::now();
+    let mut playback = make_playback(start);
+    warm(&mut playback, &packets, start);
+    let (next, due) = playback.source_deadline_for_test().unwrap();
+    let make_packet = |sequence| {
+        let mut packet = packets[2].clone();
+        packet[..HEADER].copy_from_slice(&typed_header(
+            sequence,
+            true,
+            1,
+            PrimaryFormat::Opus,
+            false,
+        ));
+        packet
+    };
+    let at = due - Duration::from_millis(1);
+    let edge = next + MAX_REORDER - 1;
+    let reanchor = next + MAX_REORDER;
+    assert_eq!(
+        playback.ingest_repeat(&make_packet(edge), at, None),
+        Arrival::Repeat
+    );
+    assert_eq!(
+        playback.ingest_repeat(&make_packet(reanchor), at, None),
+        Arrival::Ignored
+    );
+    assert_eq!(playback.source_deadline_for_test(), Some((next, due)));
+    assert_eq!(playback.highest_received, Some(next - 1));
+    assert!(playback.blocks.is_empty());
+    assert!(std::mem::size_of_val(&playback.opus_repeats) < 4096);
+    native(&mut playback, &make_packet(reanchor), at, None);
+    assert!(playback.opus_repeats.iter().all(Option::is_none));
+    assert_eq!(playback.next, Some(reanchor));
+}
+
+#[test]
+fn future_candidate_is_rechecked_against_its_own_cutoff() {
+    let packets = packets();
+    let start = Instant::now();
+    let mut playback = make_playback(start);
+    warm(&mut playback, &packets, start);
+    let (source, due) = playback.source_deadline_for_test().unwrap();
+    assert_eq!(source, 2);
+    let now = due + FRAME_TIME + Duration::from_millis(1);
+    assert_eq!(
+        playback.ingest_repeat(&packets[3], now, None),
+        Arrival::Repeat
+    );
+    let mut outputs = 0;
+    playback.drain(now, |_, concealed| {
+        assert!(concealed);
+        outputs += 1;
+    });
+    assert_eq!(outputs, 2);
+    assert_eq!(playback.decode_evidence.repeat_frames, 0);
+    assert!(playback.opus_repeat_decoder.is_none());
+}
+
+#[test]
+fn exact_copy_precedes_real_bundled_fec_without_becoming_a_fec_carrier() {
+    let packets = encode_packets(25);
+    let start = Instant::now();
+    let mut reference = make_playback(start);
+    let mut copied = make_playback(start);
+    let mut fec = make_playback(start);
+    let mut later_copy_only = make_playback(start);
+    for playback in [&mut reference, &mut copied, &mut fec, &mut later_copy_only] {
+        warm(playback, &packets, start);
+    }
+    let (source, due) = fec.source_deadline_for_test().unwrap();
+    assert_eq!(source, 2);
+    let original_at = due - JITTER_HOLD;
+    let successor_at = due - Duration::from_millis(1);
+    assert_eq!(Decoder::packet_lbrr(&packets[3][HEADER..]), 1);
+    assert_eq!(
+        later_copy_only.ingest_repeat(&packets[3], successor_at, None),
+        Arrival::Repeat
+    );
+    assert!(later_copy_only.blocks.is_empty());
+    native(&mut reference, &packets[2], original_at, None);
+    assert_eq!(
+        copied.ingest_repeat(&packets[2], original_at + Duration::from_millis(3), None),
+        Arrival::Repeat,
+    );
+    for playback in [&mut reference, &mut copied, &mut fec] {
+        native(playback, &packets[3], successor_at, None);
+    }
+    assert_eq!(render(&mut reference, due), render(&mut copied, due));
+    render(&mut fec, due);
+    assert!(
+        fec.decode_evidence.fec_frames > 0,
+        "fixture must exercise real LBRR"
+    );
+    assert_eq!(fec.decode_evidence.repeat_frames, 0);
+    assert_eq!(
+        copied.decode_evidence.repeat_frames,
+        (FRAME_SAMPLES / CHANNELS) as u64
+    );
+    assert!(render(&mut later_copy_only, due).1);
+    assert_eq!(later_copy_only.decode_evidence.fec_frames, 0);
+    let (first, due) = later_copy_only.source_deadline_for_test().unwrap();
+    assert_eq!(first, 3);
+    assert!(!render(&mut later_copy_only, due).1);
 }

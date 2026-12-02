@@ -62,6 +62,7 @@ impl PrimaryDecoder {
     }
 
     /// A failed optional decode must leave the live state available for FEC or PLC.
+    /// The decode worker lazily allocates and reuses one Opus state for this purpose.
     pub(super) fn decode_opus_repeat(
         &mut self,
         scratch: &mut Option<super::Decoder>,

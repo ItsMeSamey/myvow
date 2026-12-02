@@ -33,7 +33,7 @@ pub(crate) use primary_decode::PrimaryDecoder;
 pub(crate) use primary_encode::{PrimaryEncoder, PrimaryEncoding};
 mod opus_fixture;
 mod opus_repeat;
-use opus_repeat::OpusRepeat;
+use opus_repeat::{OPUS_REPEAT_WINDOW, OpusRepeat};
 pub(crate) use opus_repeat::is_opus_record;
 #[cfg(test)]
 use libopus_sys as opus;
@@ -751,7 +751,7 @@ struct IdleBoundary {
 
 pub(crate) struct Playback {
     decoder: PrimaryDecoder,
-    opus_repeat: Option<OpusRepeat>,
+    opus_repeats: [Option<OpusRepeat>; OPUS_REPEAT_WINDOW],
     opus_repeat_decoder: Option<Decoder>,
     opus_repeat_ready: bool,
     standby_decoder: Option<PrimaryDecoder>,
@@ -873,7 +873,7 @@ impl Playback {
     pub(crate) fn new(decoder: PrimaryDecoder, now: Instant) -> Self {
         Self {
             decoder,
-            opus_repeat: None,
+            opus_repeats: std::array::from_fn(|_| None),
             opus_repeat_decoder: None,
             opus_repeat_ready: false,
             standby_decoder: None,
@@ -924,7 +924,7 @@ impl Playback {
     }
 
     pub(crate) fn reset(&mut self, now: Instant) {
-        self.opus_repeat = None;
+        self.opus_repeats = std::array::from_fn(|_| None);
         self.opus_repeat_decoder = None;
         self.opus_repeat_ready = false;
         self.open_source = None;
@@ -1068,7 +1068,7 @@ impl Playback {
     }
 
     fn reset_measured_hold(&mut self) {
-        self.opus_repeat = None;
+        self.opus_repeats = std::array::from_fn(|_| None);
         self.opus_repeat_ready = false;
         self.measured_hold = MeasuredHold::default();
         self.hold_recovery.invalidate_release_proof();
@@ -2315,6 +2315,7 @@ impl Playback {
                 self.schedule.awaiting_first_reader = true;
                 self.schedule.wake = None;
                 self.deadline = None;
+                self.opus_repeats = std::array::from_fn(|_| None);
                 return;
             }
             if let Some(restart) = self.schedule.restart_history {
@@ -2678,6 +2679,7 @@ impl Playback {
                     self.opus_repeat_ready = block.format == PrimaryFormat::Opus
                         && block.slots == 1
                         && block.next_slots == 1
+                        && block.signal
                         && valid;
                 }
                 self.quiet.anticipate(sequence, &block, now, valid && original_at.is_some());
