@@ -275,6 +275,12 @@ pub struct PeerNotice {
     pub message: Notice,
 }
 
+struct ActionPeerNotice {
+    notice: PeerNotice,
+    until: Instant,
+    connect_rejection: bool,
+}
+
 enum ActionTarget {
     Global,
     Peer(Option<Peer>),
@@ -464,6 +470,10 @@ impl DaemonSnapshot {
         self.live
             .as_ref()
             .filter(|live| live.stats.peer.is_some() && self.recovering.is_none())
+    }
+
+    fn active_peer(&self) -> Option<&Peer> {
+        self.active_live()?.peer.as_ref()
     }
 
     pub fn selected_device(&self) -> Option<&Peer> {
@@ -1021,7 +1031,7 @@ pub struct App {
     service_actions: Vec<ServiceAction>,
     service_controls: (bool, bool),
     manual_refresh_until: Option<Instant>,
-    action_peer_notices: BTreeMap<String, (PeerNotice, Instant)>,
+    action_peer_notices: BTreeMap<String, ActionPeerNotice>,
     seek: Option<SeekDraft>,
     preference_draft: Option<PreferenceDraft>,
     preference_edits: Vec<PendingPreferenceEdit>,
@@ -1164,6 +1174,11 @@ impl App {
 
         let before = std::mem::replace(&mut self.state, state);
         let current = &self.state;
+        if let Some(peer) = current.active_peer() {
+            // A remembered peer can reconnect without a new frontend action.
+            self.action_peer_notices
+                .retain(|id, notice| id != &peer.id || !notice.connect_rejection);
+        }
         self.codec_edits.retain(|(peer_id, _), (_, owner, _)| {
             current.saved_device(peer_id).is_some()
                 && current
@@ -1628,15 +1643,25 @@ impl App {
         match action.target {
             ActionTarget::Global => self.show_error(message),
             ActionTarget::Peer(Some(peer)) => {
+                let connect_rejection = matches!(action.command, DaemonCommand::Connect { .. });
+                if connect_rejection
+                    && self
+                        .state
+                        .active_peer()
+                        .is_some_and(|active| active.id == peer.id)
+                {
+                    return;
+                }
                 self.action_peer_notices.insert(
                     peer.id.clone(),
-                    (
-                        PeerNotice {
+                    ActionPeerNotice {
+                        notice: PeerNotice {
                             peer,
                             message: Notice::Error(message),
                         },
-                        Instant::now() + PEER_NOTICE_WINDOW,
-                    ),
+                        until: Instant::now() + PEER_NOTICE_WINDOW,
+                        connect_rejection,
+                    },
                 );
             }
             ActionTarget::Peer(None) => {}
@@ -1648,12 +1673,12 @@ impl App {
         let daemon = self.state.peer_notice.as_ref().filter(move |notice| {
             self.action_peer_notices
                 .get(&notice.peer.id)
-                .is_none_or(|(_, until)| now >= *until)
+                .is_none_or(|action| now >= action.until)
         });
         self.action_peer_notices
             .values()
-            .filter(move |(_, until)| now < *until)
-            .map(|(notice, _)| notice)
+            .filter(move |action| now < action.until)
+            .map(|action| &action.notice)
             .chain(daemon)
     }
 
@@ -1809,7 +1834,7 @@ impl App {
         let now = Instant::now();
         let notices = self.action_peer_notices.len();
         self.action_peer_notices
-            .retain(|_, (_, until)| now < *until);
+            .retain(|_, action| now < action.until);
         let count = self.pending_seeks.len();
         self.pending_seeks.retain(|_, pending| now < pending.until);
         let refresh_ended = self.manual_refresh_until.is_some_and(|end| end <= now);
@@ -7320,7 +7345,7 @@ mod tests {
         app.send(forget);
         assert_eq!(app.peer_notices().count(), 1);
         assert_eq!(app.peer_notices().next().unwrap().peer, nearby);
-        app.action_peer_notices.get_mut(&nearby.id).unwrap().1 = Instant::now();
+        app.action_peer_notices.get_mut(&nearby.id).unwrap().until = Instant::now();
         assert!(app.tick());
         assert_eq!(app.peer_notices().count(), 0);
 
@@ -7378,6 +7403,106 @@ mod tests {
             warning.message,
             Notice::Error("Device no longer nearby".into())
         );
+    }
+
+    #[test]
+    fn an_active_peer_clears_only_its_own_connect_rejection() {
+        let phone = Peer {
+            id: "phone".into(),
+            name: "Phone".into(),
+            kind: PeerKind::Android,
+        };
+        let other = Peer {
+            id: "other-phone".into(),
+            ..phone.clone()
+        };
+        let disconnected = DaemonSnapshot {
+            peers: vec![phone.clone(), other.clone()],
+            listening: true,
+            ..Default::default()
+        };
+        let mut app = App::new();
+        app.apply_snapshot(disconnected.clone());
+        let connect = DaemonCommand::Connect {
+            peer_id: phone.id.clone(),
+        };
+        let late_reply = app.capture_action(connect.clone());
+        let rejection = "Could not connect";
+        let has_error = |app: &App, peer: &Peer, text: &str| {
+            app.peer_notices().any(|notice| {
+                notice.peer.id == peer.id && notice.message == Notice::Error(text.into())
+            })
+        };
+        app.activate(Field::Peer(0));
+        let action = app.take_actions().pop().unwrap();
+        assert_eq!(action.command, connect);
+        app.show_action_error(action, rejection.into());
+        app.activate(Field::Peer(1));
+        let action = app.take_actions().pop().unwrap();
+        app.show_action_error(action, rejection.into());
+        assert!(has_error(&app, &phone, rejection));
+        assert!(has_error(&app, &other, rejection));
+
+        let mut connected = disconnected.clone();
+        connected.live = seek_snapshot("recovered-session", None).live;
+        let live = connected.live.as_mut().unwrap();
+        live.peer = Some(phone.clone());
+        live.peer_name = phone.name.clone();
+        let link = SelectedLink {
+            id: live.id.clone(),
+            peer: phone.clone(),
+            audio_warning: None,
+        };
+        connected.selected = Some(link.clone());
+        app.apply_snapshot(DaemonSnapshot {
+            recovering: Some(link),
+            ..disconnected.clone()
+        });
+        assert!(has_error(&app, &phone, rejection));
+        let mut connecting = connected.clone();
+        connecting.live.as_mut().unwrap().stats.peer = None;
+        app.apply_snapshot(connecting);
+        assert!(has_error(&app, &phone, rejection));
+
+        // A backend status update can be the first evidence of a remembered incoming connection.
+        app.apply_status(connected.clone(), Instant::now());
+        assert!(!has_error(&app, &phone, rejection));
+        assert!(has_error(&app, &other, rejection));
+        app.show_action_error(late_reply, rejection.into());
+        assert!(!has_error(&app, &phone, rejection));
+
+        let unrelated_failures = [
+            (
+                DaemonCommand::MediaAction {
+                    session_id: "recovered-session".into(),
+                    player_id: 17,
+                    action: MediaAction::PlayPause,
+                },
+                "Could not play",
+            ),
+            (
+                DaemonCommand::SetPeerPlaybackGain {
+                    peer_id: phone.id.clone(),
+                    percent: 125,
+                },
+                "Could not change playback boost",
+            ),
+            (
+                DaemonCommand::Disconnect {
+                    link_id: connected.live.as_ref().unwrap().id.clone(),
+                },
+                "Could not disconnect",
+            ),
+        ];
+        for (command, message) in unrelated_failures {
+            app.show_action_error(app.capture_action(command), message.into());
+            connected.live.as_mut().unwrap().stats.received_packets += 1;
+            app.apply_status(connected.clone(), Instant::now());
+            assert!(has_error(&app, &phone, message));
+            assert!(has_error(&app, &other, rejection));
+        }
+        app.apply_snapshot(disconnected);
+        assert!(!has_error(&app, &phone, rejection));
     }
 
     fn sound_device(name: &str, kind: DeviceKind, is_default: bool) -> Device {
