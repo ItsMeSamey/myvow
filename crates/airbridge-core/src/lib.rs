@@ -3184,15 +3184,6 @@ fn transmit_with_clock_guarded(
                     )
                 });
                 if sent {
-                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
-                    if stamp.is_some() && matches!(kind, Kind::TaggedLc3 | Kind::AfterSilence) {
-                        if let Some((tag,stage,lower,upper))=tag.and_then(|tag|Some((tag,tag.stage?,handoff_lower.get()?,handoff_upper.get()?))) {
-                            let scope=sender_stage::Scope::current(s);
-                            if !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
-                                s.sender_stages.record(stage,tag.timing(),lower,upper,scope);
-                            }
-                        }
-                    }
                     let sent_at = clock();
                     last_primary = Some(sent_at);
                     let sent_encoding = Some(SentEncoding {
@@ -3228,6 +3219,15 @@ fn transmit_with_clock_guarded(
                         s.sent_signal.fetch_add(1, Ordering::Relaxed);
                     }
                     s.sent.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
+                    if stamp.is_some() && matches!(kind, Kind::TaggedLc3 | Kind::AfterSilence) {
+                        if let Some((tag,stage,lower,upper))=tag.and_then(|tag|Some((tag,tag.stage?,handoff_lower.get()?,handoff_upper.get()?))) {
+                            let scope=sender_stage::Scope::current(s);
+                            if !s.stopped.load(Ordering::Acquire) && s.connected.load(Ordering::Acquire) {
+                                s.sender_stages.record(stage,tag.timing(),lower,upper,scope);
+                            }
+                        }
+                    }
                 }
             }
             // Each probe can spend a write timeout on a busy socket. Attempt
