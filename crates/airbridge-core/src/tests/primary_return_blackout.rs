@@ -1425,16 +1425,19 @@ fn receive_only_services_peer_watchdog_and_current_player_control_without_sendin
     assert!(s.audio_evidence.original_frames.load(Ordering::Acquire) > native_before + 48_000);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn lost_first_established_retries_without_a_second_host_commit() {
     lost_established(false);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn exhausted_established_retry_recovers_before_cached_deadline() {
     lost_established(true);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn lost_established(exhaust: bool) {
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
     let key = PairingKey::generate().unwrap();
