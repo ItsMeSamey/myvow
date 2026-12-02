@@ -777,8 +777,39 @@ fn lc3_hold_release_cannot_spend_originals_from_a_retired_output_route() {
     let now = start + FEEDBACK_INTERVAL;
     assert!(playback.hold_recovery.healthy(now));
     assert!(playback.hold_recovery.can_reduce(playback.applied_extra, Duration::from_millis(1)));
+    let originals = playback.hold_recovery.originals;
+    playback.set_measured_hold_route(1);
+    assert_eq!(playback.hold_recovery.originals, originals);
+    assert!(!playback.hold_recovery.can_reduce(playback.applied_extra, Duration::from_millis(1)));
     assert_eq!(playback.feedback_for_route(now, 1), Some(0));
     assert_eq!(playback.target_extra, 14 * FRAMES_PER_MS);
+}
+
+#[test]
+fn hold_release_needs_all_ten_current_sources_after_a_timing_boundary() {
+    let start = Instant::now();
+    let applied = 14 * FRAMES_PER_MS;
+    let slack = Some((applied, Duration::from_millis(8)));
+    let advance = Duration::from_millis(1);
+    let mut evidence = HoldRecoveryEvidence::default();
+    for slot in 0..10 {
+        evidence.original(start + FRAME_TIME * slot, 1, slack);
+    }
+    assert!(evidence.can_reduce(applied, advance));
+
+    let earlier = evidence.originals;
+    let cursor = evidence.cursor;
+    evidence.invalidate_release_proof();
+    assert_eq!(evidence.originals, earlier);
+    assert_eq!(evidence.cursor, cursor);
+    for slot in 10..19 {
+        evidence.original(start + FRAME_TIME * slot, 1, slack);
+    }
+    assert!(evidence.healthy(start + FEEDBACK_INTERVAL));
+    assert!(!evidence.can_reduce(applied, advance), "one old source remains");
+    evidence.original(start + FRAME_TIME * 19, 1, slack);
+    assert!(evidence.healthy(start + FEEDBACK_INTERVAL));
+    assert!(evidence.can_reduce(applied, advance));
 }
 
 #[cfg(feature = "audio-latency")]
