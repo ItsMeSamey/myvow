@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicU64, AtomicU8, Ordering},
-    Arc, Weak,
+    Arc, Mutex, MutexGuard, Weak,
 };
 
 use std::time::Instant;
@@ -93,9 +93,18 @@ pub(super) struct State {
     retained_active_limit: AtomicU64,
     retained_age_limit: AtomicU64,
     reader: AtomicU8,
+    conflict: Mutex<()>,
 }
 
 impl State {
+    pub(super) fn try_conflict(&self) -> Option<MutexGuard<'_, ()>> {
+        self.conflict.try_lock().ok()
+    }
+
+    pub(super) fn fence_conflict(&self) -> MutexGuard<'_, ()> {
+        self.conflict.lock().unwrap()
+    }
+
     pub(super) fn has_owner_history(&self) -> bool {
         self.next.load(Ordering::Acquire) != 0
     }

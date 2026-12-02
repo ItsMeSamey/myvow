@@ -852,3 +852,40 @@ fn ordinary_output_reset_fences_the_callback_that_replaced_the_previous_reader()
     assert_eq!(s.enqueue_playback(&[1400; codec::FRAME_SAMPLES]), codec::FRAME_SAMPLES);
     drop(successor);
 }
+
+#[test]
+fn obsolete_busy_callback_cannot_invalidate_successor_device_or_conflict_counters() {
+    let (session, _remote, _rx, peer, _base) = bound();
+    session.enable_same_socket_continuation();
+    let s = &session.inner;
+    let owner = session.prepare_playback_owner().unwrap();
+    owner.activate();
+
+    let old = crate::CallbackGuard::acquire_playback(s).unwrap();
+    let (entered, reached) = std::sync::mpsc::sync_channel(1);
+    let (resume, leave) = std::sync::mpsc::sync_channel(1);
+    let timeout = Duration::from_secs(2);
+    std::thread::scope(|scope| {
+        let session = &session;
+        let late = scope.spawn(move || {
+            crate::tests::primary_return_blackout::on_before_playback_conflict(move |_| {
+                entered.send(()).unwrap();
+                leave.recv_timeout(timeout).unwrap();
+            });
+            let mut samples = [1; 240 * CHANNELS];
+            assert_eq!(session.pull_playback(&mut samples), 0);
+            assert!(samples.iter().all(|&sample| sample == 0));
+        });
+        reached.recv_timeout(timeout).unwrap();
+        drop(old);
+        s.set_peer(Some(peer));
+        assert_eq!(s.enqueue_playback(&[1700; 2 * codec::FRAME_SAMPLES]), 2 * codec::FRAME_SAMPLES);
+        assert!(session.pull_playback(&mut [0; 96 * CHANNELS]) > 0);
+        let device = s.playout.device_generation();
+        let conflicts = s.audio_evidence.render_callback_conflict_frames.load(Ordering::Acquire);
+        resume.send(()).unwrap();
+        late.join().unwrap();
+        assert_eq!(s.playout.device_generation(), device);
+        assert_eq!(s.audio_evidence.render_callback_conflict_frames.load(Ordering::Acquire), conflicts);
+    });
+}

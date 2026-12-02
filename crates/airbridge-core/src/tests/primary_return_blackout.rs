@@ -60,6 +60,19 @@ pub(crate) fn with_evidence_time<T>(evidence: EvidenceTime, f: impl FnOnce() -> 
     f()
 }
 
+thread_local! {
+    static BEFORE_PLAYBACK_CONFLICT: RefCell<Option<Box<dyn FnOnce(&Shared)>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn on_before_playback_conflict(f: impl FnOnce(&Shared) + 'static) {
+    BEFORE_PLAYBACK_CONFLICT.with(|slot| assert!(slot.borrow_mut().replace(Box::new(f)).is_none()));
+}
+
+pub(crate) fn before_playback_conflict(s: &Shared) {
+    let hook = BEFORE_PLAYBACK_CONFLICT.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook { hook(s); }
+}
+
 pub(crate) fn control_time() -> Option<Instant> {
     HOOKS.with(|slot| slot.borrow().as_ref()?.at)
 }

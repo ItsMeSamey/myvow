@@ -1763,6 +1763,15 @@ impl Session {
             Ok(guard) => guard,
             Err(blocked) => {
                 samples.fill(0);
+                #[cfg(test)]
+                tests::primary_return_blackout::before_playback_conflict(s);
+                // A rejected callback never takes a blocking lock. Only a
+                // conflicting callback and an output reset share this fence.
+                let _conflict = if owned {
+                    Some(s.playback_owner.try_conflict()?)
+                } else {
+                    None
+                };
                 if blocked == playback_owner::ReadBlocked::Transition
                     || !same_route()
                     || !s.playback_owner.publication_ready()
@@ -2509,6 +2518,8 @@ impl Shared {
             {
                 self.playback_gain.retire();
             }
+            reset_after_publication = !self.playback_owner.has_owner_history();
+            let conflict = (!reset_after_publication).then(|| self.playback_owner.fence_conflict());
             #[cfg(feature = "receive-burst-diagnostics")]
             self.receive_burst.invalidate_scope();
             let _link_generation = self.audio_evidence
@@ -2541,7 +2552,6 @@ impl Shared {
             self.peer_quality_report.store(0, Ordering::Relaxed);
             address.bind(peer, ages);
             drop(writer);
-            reset_after_publication = !self.playback_owner.has_owner_history();
             let output = (!reset_after_publication)
                 .then(|| self.playback_publication.lock().unwrap());
             if output.is_some() {
@@ -2558,6 +2568,7 @@ impl Shared {
                 self.playback_owner.open_readers();
             }
             drop(output);
+            drop(conflict);
             // New PCM can now be queued. Its generation cannot dequeue until
             // the host's Established handoff, and stale readers cannot consume it.
             announce();
@@ -2578,8 +2589,9 @@ impl Shared {
     fn reset_playback(&self) {
         #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
         let _shortfall_change = self.output_shortfall_fence.change();
-        let _publication = self.playback_publication.lock().unwrap();
         let scoped = self.playback_owner.has_owner_history();
+        let _conflict = scoped.then(|| self.playback_owner.fence_conflict());
+        let _publication = self.playback_publication.lock().unwrap();
         if scoped {
             self.playback_owner.close_readers();
         }
