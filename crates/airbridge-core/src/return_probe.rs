@@ -28,11 +28,6 @@ pub(super) fn now() -> EvidenceTime {
 
 const FINAL: Duration = LINK_TIMEOUT.saturating_add(HEARTBEAT.saturating_mul(3));
 
-// Keep the original conservative bound when the correlated sample exists.
-fn deadline_anchor(at: EvidenceTime) -> Option<AgeStamp> {
-    at.age.or(at.deadline_age)
-}
-
 pub(super) fn control_now() -> Instant {
     #[cfg(test)]
     if let Some(at) = crate::tests::primary_return_blackout::control_time() {
@@ -62,7 +57,7 @@ impl Tx {
         self.legacy.store(true, Ordering::Release);
     }
     pub fn primary(&self, scope: Scope, at: EvidenceTime) {
-        if let (Some(age), Ok(mut slot)) = (deadline_anchor(at), self.primary.try_lock()) {
+        if let (Some(age), Ok(mut slot)) = (at.age, self.primary.try_lock()) {
             *slot = Some((scope, age));
         }
     }
@@ -135,7 +130,7 @@ pub(super) struct Episode {
 }
 impl Episode {
     pub fn new(scope: Scope, fence: u64, anchor: EvidenceTime, now: EvidenceTime) -> Option<Self> {
-        let age = now.deadline_since(deadline_anchor(anchor)?)?;
+        let age = now.deadline_since(anchor.age?)?;
         let active = now.active.checked_duration_since(anchor.active)?;
         if active < LINK_TIMEOUT || active >= FINAL || age < LINK_TIMEOUT || age >= FINAL {
             return None;
@@ -159,7 +154,7 @@ impl Episode {
         now.active
             .checked_duration_since(self.anchor.active)
             .is_none_or(|age| age >= FINAL)
-            || deadline_anchor(self.anchor)
+            || self.anchor.age
                 .and_then(|stamp| now.deadline_since(stamp))
                 .is_none_or(|age| age >= FINAL)
     }
@@ -187,8 +182,8 @@ impl State {
         } else if ingress.active < episode.original_entry.active
             || ingress.active > handled.active
             || episode.expired(handled)
-            || deadline_anchor(ingress).is_some_and(|stamp| {
-                deadline_anchor(episode.original_entry).is_some_and(|entry| stamp < entry)
+            || ingress.age.is_some_and(|stamp| {
+                episode.original_entry.age.is_some_and(|entry| stamp < entry)
                     || handled.deadline_age.is_some_and(|end| stamp > end)
             })
         {
@@ -314,7 +309,14 @@ mod tests {
             ..t(ms)
         };
         let sender = Tx::default();
+        let delayed_anchor = EvidenceTime {
+            deadline_age: t(5000).deadline_age,
+            ..unpaired(0)
+        };
+        assert!(Episode::new(scope(), 9, delayed_anchor, t(8000)).is_none());
         sender.primary(scope(), unpaired(2990));
+        assert!(!sender.qualifies(scope(), unpaired(3000)));
+        sender.primary(scope(), t(2990));
         assert!(sender.qualifies(scope(), unpaired(3000)));
         let episode = Episode::new(scope(), 9, t(0), unpaired(3000)).unwrap();
 
