@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Session, Shared};
 
@@ -121,20 +121,27 @@ fn channels(index: u32) -> SendChannels {
     }
 }
 
-pub(super) struct SendCodecState(AtomicU32);
+pub(super) struct SendCodecState(AtomicU64);
 
 impl SendCodecState {
     const UNSET: u32 = u32::MAX;
 
+    // One atomic contains both value and change counter. Saturating the counter
+    // permanently denies optional repeats, without disabling ordinary settings.
+    fn repeat_stamp(&self) -> Option<u64> {
+        let stamp = self.0.load(Ordering::Acquire);
+        (stamp >> 32 != u64::from(u32::MAX)).then_some(stamp)
+    }
+
     fn preference(&self) -> Option<SendCodecPreference> {
-        let packed = self.0.load(Ordering::Relaxed);
+        let packed = self.0.load(Ordering::Acquire) as u32;
         (packed != Self::UNSET).then(|| SendCodecPreference::unpack(packed))
     }
 }
 
 impl Default for SendCodecState {
     fn default() -> Self {
-        Self(AtomicU32::new(Self::UNSET))
+        Self(AtomicU64::new(u64::from(Self::UNSET)))
     }
 }
 
@@ -144,9 +151,12 @@ impl Session {
     pub fn set_send_codec_preference(&self, preference: SendCodecPreference) -> io::Result<()> {
         preference.validate()?;
         let packed = preference.pack();
-        if self.inner.send_codec.0.swap(packed, Ordering::Relaxed) != packed {
-            self.inner.wake_sender();
-        }
+        let changed = self.inner.send_codec.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+            if previous as u32 == packed { return None; }
+            let revision = (previous >> 32).saturating_add(1).min(u64::from(u32::MAX));
+            Some((revision << 32) | u64::from(packed))
+        }).is_ok();
+        if changed { self.inner.wake_sender(); }
         Ok(())
     }
 
@@ -155,7 +165,25 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RepeatSettings {
+    local: u64,
+    committed: crate::audio_preferences::RepeatPolicySnapshot,
+    pub(crate) preference: SendCodecPreference,
+    pub(crate) protection: u8,
+}
+
 impl Shared {
+    pub(crate) fn repeat_settings(&self) -> Option<RepeatSettings> {
+        let local = self.send_codec.repeat_stamp()?;
+        let committed = self.preferences.repeat_snapshot()?;
+        if self.send_codec.repeat_stamp()? != local { return None; }
+        let preference = committed.codec.or_else(|| {
+            let packed = local as u32;
+            (packed != SendCodecState::UNSET).then(|| SendCodecPreference::unpack(packed))
+        }).unwrap_or_else(SendCodecPreference::preferred_default);
+        Some(RepeatSettings { local, committed, preference, protection: committed.protection })
+    }
     pub(super) fn send_codec_preference(&self) -> SendCodecPreference {
         self.preferences
             .local_codec_profile()
@@ -178,7 +206,7 @@ mod tests {
         );
         assert_eq!(SendCodecState::default().preference(), None);
         assert_eq!(
-            SendCodecState(AtomicU32::new(0)).preference(),
+            SendCodecState(AtomicU64::new(0)).preference(),
             Some(SendCodecPreference::default()),
         );
     }

@@ -117,6 +117,7 @@ const PLAYOUT_TARGET_FRAMES: usize = codec::MAX_SAMPLES / CHANNELS;
 // advertise capability because a legacy peer echoes the same bytes.
 const PING_OPUS_DECODER: u64 = 1 << 63;
 const PING_CODEC_PROFILES: u64 = 1 << 62;
+const PING_OPUS_REPEAT: u64 = 1 << 61;
 const HEARTBEAT: Duration = Duration::from_millis(350);
 const HELLO_RETRY: Duration = Duration::from_millis(150);
 const LINK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -449,6 +450,7 @@ struct Shared {
     local_quality_report: AtomicU64,
     peer_quality_report: AtomicU64,
     peer_opus_generation: AtomicU64,
+    peer_opus_repeat_generation: AtomicU64,
     sent_encoding: Mutex<Option<SentEncoding>>,
     received_encoding: Mutex<Option<(ReceivedAudioEncoding, Instant)>>,
     tx_thread: OnceLock<thread::Thread>,
@@ -816,6 +818,7 @@ impl Session {
             local_quality_report: AtomicU64::new(0),
             peer_quality_report: AtomicU64::new(0),
             peer_opus_generation: AtomicU64::new(0),
+            peer_opus_repeat_generation: AtomicU64::new(0),
             sent_encoding: Mutex::new(None),
             received_encoding: Mutex::new(None),
             tx_thread: OnceLock::new(),
@@ -855,7 +858,7 @@ impl Session {
         let tx = thread::Builder::new()
             .name("airbridge-send".into())
             .spawn(move || {
-                transmit(
+                transmit_guarded(
                     &tx_state,
                     encoder,
                     |addr, kind, payload, retry| {
@@ -863,7 +866,7 @@ impl Session {
                             tx_state.socket.send_to(packet, addr)
                         })
                     },
-                    |addr, kind, payload| tx_state.try_send_audio_repeat(addr, kind, payload),
+                    |addr, kind, payload, allowed| tx_state.try_send_audio_repeat_guarded(addr, kind, payload, allowed),
                 )
             })?;
         let _ = inner.tx_thread.set(tx.thread().clone());
@@ -2385,6 +2388,11 @@ impl Shared {
             && self.audio_evidence.link_generation.load(Ordering::Acquire) == generation
     }
 
+    fn peer_accepts_opus_repeat(&self, generation: u64) -> bool {
+        self.peer_accepts_opus(generation)
+            && self.peer_opus_repeat_generation.load(Ordering::Acquire) == generation
+    }
+
     fn send_heartbeat(
         &self,
         peer: SocketAddr,
@@ -2409,7 +2417,7 @@ impl Shared {
             if kind == Kind::Ping { self.rtt_evidence.complete(token, accepted); }
             accepted
         };
-        ping[..8].copy_from_slice(&(sent_us | PING_OPUS_DECODER | PING_CODEC_PROFILES).to_le_bytes());
+        ping[..8].copy_from_slice(&(sent_us | PING_OPUS_DECODER | PING_CODEC_PROFILES | PING_OPUS_REPEAT).to_le_bytes());
         #[cfg(feature = "audio-latency")]
         let epoch = self.latency.epoch.load(Ordering::Acquire);
         if let Some(span) = checkpoint {
@@ -2549,6 +2557,16 @@ enum AudioAttempt {
     Retry,
 }
 
+fn transmit_guarded(
+    s: &Shared, encoder: codec::PrimaryEncoder,
+    send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
+    try_repeat: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn() -> bool>) -> bool,
+) {
+    transmit_with_clock_guarded(s, encoder, send_datagram, try_repeat, Instant::now, thread::park_timeout,
+        #[cfg(test)] false);
+}
+
+#[cfg(test)]
 fn transmit(
     s: &Shared,
     encoder: codec::PrimaryEncoder,
@@ -2562,11 +2580,24 @@ fn transmit(
     );
 }
 
+#[cfg(test)]
 fn transmit_with_clock(
+    s: &Shared, encoder: codec::PrimaryEncoder,
+    send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
+    mut try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+    clock: impl Fn() -> Instant, wait: impl FnMut(Duration),
+    #[cfg(test)] virtual_wire_clock: bool,
+) {
+    transmit_with_clock_guarded(s, encoder, send_datagram,
+        |addr, kind, body, allowed| allowed.is_none_or(|check| check()) && try_repeat(addr, kind, body),
+        clock, wait, #[cfg(test)] virtual_wire_clock);
+}
+
+fn transmit_with_clock_guarded(
     s: &Shared,
     mut encoder: codec::PrimaryEncoder,
     mut send_datagram: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn(AudioAttempt) -> bool>) -> bool,
-    mut try_repeat: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
+    mut try_repeat: impl FnMut(SocketAddr, Kind, &[u8], Option<&dyn Fn() -> bool>) -> bool,
     clock: impl Fn() -> Instant,
     mut wait: impl FnMut(Duration),
     #[cfg(test)] virtual_wire_clock: bool,
@@ -2711,6 +2742,8 @@ fn transmit_with_clock(
                 #[cfg(not(feature = "audio-latency"))]
                 let needs_overlap = overlap_units != 0;
                 let preferences = s.send_codec_preference();
+                let repeat_settings = (preferences.codec == SendCodec::Opus && s.peer_accepts_opus_repeat(generation))
+                    .then(|| s.repeat_settings()).flatten();
                 let requested_codec = if preferences.codec == SendCodec::Opus && s.peer_accepts_opus(generation) {
                     SendCodec::Opus
                 } else {
@@ -2768,6 +2801,19 @@ fn transmit_with_clock(
                 control.select_bitrate(kbps);
                 let rate = control.rate;
                 let encoding = codec::PrimaryEncoding::selected(rate, policy.protection.strength(), codec, kbps, channels, preferences.opus_signal);
+                let opus_permit = repeat_settings.filter(|settings| {
+                    codec == SendCodec::Opus && settings.preference == preferences
+                        && settings.protection == policy.protection.strength()
+                        && s.peer_accepts_opus_repeat(generation)
+                }).map(|settings| codec::repair_repeat::OpusPermit {
+                    scope: codec::repair_repeat::Scope { peer, generation, source },
+                    input_source, settings,
+                    encoding: SentEncoding { generation, source: input_source, codec, bitrate: encoding.bitrate() as u32 },
+                    #[cfg(feature = "audio-latency")]
+                    native_route: s.latency.native_capture_route.load(Ordering::Acquire),
+                    #[cfg(feature = "audio-latency")]
+                    capture_epoch,
+                });
                 let ready = encoder.prepare(encoding);
                 #[cfg(feature = "audio-latency")]
                 let tag = ready.as_ref().ok().and_then(|()| {
@@ -2944,6 +2990,9 @@ fn transmit_with_clock(
                     overhead: ip_udp + wire::OVERHEAD + codec::HEADER + header + prefix,
                     nominal_codec_bytes: rate.bitrate as usize * usize::from(id.slots) / 800,
                 };
+                // Age permission starts before the original handoff; a pause
+                // during that handoff must not mint a new repeat lifetime.
+                let opus_handoff_started = carrier.now;
                 let wire_overhead = carrier.overhead;
                 let plain_wire = wire_overhead + len;
                 #[cfg(feature = "audio-latency")]
@@ -3037,20 +3086,16 @@ fn transmit_with_clock(
                         s.capture_reader.lock().unwrap().submitted(end, through);
                     }
                     s.audio_evidence.record_submit(s.start, sent_at);
-                    if signal && continuous && id.format.is_lc3() && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
+                    if signal && continuous && (id.format.is_lc3() || opus_permit.is_some())
+                        && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
                         write_header(&mut body, false);
                         body[offset..offset + len].copy_from_slice(&encoded[..len]);
-                        repair.arm_repeat(
-                            codec::repair_repeat::Scope {
-                                peer,
-                                generation,
-                                source,
-                            },
-                            evidence_time(sent_at),
-                            kind,
-                            &body[..offset + len],
-                            plain_wire,
-                        );
+                        if id.format.is_lc3() {
+                            repair.arm_repeat(codec::repair_repeat::Scope { peer, generation, source },
+                                evidence_time(sent_at), kind, &body[..offset + len], plain_wire);
+                        } else if let Some(permit) = opus_permit.filter(|p| s.opus_repeat_current(*p, kind)) {
+                            repair.arm_opus_repeat(permit, opus_handoff_started, evidence_time(sent_at), kind, &body[..offset + len], plain_wire);
+                        }
                     }
                     if signal {
                         s.sent_signal.fetch_add(1, Ordering::Relaxed);
@@ -3098,13 +3143,28 @@ fn transmit_with_clock(
                 generation: s.audio_evidence.link_generation.load(Ordering::Acquire),
                 source,
             };
-            repair.repeat_due_with_clock(evidence_time(clock()), live, fresh, &clock, |kind, body| {
-                let sent = !s.stopped.load(Ordering::Acquire)
-                    && s.connected.load(Ordering::Acquire)
-                    && !s.capture_expired.load(Ordering::Acquire)
-                    && input_source == s.capture_source.load(Ordering::Acquire)
-                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
-                    && try_repeat(peer.addr, kind, body);
+            repair.repeat_due_with_permit(evidence_time(clock()), live, fresh, &clock, |kind, body, proof| {
+                let allowed = || {
+                    let current = !s.stopped.load(Ordering::Acquire)
+                        && s.connected.load(Ordering::Acquire)
+                        && !s.capture_expired.load(Ordering::Acquire)
+                        && input_source == s.capture_source.load(Ordering::Acquire)
+                        && generation == s.audio_evidence.link_generation.load(Ordering::Acquire);
+                    current && proof.is_none_or(|proof| {
+                        let at = clock();
+                        proof.timely(evidence_time(at)) && at < heartbeat
+                            && s.routes.try_wait_time(at).is_some_and(|wait| !wait.is_zero())
+                            && s.media.try_wait_time(at).is_some_and(|wait| !wait.is_zero())
+                            && s.preferences.try_wait_time(at).is_some_and(|wait| !wait.is_zero())
+                            && s.opus_repeat_current(proof.permit, kind)
+                            && s.capture.len() < codec::FRAME_SAMPLES
+                            && !capture_deadline.is_some_and(|deadline| at >= deadline)
+                            && s.feedback_receipt.snapshot(generation).map_or(0, |r| r.report) == last_feedback
+                            && proof.timely(evidence_time(clock()))
+                    })
+                };
+                let guard = proof.is_some().then_some(&allowed as &dyn Fn() -> bool);
+                let sent = allowed() && try_repeat(peer.addr, kind, body, guard);
                 if sent {
                     s.audio_evidence.record_submit(s.start, clock());
                 }
@@ -3126,7 +3186,7 @@ fn transmit_with_clock(
             }
             // Artwork uses the nonblocking socket path after fresh and repair audio.
             s.media.transmit_artwork(peer.epoch, clock(), |kind, body| {
-                s.capture.len() < codec::FRAME_SAMPLES && try_repeat(peer.addr, kind, body)
+                s.capture.len() < codec::FRAME_SAMPLES && try_repeat(peer.addr, kind, body, None)
             });
         } else {
             if heartbeat <= clock() {
@@ -3432,11 +3492,17 @@ impl Receiver {
         payload: &[u8],
         tag: Option<codec::AudioTag>,
         repeat: bool,
+        #[cfg(test)] received_at: Option<Instant>,
     ) {
+        if repeat && codec::is_opus_record(payload)
+            && !s.peer_accepts_opus_repeat(s.audio_evidence.link_generation.load(Ordering::Acquire))
+        { return; }
         self.sync_playback_policy(s);
         #[cfg(feature = "receive-burst-diagnostics")]
         self.opus.before_burst_intake(&s.receive_burst);
         let now = Instant::now();
+        #[cfg(test)]
+        let now = received_at.unwrap_or(now);
         let mut arrival =
             self.opus
                 .ingest_record(payload, now, tag, repeat, Some(s.playback_capacity().1));
@@ -3731,7 +3797,11 @@ impl Receiver {
     // relay. Authenticated ingress and production timing validation stay in place.
     #[cfg(test)]
     fn handle_at(&mut self, s: &Shared, addr: SocketAddr, frame: Frame<'_>, at: Instant) {
-        assert!(matches!(frame.kind, Kind::AudioFeedback | Kind::Pong));
+        let supported = matches!(frame.kind, Kind::AudioFeedback | Kind::Pong | Kind::Ping
+            | Kind::Lc3Audio | Kind::Lc3Repeat | Kind::AfterSilence | Kind::AfterSilenceRepeat);
+        #[cfg(feature = "audio-latency")]
+        let supported = supported || matches!(frame.kind, Kind::TaggedLc3 | Kind::TaggedLc3Repeat);
+        assert!(supported);
         self.handle_received(s, addr, frame, EvidenceTime::model(at), Some(at));
     }
 
@@ -3786,6 +3856,9 @@ impl Receiver {
                 }
                 Kind::AfterSilence | Kind::AfterSilenceRepeat => {
                     if let Some(next) = silence_run::FollowingAudio::read(frame.payload) {
+                        if frame.kind == Kind::AfterSilenceRepeat && codec::is_opus_record(next.audio) {
+                            return;
+                        }
                         if let Some(span) = next.span {
                             self.receive_silence(s, span, Instant::now());
                         }
@@ -3794,11 +3867,12 @@ impl Receiver {
                             next.audio,
                             next.tag,
                             frame.kind == Kind::AfterSilenceRepeat,
+                            #[cfg(test)] received_at,
                         );
                     }
                 }
                 Kind::Lc3Audio | Kind::Lc3Repeat => {
-                    self.receive_lc3(s, frame.payload, None, frame.kind == Kind::Lc3Repeat);
+                    self.receive_lc3(s, frame.payload, None, frame.kind == Kind::Lc3Repeat, #[cfg(test)] received_at);
                 }
                 #[cfg(feature = "audio-latency")]
                 Kind::TaggedLc3 | Kind::TaggedLc3Repeat => {
@@ -3808,6 +3882,7 @@ impl Receiver {
                         audio,
                         latency::AudioTag::decode(mark),
                         frame.kind == Kind::TaggedLc3Repeat,
+                        #[cfg(test)] received_at,
                     );
                 }
                 #[cfg(feature = "audio-latency")]
@@ -3847,6 +3922,10 @@ impl Receiver {
                         let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
                         s.peer_opus_generation.store(generation, Ordering::Release);
                     }
+                    let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+                    let repeat_capable = capabilities & (PING_OPUS_DECODER | PING_OPUS_REPEAT)
+                        == (PING_OPUS_DECODER | PING_OPUS_REPEAT);
+                    s.peer_opus_repeat_generation.store(if repeat_capable { generation } else { 0 }, Ordering::Release);
                     #[cfg(feature = "audio-latency")]
                     let mut timed_reply = [0; 32];
                     #[cfg(feature = "audio-latency")]
@@ -3877,7 +3956,7 @@ impl Receiver {
                         s.record_clock_reply(&frame.payload[8..]);
                     }
                     let sent_at = u64::from_le_bytes(frame.payload[..8].try_into().unwrap())
-                        & !(PING_OPUS_DECODER | PING_CODEC_PROFILES);
+                        & !(PING_OPUS_DECODER | PING_CODEC_PROFILES | PING_OPUS_REPEAT);
                     if let Some(rtt) = received_us
                         .checked_sub(sent_at)
                         .filter(|t| *t < 3_000_000)

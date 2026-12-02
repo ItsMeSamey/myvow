@@ -352,3 +352,280 @@ fn received_encoding_tracks_decoded_primary_and_expires_with_its_link() {
     assert!(s.received_encoding.lock().unwrap().is_none());
     assert_eq!(session.stats().rx_audio_encoding, None);
 }
+
+fn repeat_capability_receiver(shared: &Shared, peer: Peer) -> Receiver {
+    let now = Instant::now();
+    let mut receiver = Receiver {
+        activity: ReceiveActivity::default(), peer: None, pending: None,
+        last_seen: now, replay: ReplayWindow::default(), first_counter: 0,
+        latest_bound_counter: 0, expired_peer: None, feedback_counter: 0,
+        opus: codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), now),
+        quality: quality::QualitySample::default(),
+    };
+    receiver.connect(shared, peer, 10, || {});
+    receiver
+}
+
+#[test]
+fn opus_repeat_requires_own_authenticated_combined_ping_in_current_binding() {
+    let session = paused_capture_sender();
+    let s = &session.inner;
+    let peer = Peer { addr: "127.0.0.1:49760".parse().unwrap(), epoch: [7; 16] };
+    let mut rx = repeat_capability_receiver(s, peer);
+    let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+    let both = (s.elapsed_micros() | PING_OPUS_DECODER | PING_OPUS_REPEAT).to_le_bytes();
+    let decoder = (s.elapsed_micros() | PING_OPUS_DECODER).to_le_bytes();
+    let repeat = (s.elapsed_micros() | PING_OPUS_REPEAT).to_le_bytes();
+    let frame = |kind, nonce_sequence, payload| Frame { epoch: peer.epoch, kind, nonce_sequence, payload };
+    rx.handle(s, peer.addr, frame(Kind::Pong, 11, &both));
+    assert!(!s.peer_accepts_opus_repeat(generation));
+    assert!(s.rtt_micros.load(Ordering::Acquire) > 0);
+    rx.handle(s, bind(), frame(Kind::Ping, 12, &both));
+    assert!(!s.peer_accepts_opus_repeat(generation));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 12, &decoder));
+    assert!(s.peer_accepts_opus(generation));
+    assert!(!s.peer_accepts_opus_repeat(generation));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 13, &repeat));
+    assert!(!s.peer_accepts_opus_repeat(generation));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 14, &both));
+    assert!(s.peer_accepts_opus_repeat(generation));
+    rx.connect(s, peer, 20, || {});
+    let next = s.audio_evidence.link_generation.load(Ordering::Acquire);
+    assert_ne!(generation, next);
+    assert!(!s.peer_accepts_opus_repeat(generation));
+    assert!(!s.peer_accepts_opus_repeat(next));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 19, &both));
+    rx.handle(s, peer.addr, frame(Kind::Pong, 21, &both));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 22, &decoder));
+    assert!(s.peer_accepts_opus(next));
+    assert!(!s.peer_accepts_opus_repeat(next));
+    rx.handle(s, peer.addr, frame(Kind::Ping, 23, &both));
+    assert!(s.peer_accepts_opus_repeat(next));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RepeatInterruption { None, BeforeSealProfileAba, DuringSealProfileAba, FreshPrimary, AtExpiry, DelayedOriginal }
+
+fn funded_sender_repeats(codec_choice: SendCodec, advertised: bool, tagged: bool, interruption: RepeatInterruption) {
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    const SOURCES: u32 = 64;
+    const SLOT: Duration = Duration::from_millis(10);
+    let session = paused_capture_sender();
+    let s = &session.inner;
+    let peer = Peer { addr: "127.0.0.1:49760".parse().unwrap(), epoch: [9; 16] };
+    let mut rx = repeat_capability_receiver(s, peer);
+    let bits = PING_OPUS_DECODER | if advertised { PING_OPUS_REPEAT } else { 0 };
+    let stamp = (s.elapsed_micros() | bits).to_le_bytes();
+    rx.handle(s, peer.addr, Frame { epoch: peer.epoch, kind: Kind::Ping, nonce_sequence: 11, payload: &stamp });
+    s.stopped.store(false, Ordering::Release);
+    let preference = SendCodecPreference { codec: codec_choice, ..Default::default() };
+    session.set_send_codec_preference(preference).unwrap();
+    #[cfg(feature = "audio-latency")]
+    s.latency.peer_support.store(tagged, Ordering::Release);
+    #[cfg(not(feature = "audio-latency"))]
+    assert!(!tagged);
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let next_source = Cell::new(1u32);
+    let input: [i16; codec::FRAME_SAMPLES] = std::array::from_fn(|i| {
+        let phase = (i / CHANNELS) as f64 * std::f64::consts::TAU / 96.0;
+        (phase.sin() * if i % CHANNELS == 0 { 3000.0 } else { 1500.0 }) as i16
+    });
+    let push = || {
+        #[cfg(feature = "audio-latency")]
+        if tagged {
+            assert_eq!(session.push_capture_timed(&input, CaptureTiming { time_ns: monotonic_ns(), uncertainty_ns: 0 }), input.len());
+            return;
+        }
+        assert_eq!(session.push_capture(&input), input.len());
+    };
+    push();
+    let primaries = RefCell::new(BTreeMap::<u64, (Instant, Kind, Vec<u8>)>::new());
+    let copied = RefCell::new(BTreeSet::<u64>::new());
+    let copy_bytes = Cell::new(0u64);
+    let tagged_copies = Cell::new(0usize);
+    let interrupted = Cell::new(false);
+    let delayed_primary = Cell::new(None);
+    let budget = RefCell::new(codec::repair_budget::RepairBudget::default());
+    let ordinary_primary = |kind| {
+        if kind == Kind::Lc3Audio { return Some(0); }
+        #[cfg(feature = "audio-latency")]
+        if kind == Kind::TaggedLc3 { return Some(latency::TAG_BYTES); }
+        None
+    };
+    let repeat_header = |kind| {
+        if kind == Kind::Lc3Repeat { return Some(0); }
+        #[cfg(feature = "audio-latency")]
+        if kind == Kind::TaggedLc3Repeat { return Some(latency::TAG_BYTES); }
+        None
+    };
+    let profile_aba = || {
+        session.set_send_codec_preference(SendCodecPreference { opus_signal: OpusSignal::Voice, ..preference }).unwrap();
+        session.set_send_codec_preference(preference).unwrap();
+    };
+    transmit_with_clock_guarded(
+        s, codec::PrimaryEncoder::new().unwrap(),
+        |_, kind, body, _| {
+            if let Some(header) = ordinary_primary(kind) {
+                let word = u32::from_le_bytes(body[header..header + codec::HEADER].try_into().unwrap());
+                let sequence = u64::from(word & codec::SEQUENCE_MASK);
+                if codec_choice == SendCodec::Opus {
+                    assert_eq!(&body[header..header + codec::HEADER], &codec::typed_header(sequence, true, 1, codec::PrimaryFormat::Opus, false));
+                    let overhead = 28 + wire::OVERHEAD + header + codec::HEADER;
+                    let cost = 28 + wire::OVERHEAD + body.len();
+                    let nominal = codec::RateControl::default().rate.bitrate as usize / 800 + overhead;
+                    budget.borrow_mut().sent(EvidenceTime::model(now.get()), 1, cost, 0, nominal);
+                    if interruption == RepeatInterruption::DelayedOriginal && sequence > 1
+                        && !interrupted.get() && budget.borrow().can_repeat(EvidenceTime::model(now.get()), cost) {
+                        interrupted.set(true);
+                        delayed_primary.set(Some(sequence));
+                        // The original is accepted only after this stall. The
+                        // immutable pre-handoff upper bound cannot move with it.
+                        now.set(now.get() + Duration::from_millis(9));
+                    }
+                }
+                assert!(primaries.borrow_mut().insert(sequence, (now.get(), kind, body.to_vec())).is_none());
+            }
+            true
+        },
+        |_, kind, body, allowed| {
+            let Some(header) = repeat_header(kind) else {
+                assert_eq!(kind, Kind::ArtworkCapability);
+                return true;
+            };
+            let word = u32::from_le_bytes(body[header..header + codec::HEADER].try_into().unwrap());
+            let sequence = u64::from(word & codec::SEQUENCE_MASK);
+            let originals = primaries.borrow();
+            let (sent, original_kind, original) = originals.get(&sequence).unwrap();
+            assert!((Duration::from_millis(3)..Duration::from_millis(8)).contains(&now.get().duration_since(*sent)));
+            if codec_choice == SendCodec::Opus {
+                assert!(advertised);
+                assert!(allowed.is_some(), "Opus must carry a terminal receipt");
+                assert_eq!(original_kind.as_lc3_repeat(), Some(kind));
+                assert_eq!(body, original, "exact original marker/header/Opus bytes");
+            }
+            let first_interruption = codec_choice == SendCodec::Opus && interruption != RepeatInterruption::None && interruption != RepeatInterruption::DelayedOriginal && !interrupted.replace(true);
+            if first_interruption && interruption == RepeatInterruption::BeforeSealProfileAba { profile_aba(); }
+            if first_interruption && interruption == RepeatInterruption::FreshPrimary { push(); }
+            if first_interruption && interruption == RepeatInterruption::AtExpiry { now.set(*sent + Duration::from_millis(8)); }
+            let gates = Cell::new(0usize);
+            let guarded = || {
+                gates.set(gates.get() + 1);
+                if first_interruption && interruption == RepeatInterruption::DuringSealProfileAba && gates.get() == 2 { profile_aba(); }
+                allowed.is_none_or(|check| check())
+            };
+            let accepted = s.seal_repeat_if_current(kind, body, Some(&guarded), |_| {
+                if codec_choice == SendCodec::Opus {
+                    let cost = 28 + wire::OVERHEAD + body.len();
+                    assert!(budget.borrow_mut().spend_repeat(EvidenceTime::model(now.get()), cost, || true));
+                    assert!(copied.borrow_mut().insert(sequence), "Opus permits only first copy");
+                } else { copied.borrow_mut().insert(sequence); }
+                if header != 0 { tagged_copies.set(tagged_copies.get() + 1); }
+                copy_bytes.set(copy_bytes.get() + (28 + wire::OVERHEAD + body.len()) as u64);
+                true
+            });
+            if first_interruption { assert!(!accepted, "changed receipt/demand/expiry must refuse"); }
+            accepted
+        },
+        || now.get(),
+        |delay| {
+            let next_capture = start + SLOT * next_source.get();
+            let step = delay.max(Duration::from_micros(500)).min(next_capture.saturating_duration_since(now.get()));
+            now.set(now.get() + step);
+            if now.get() >= next_capture {
+                if next_source.get() == SOURCES { s.stopped.store(true, Ordering::Release); }
+                else { push(); next_source.set(next_source.get() + 1); }
+            }
+        }, true,
+    );
+    assert!(primaries.borrow().len() >= SOURCES as usize);
+    if codec_choice == SendCodec::Opus && !advertised { assert!(copied.borrow().is_empty()); }
+    else { assert!(!copied.borrow().is_empty(), "earned credit must exercise repeats"); }
+    if tagged && advertised { assert!(tagged_copies.get() > 0); }
+    if interruption != RepeatInterruption::None { assert!(interrupted.get()); }
+    if interruption == RepeatInterruption::DelayedOriginal {
+        assert!(!copied.borrow().contains(&delayed_primary.get().unwrap()), "9ms original handoff cannot reopen a repeat window");
+    }
+    assert_eq!(s.audio_evidence.repeat_wire_bytes.load(Ordering::Acquire), copy_bytes.get());
+    eprintln!("opus-repeat sender codec={codec_choice:?} advertised={advertised} tagged={tagged} interruption={interruption:?} primaries={} copies={} repeat_wire_bytes={}",primaries.borrow().len(),copied.borrow().len(),copy_bytes.get());
+}
+
+#[test]
+fn funded_current_opus_repeat_matches_original_and_decoder_only_peer_gets_none() {
+    funded_sender_repeats(SendCodec::Opus, true, false, RepeatInterruption::None);
+    funded_sender_repeats(SendCodec::Opus, false, false, RepeatInterruption::None);
+    funded_sender_repeats(SendCodec::Lc3, false, false, RepeatInterruption::None);
+}
+#[cfg(feature = "audio-latency")]
+#[test]
+fn funded_tagged_opus_repeat_keeps_the_original_marker_bytes() {
+    funded_sender_repeats(SendCodec::Opus, true, true, RepeatInterruption::None);
+}
+#[test]
+fn opus_optional_handoff_rechecks_profile_aba_fresh_source_and_expiry() {
+    for interruption in [RepeatInterruption::BeforeSealProfileAba, RepeatInterruption::DuringSealProfileAba, RepeatInterruption::FreshPrimary, RepeatInterruption::AtExpiry, RepeatInterruption::DelayedOriginal] {
+        funded_sender_repeats(SendCodec::Opus, true, false, interruption);
+    }
+}
+
+#[test]
+fn opus_first_only_and_suspend_age_bound_preserve_funded_lc3_second_copy() {
+    use codec::repair_repeat::{OpusPermit, PendingRepeat, Scope};
+    use evidence_time::Stamp;
+    let session = paused_capture_sender();
+    let s = &session.inner;
+    let start = Instant::now();
+    let now = start + Duration::from_millis(770);
+    let ms = Duration::from_millis;
+    let scope = Scope { peer: Peer { addr: bind(), epoch: [3; 16] }, generation: 4, source: 9 };
+    let permit = OpusPermit {
+        scope, input_source: 1, settings: s.repeat_settings().unwrap(),
+        encoding: SentEncoding { generation: 4, source: 1, codec: SendCodec::Opus, bitrate: 96_000 },
+        #[cfg(feature = "audio-latency")] native_route: 1,
+        #[cfg(feature = "audio-latency")] capture_epoch: 1,
+    };
+    let funded = || {
+        let mut b = codec::repair_budget::RepairBudget::default();
+        b.feedback(start, 0, Some(ms(8)));
+        for tick in 1..=75 {
+            let at = start + ms(tick * 10);
+            b.sent(at, 1, 254, 0, 254);
+            if tick % 25 == 0 { b.feedback(at, if tick == 75 { 300 } else { 0 }, Some(ms(8))); }
+        }
+        b.sent(now, 2, 132, 0, 140);
+        b
+    };
+    for opus in [false, true] {
+        let mut b = funded();
+        let mut pending = PendingRepeat::default();
+        if opus { pending.arm_opus(permit, now, now, Kind::Lc3Audio, &[7; 56], 132, &b); }
+        else { pending.arm(scope, now, Kind::Lc3Audio, &[7; 56], 132, &b); }
+        assert!(!pending.send_due_with_permit(now + ms(2), scope, false, &mut b, || now + ms(2), |_, _, _| unreachable!()));
+        assert!(pending.send_due_with_permit(now + ms(3), scope, false, &mut b, || now + ms(3), |_, body, proof| {
+            assert_eq!(body, &[7; 56]);
+            assert_eq!(proof.is_some(), opus);
+            if let Some(proof) = proof {
+                assert!(proof.timely(EvidenceTime::model(now + ms(3))));
+                assert!(!proof.timely(EvidenceTime::model(now + ms(8))));
+                let suspended = EvidenceTime::model(now + ms(3)).with_age(Stamp::from_ns(proof.sent_age.ns() + 8_000_000).unwrap());
+                assert!(!proof.timely(suspended));
+                assert!(!proof.timely(EvidenceTime { age: None, ..suspended }));
+                assert!(!proof.timely(suspended.with_age(Stamp::from_ns(proof.sent_age.ns() - 1).unwrap())));
+            }
+            true
+        }));
+        assert!(b.can_repeat_again(now + ms(3), 132), "real budget could pay a second copy");
+        assert_eq!(pending.send_due_with_permit(now + ms(5), scope, false, &mut b, || now + ms(5), |_, _, proof| { assert!(proof.is_none()); true }), !opus);
+    }
+    let mut b = funded();
+    let mut pending = PendingRepeat::default();
+    let sent = EvidenceTime::model(now);
+    pending.arm_opus(permit, EvidenceTime { age: None, ..sent }, sent, Kind::Lc3Audio, &[7; 56], 132, &b);
+    assert_eq!(pending.wait_time(now), Duration::MAX);
+    pending.arm_opus(permit, sent, sent, Kind::Lc3Audio, &[7; 56], 132, &b);
+    let suspended = EvidenceTime::model(now + ms(3)).with_age(Stamp::from_ns(sent.age.unwrap().ns() + 8_000_000).unwrap());
+    assert!(!pending.send_due_with_permit(suspended, scope, false, &mut b, || now + ms(3), |_, _, _| unreachable!()));
+    assert_eq!(pending.take_deadline_expired(), 1);
+    assert!(b.can_repeat(now + ms(3), 132), "refused age never spends credit");
+}

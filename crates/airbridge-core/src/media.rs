@@ -1159,6 +1159,10 @@ impl MediaState {
     pub(crate) fn wait_time(&self, now: Instant) -> Duration {
         self.data.lock().unwrap().wait_time(now)
     }
+
+    pub(crate) fn try_wait_time(&self, now: Instant) -> Option<Duration> {
+        Some(self.data.try_lock().ok()?.wait_time(now))
+    }
 }
 
 impl MediaData {
