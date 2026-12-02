@@ -245,6 +245,11 @@ impl RemotePlayers {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn helper_retry(&mut self) -> &mut Option<Instant> {
+        &mut self.retry
+    }
+
     pub(crate) fn update(
         &mut self,
         session: &Session,

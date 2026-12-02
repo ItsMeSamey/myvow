@@ -357,12 +357,13 @@ impl Session {
     }
 
     pub fn remote_media(&self) -> MediaSnapshot {
-        self.inner
-            .media
-            .data
-            .lock()
-            .unwrap()
-            .projected_media(Instant::now())
+        self.remote_media_with_peer_revision().1
+    }
+
+    /// Read the current media owner and its projected players together. A
+    /// reauthentication of the same epoch retains its session-local revision.
+    pub fn remote_media_with_peer_revision(&self) -> (Option<u64>, MediaSnapshot) {
+        self.inner.media.data.lock().unwrap().scoped_media(Instant::now())
     }
 
     /// Queue an action for the current authenticated peer.
@@ -469,6 +470,7 @@ struct MediaData {
     timing: Option<(Instant, MediaPacing)>,
     connected: bool,
     dedup_epoch: Option<[u8; 16]>,
+    peer_revision: u64,
     remote: MediaSnapshot,
     outgoing_id: u64,
     local_control_id: u64,
@@ -766,6 +768,7 @@ impl MediaState {
         if epoch.is_some() && data.dedup_epoch != epoch {
             data.inbound = None;
             data.dedup_epoch = epoch;
+            data.peer_revision = data.peer_revision.wrapping_add(1);
         }
         if let Some(request) = &mut data.inbound {
             // Preserve the highest admitted request across loss of the same epoch.
@@ -1159,6 +1162,10 @@ impl MediaState {
 }
 
 impl MediaData {
+    fn scoped_media(&self, now: Instant) -> (Option<u64>, MediaSnapshot) {
+        (self.connected.then_some(self.peer_revision), self.projected_media(now))
+    }
+
     fn pacing(&self, now: Instant) -> MediaPacing {
         self.timing
             .filter(|(observed, _)| now.saturating_duration_since(*observed) < crate::HEARTBEAT * 4)
@@ -1720,6 +1727,38 @@ mod tests {
         let allowed = local.take_excluding(now, &[17]).unwrap();
         assert_eq!((allowed.player_id, allowed.action), (42, MediaAction::Next));
         assert!(local.wait_for_control(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn scoped_media_tracks_peer_epochs_and_their_published_players_together() {
+        let state = MediaState::default();
+        let source = MediaState::default();
+        let read = || state.data.lock().unwrap().scoped_media(Instant::now());
+        assert_eq!(read(), (None, MediaSnapshot::default()));
+        for member in [&state, &source] {
+            member.bind_peer(Some([1; 16]));
+        }
+        source.publish(vec![player(7, "Old")]).unwrap();
+        transfer(&source, &state);
+        let (first, media) = read();
+        assert!(first.is_some());
+        assert_eq!(media.players[0].title.as_deref(), Some("Old"));
+
+        state.bind_peer(None);
+        assert_eq!(read(), (None, MediaSnapshot::default()));
+        state.bind_peer(Some([1; 16]));
+        assert_eq!(read(), (first, MediaSnapshot::default()));
+        for member in [&state, &source] {
+            member.bind_peer(Some([2; 16]));
+        }
+        let (next, empty) = read();
+        assert!(next.is_some() && next != first);
+        assert_eq!(empty, MediaSnapshot::default());
+        source.publish(vec![player(7, "New")]).unwrap();
+        transfer(&source, &state);
+        let (revision, media) = read();
+        assert_eq!(revision, next);
+        assert_eq!(media.players[0].title.as_deref(), Some("New"));
     }
 
     #[test]

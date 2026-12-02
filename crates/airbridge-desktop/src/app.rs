@@ -3293,6 +3293,7 @@ struct AudioLink {
     _media: Option<crate::media::LocalMedia>,
     remote_players: crate::media::remote::RemotePlayers,
     media_presentation: crate::media::remote::Presentation,
+    media_peer_revision: Option<u64>,
     session: Arc<Session>,
     connection_deadline: Instant,
     has_connected: bool,
@@ -3303,6 +3304,14 @@ struct AudioLink {
 }
 
 impl AudioLink {
+    fn set_media_peer_revision(&mut self, revision: Option<u64>) {
+        if self.media_peer_revision != revision {
+            self.remote_players = Default::default();
+            self.media_presentation = Default::default();
+            self.media_peer_revision = revision;
+        }
+    }
+
     fn audio_warning(&self) -> Option<&str> {
         self.view.audio_error.as_deref().or(self.route_problem)
     }
@@ -4630,10 +4639,26 @@ impl Engine {
     }
 
     fn poll_link(&mut self, now: Instant) -> bool {
-        let Some(live) = &mut self.live else {
+        let Some(live) = &self.live else {
             return false;
         };
         let stats = live.session.stats();
+        self.poll_sampled_link(now, stats, Session::try_retire_if_unbound, Session::remote_media_with_peer_revision)
+    }
+
+    fn poll_sampled_link(
+        &mut self,
+        now: Instant,
+        stats: Stats,
+        retire_if_unbound: impl FnOnce(&Session) -> Option<UnboundRetirement>,
+        read_media: impl FnOnce(&Session) -> (Option<u64>, MediaSnapshot),
+    ) -> bool {
+        if let Some(changed) = self.resolve_established_sample(stats, retire_if_unbound) {
+            return changed;
+        }
+        let Some(live) = &mut self.live else {
+            return false;
+        };
         let audio_error = live.worker.as_mut().and_then(Worker::finished_error);
         if audio_error.is_some() {
             live.worker = None;
@@ -4665,8 +4690,16 @@ impl Engine {
             let _ = writeln!(io::stderr().lock(), "VOWAudio {event} pulse_capture_drop_frames_total={dropped_frames} pulse_capture_hole_frames_total={capture_holes} route_failed={route_failed} playback_open={playback_open} {pulse}");
         }
         let media_action_status = live.session.media_action_status();
-        let media = live.session.remote_media();
-        let receiving = stats.peer.is_some() && live.route.playback.is_some();
+        let (revision, media) = read_media(&live.session);
+        if live.media_peer_revision != revision {
+            live.set_media_peer_revision(revision);
+            // Session counters are cumulative. Past activity cannot establish
+            // recent PCM for a newly observed media owner.
+            live.media_presentation.select(
+                now, false, stats.received_signal_packets, evidence.render_pcm_frames, &[],
+            );
+        }
+        let receiving = stats.peer.is_some() && revision.is_some() && live.route.playback.is_some();
         let (players, generic_pcm, recent_pcm) = live.media_presentation.select(
             now,
             receiving,
@@ -4694,26 +4727,19 @@ impl Engine {
         live.view.dropped_frames = dropped_frames;
         live.view.media = media;
         live.view.media_action_status = media_action_status;
-        self.poll_link_transport(now) || changed
+        self.apply_link_transport(now) || changed
     }
 
-    fn poll_link_transport(&mut self, now: Instant) -> bool {
-        self.poll_link_transport_with(now, Session::try_retire_if_unbound)
-    }
-
-    fn poll_link_transport_with(
+    // An absent stats sample can race a new binding. Resolve ownership before
+    // publishing that sample or letting it tear down the paused player/helper.
+    fn resolve_established_sample(
         &mut self,
-        now: Instant,
+        sampled: Stats,
         retire_if_unbound: impl FnOnce(&Session) -> Option<UnboundRetirement>,
-    ) -> bool {
-        let Some(live) = &mut self.live else {
-            return false;
-        };
-        let opening_timed_out = !live.has_connected && now >= live.connection_deadline;
-        let sampled = live.view.stats;
-        if opening_timed_out && sampled.peer.is_none() && !sampled.remote_disconnected {
-            // Authentication can finish while diagnostics and audio state are read.
-            live.view.stats = live.session.stats();
+    ) -> Option<bool> {
+        let live = self.live.as_mut()?;
+        if !live.has_connected {
+            return None;
         }
         let selected_elsewhere = self.desired.as_ref().is_some_and(|desired| {
             desired.view.id != live.view.id
@@ -4725,35 +4751,69 @@ impl Engine {
         });
         let superseded = selected_elsewhere || pending_elsewhere;
         let remembered = self.desired.as_ref().is_some_and(|desired| desired.remembered);
-        if live.has_connected && sampled.peer.is_none() && (!remembered || superseded) {
-            // The earlier stats predate media and worker polling. Claim terminal
-            // absence against peer publication before removing anything it owns.
+        if sampled.peer.is_none() && (!remembered || superseded) {
             match retire_if_unbound(&live.session) {
-                None => return false,
-                Some(UnboundRetirement::Bound(peer)) => {
-                    live.view.stats.peer = Some(peer);
-                    live.view.stats.remote_disconnected = false;
+                None | Some(UnboundRetirement::Bound(_)) => {
+                    // Neither result validates the absent sample's media or counters.
+                    if !superseded && live.route.playback.is_some() {
+                        return Some(false);
+                    }
                 }
                 Some(retired) => {
                     if superseded {
                         self.live = None;
                     } else if retired == UnboundRetirement::RemoteDisconnected {
-                        return self.finish_remote_disconnect();
+                        return Some(self.finish_remote_disconnect());
                     } else {
                         let peer = live.view.peer.clone();
                         self.clear_connection();
                         self.set_peer_notice(peer, Notice::Error("Peer disconnected.".into()));
                     }
-                    return true;
+                    return Some(true);
                 }
             }
+        } else if !superseded {
+            return sampled.remote_disconnected.then(|| self.finish_remote_disconnect());
+        }
+        // A withdrawn receive route or replacement selection revokes the stale view.
+        let changed = live.view.media != MediaSnapshot::default()
+            || live.view.media_action_status != MediaActionStatus::default();
+        live.set_media_peer_revision(None);
+        live.view.media = MediaSnapshot::default();
+        live.view.media_action_status = MediaActionStatus::default();
+        Some(changed)
+    }
+
+    #[cfg(test)]
+    fn poll_link_transport(&mut self, now: Instant) -> bool {
+        self.poll_link_transport_with(now, Session::try_retire_if_unbound)
+    }
+
+    #[cfg(test)]
+    fn poll_link_transport_with(
+        &mut self,
+        now: Instant,
+        retire_if_unbound: impl FnOnce(&Session) -> Option<UnboundRetirement>,
+    ) -> bool {
+        let Some(sampled) = self.live.as_ref().map(|live| live.view.stats) else {
+            return false;
+        };
+        self.resolve_established_sample(sampled, retire_if_unbound)
+            .unwrap_or_else(|| self.apply_link_transport(now))
+    }
+
+    fn apply_link_transport(&mut self, now: Instant) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        let opening_timed_out = !live.has_connected && now >= live.connection_deadline;
+        let sampled = live.view.stats;
+        if opening_timed_out && sampled.peer.is_none() && !sampled.remote_disconnected {
+            // Authentication can finish while diagnostics and audio state are read.
+            live.view.stats = live.session.stats();
         }
         let stats = live.view.stats;
         let changed = stats != sampled;
-        if live.has_connected && superseded {
-            // Polling a still-bound old session cannot confirm the new selection.
-            return changed;
-        }
         if stats.remote_disconnected {
             return self.finish_remote_disconnect();
         }
@@ -5488,6 +5548,7 @@ impl Engine {
             _media: crate::media::LocalMedia::start(&session).ok(),
             remote_players: Default::default(),
             media_presentation: Default::default(),
+            media_peer_revision: None,
             session,
             connection_deadline: Instant::now() + AUDIO_START_TIMEOUT,
             has_connected: false,
@@ -8511,16 +8572,86 @@ mod tests {
             assert!(std::ptr::eq(session, owner.as_ref()));
             None
         }));
-        assert!(engine.poll_link_transport_with(now, |session| {
+        assert!(!engine.poll_link_transport_with(now, |session| {
             assert!(std::ptr::eq(session, owner.as_ref()));
             Some(UnboundRetirement::Bound(LOOPBACK))
         }));
         let live = engine.live.as_ref().unwrap();
         assert!(Arc::ptr_eq(&owner, &live.session));
-        assert_eq!(live.view.stats.peer, Some(LOOPBACK));
+        assert_eq!(live.view.stats.peer, None); // No complete bound sample yet.
         assert!(live.soft_recovery_deadline.is_none());
         assert!(!engine.desired.as_ref().unwrap().remembered);
         assert!(engine.state.peer_notice.is_none());
+    }
+
+    #[test]
+    fn stale_absence_preserves_paused_presentation_until_an_authoritative_poll() {
+        let now = Instant::now();
+        let backoff = now + Duration::from_secs(300);
+        let mut engine = unsaved_established_link();
+        let bound = Stats { peer: Some(LOOPBACK), ..Stats::default() };
+        let paused = seek_snapshot("test-link", None).live.unwrap().media;
+        let mut playing = paused.clone();
+        playing.players[0].playback = MediaPlayback::Playing;
+        let live = engine.live.as_mut().unwrap();
+        live.route.playback = Some(sound_device("speakers", DeviceKind::Output, true));
+        live.set_media_peer_revision(Some(1));
+        // Exercise the real helper backoff without starting an MPRIS child.
+        *live.remote_players.helper_retry() = Some(backoff);
+        let no_claim = |_: &Session| panic!("a bound sample does not request retirement");
+        engine.poll_sampled_link(now, bound, no_claim, |_| (Some(1), playing));
+        engine.poll_sampled_link(now, bound, no_claim, |_| (Some(1), paused.clone()));
+        assert_eq!(*engine.live.as_mut().unwrap().remote_players.helper_retry(), Some(backoff));
+
+        for result in [None, Some(UnboundRetirement::Bound(LOOPBACK))] {
+            let changed = engine.poll_sampled_link(now, Stats::default(), |_| result, |_| {
+                panic!("an indeterminate sample cannot publish media")
+            });
+            let live = engine.live.as_mut().unwrap();
+            assert!(!changed);
+            assert_eq!(live.view.stats, bound);
+            assert_eq!(live.view.media, paused);
+            assert_eq!(*live.remote_players.helper_retry(), Some(backoff));
+            engine.poll_sampled_link(now, bound, no_claim, |_| (Some(1), paused.clone()));
+            assert_eq!(*engine.live.as_mut().unwrap().remote_players.helper_retry(), Some(backoff));
+        }
+
+        // A different epoch advertises the same ID already paused.
+        engine.poll_sampled_link(now, bound, no_claim, |_| (Some(2), paused.clone()));
+        assert!(engine.live.as_mut().unwrap().remote_players.helper_retry().is_none());
+        let live = engine.live.as_mut().unwrap();
+        let (active, _, _) = live.media_presentation.select(now, true, 0, 0, &paused.players);
+        assert!(active.is_empty());
+        assert!(engine.poll_sampled_link(now, Stats::default(), Session::try_retire_if_unbound, |_| {
+            panic!("terminal absence cannot publish media")
+        }));
+        assert!(engine.live.is_none());
+    }
+
+    #[test]
+    fn stale_media_is_withdrawn_when_the_owner_or_receive_route_changes() {
+        let now = Instant::now();
+        for replace in [false, true] {
+            let mut engine = unsaved_established_link();
+            let live = engine.live.as_mut().unwrap();
+            live.set_media_peer_revision(Some(1));
+            if replace {
+                live.route.playback = Some(sound_device("speakers", DeviceKind::Output, true));
+                engine.desired.as_mut().unwrap().view.id = "replacement".into();
+            }
+            live.view.stats.peer = Some(LOOPBACK);
+            live.view.media = seek_snapshot("test-link", None).live.unwrap().media;
+            live.view.media_action_status = MediaActionStatus::Pending;
+            *live.remote_players.helper_retry() = Some(now + Duration::from_secs(300));
+            assert!(engine.poll_sampled_link(now, Stats::default(), |_| None, |_| {
+                panic!("a discarded sample cannot supply replacement media")
+            }));
+            let live = engine.live.as_mut().unwrap();
+            assert_eq!(live.view.media, MediaSnapshot::default());
+            assert_eq!(live.view.media_action_status, MediaActionStatus::Idle);
+            assert!(live.remote_players.helper_retry().is_none());
+            assert!(live.media_peer_revision.is_none());
+        }
     }
 
     #[test]
@@ -8557,7 +8688,8 @@ mod tests {
         let now = Instant::now();
         let retry_at = now + FIRST_RECOVERY_RETRY;
         engine.desired.as_mut().unwrap().retry_at = Some(retry_at);
-        assert!(engine.poll_link_transport_with(now, |_| Some(UnboundRetirement::Bound(LOOPBACK))));
+        assert!(!engine.poll_link_transport_with(now, |_| Some(UnboundRetirement::Bound(LOOPBACK))));
+        engine.live.as_mut().unwrap().view.stats.peer = Some(LOOPBACK);
         assert!(!engine.poll_link_transport_with(now, |_| panic!("already sampled a bound peer")));
         let desired = engine.desired.as_ref().unwrap();
         assert_eq!(desired.retry_at, Some(retry_at));
