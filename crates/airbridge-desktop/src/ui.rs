@@ -3053,6 +3053,135 @@ mod tests {
     }
 
     #[test]
+    fn home_keeps_both_media_rows_and_scoped_controls_during_a_status_gap() {
+        use std::io;
+
+        use crate::{ipc::Update, DaemonStatus, DAEMON_STATUS_GRACE, UI_POLL_INTERVAL};
+
+        let players = ["Music", "Radio"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut player = media_fixture();
+                player.id += index as u32;
+                player.name = name.into();
+                player.title = None;
+                player
+            });
+        let mut snapshot = connected_media_state(players.collect());
+        let phone = snapshot.selected_device().unwrap().clone();
+        snapshot.peers.extend([
+            phone,
+            Peer {
+                id: "tablet".into(),
+                name: "Tablet".into(),
+                kind: DeviceKind::Android,
+            },
+        ]);
+        let first_play = Field::Media(17, MediaAction::Play);
+        let second_play = Field::Media(18, MediaAction::Play);
+        let retry = || Update::Status(Err(io::ErrorKind::TimedOut.into()));
+        let connected = || Update::Status(Ok(snapshot.clone()));
+
+        for width in [76, 12] {
+            for manager_stopped in [false, true] {
+                let now = Instant::now();
+                let mut app = App::new();
+                let mut daemon = DaemonStatus::default();
+                let mut view = View::with_motion(false, false);
+                let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
+                let service = ServiceStatus::default();
+                let mut render = |app: &mut App, at, attached| {
+                    terminal
+                        .draw(|frame| view.draw_at(frame, app, &service, at))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let targets = [Field::PeerAudio, Field::Disconnect, first_play, second_play];
+                    if attached {
+                        let row = |text: &str| {
+                            let mut matches = buffer
+                                .content()
+                                .chunks(usize::from(width))
+                                .enumerate()
+                                .filter(|(_, cells)| {
+                                    cells
+                                        .iter()
+                                        .map(|cell| cell.symbol())
+                                        .collect::<String>()
+                                        .contains(text)
+                                });
+                            let (y, _) = matches.next().unwrap_or_else(|| panic!("Missing {text}"));
+                            assert!(matches.next().is_none(), "Repeated {text}");
+                            y as u16
+                        };
+                        let [phone, warning, music, radio, tablet] =
+                            ["Phone", "Rejected", "Music", "Radio", "Tablet"].map(row);
+                        assert!(
+                            phone < warning && warning < music && music < radio && radio < tablet
+                        );
+                        let [audio, disconnect, play_music, play_radio] = targets.map(|field| {
+                            let (rect, _) = view
+                                .hits
+                                .iter()
+                                .find(|(_, hit)| *hit == Hit::Field(field))
+                                .unwrap_or_else(|| panic!("Missing {field:?}"));
+                            assert!(view.hit_at(rect.x, rect.y) == Some(Hit::Field(field)));
+                            rect.y
+                        });
+                        assert!((phone..warning).contains(&audio));
+                        assert!((phone..warning).contains(&disconnect));
+                        assert!((music + 1..radio).contains(&play_music));
+                        assert!((radio + 1..tablet).contains(&play_radio));
+                    } else {
+                        for text in ["Music", "Radio", "Rejected"] {
+                            assert!(!buffer_contains(buffer, text));
+                        }
+                        assert!(targets.iter().all(|&field| {
+                            !view.hits.iter().any(|(_, hit)| *hit == Hit::Field(field))
+                        }));
+                    }
+                };
+
+                daemon.tick(&mut app, Some(true), false, vec![connected()], now);
+                app.activate(first_play);
+                let mut actions = app.take_actions();
+                assert_eq!(actions.len(), 1);
+                let action = actions.pop().unwrap();
+                daemon.tick(
+                    &mut app,
+                    Some(true),
+                    false,
+                    vec![Update::Action(action, Err(io::Error::other("Rejected")))],
+                    now,
+                );
+                render(&mut app, now, true);
+
+                let first_miss = now + UI_POLL_INTERVAL;
+                daemon.tick(&mut app, Some(true), false, vec![retry()], first_miss);
+                let grace_elapsed = first_miss + DAEMON_STATUS_GRACE;
+                for at in [grace_elapsed, grace_elapsed + UI_POLL_INTERVAL] {
+                    daemon.tick(&mut app, Some(true), false, vec![], at);
+                    render(&mut app, at, true);
+                }
+
+                let recovered = grace_elapsed + 2 * UI_POLL_INTERVAL;
+                daemon.tick(&mut app, Some(true), false, vec![connected()], recovered);
+                render(&mut app, recovered, true);
+
+                let next_miss = recovered + UI_POLL_INTERVAL;
+                daemon.tick(&mut app, Some(true), false, vec![retry()], next_miss);
+                let (running, updates, at) = if manager_stopped {
+                    (false, vec![connected()], next_miss + UI_POLL_INTERVAL)
+                } else {
+                    (true, vec![retry()], next_miss + DAEMON_STATUS_GRACE)
+                };
+                daemon.tick(&mut app, Some(running), false, updates, at);
+                render(&mut app, at, false);
+            }
+        }
+    }
+
+    #[test]
     fn unicode_labels_keep_graphemes_within_their_cell_budget() {
         assert_eq!(clip("❤️❤️ Live", 4), "❤️…");
         assert_eq!(clip("👩‍🎤 Live", 3), "👩‍🎤…");
