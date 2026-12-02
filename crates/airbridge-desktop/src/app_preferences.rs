@@ -286,9 +286,9 @@ impl Engine {
         let writer = AudioPreferences::writer_for_pair(&local_id, &peer.id)?;
         let legacy = self.peer_directions.get(&peer.id).send_codec_preference;
         let desired = self.preferences.desired(&peer.id);
-        if self.state.saved_device(&peer.id).is_some()
+        if let Some(legacy) = legacy
+            && self.state.saved_device(&peer.id).is_some()
             && desired.codec_profiles[usize::from(writer)].revision == 0
-            && legacy != SendCodecPreference::default()
             && self.preferences.ensure_writable(&peer.id).is_ok()
         {
             let migration = desired

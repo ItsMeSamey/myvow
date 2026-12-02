@@ -1,6 +1,7 @@
 use super::*;
+use std::cell::Cell;
 
-fn first_packet(preference: SendCodecPreference, accept_opus: bool) -> (Vec<u8>, Stats) {
+fn first_packet(preference: Option<SendCodecPreference>, accept_opus: bool) -> (Vec<u8>, Stats) {
     let session = paused_capture_sender();
     let shared = &session.inner;
     shared.set_peer(Some(Peer {
@@ -8,7 +9,9 @@ fn first_packet(preference: SendCodecPreference, accept_opus: bool) -> (Vec<u8>,
         epoch: [1; 16],
     }));
     shared.stopped.store(false, Ordering::Release);
-    session.set_send_codec_preference(preference).unwrap();
+    if let Some(preference) = preference {
+        session.set_send_codec_preference(preference).unwrap();
+    }
     if accept_opus {
         shared.peer_opus_generation.store(
             shared
@@ -50,17 +53,139 @@ fn first_packet(preference: SendCodecPreference, accept_opus: bool) -> (Vec<u8>,
 }
 
 #[test]
+fn unset_codec_prefers_opus_only_with_peer_support_and_explicit_zero_stays_lc3() {
+    let (packet, stats) = first_packet(None, true);
+    assert_eq!(
+        &packet[..codec::HEADER],
+        &codec::typed_header(0, true, 1, codec::PrimaryFormat::Opus, false)
+    );
+    assert_eq!(stats.tx_audio_encoding, Some((SendCodec::Opus, 56_000)));
+
+    for (preference, accept_opus) in [
+        (None, false),
+        (Some(SendCodecPreference::default()), true),
+    ] {
+        let (packet, stats) = first_packet(preference, accept_opus);
+        assert_eq!(
+            &packet[..codec::HEADER],
+            &codec::typed_header(0, true, 1, codec::PrimaryFormat::Lc3Stereo10, false)
+        );
+        assert_eq!(stats.tx_audio_encoding, Some((SendCodec::Lc3, 56_000)));
+    }
+}
+
+#[test]
+fn funded_opus_transmits_plain_packets_without_lc3_repairs() {
+    const SOURCES: u32 = 64;
+    const SLOT: Duration = Duration::from_millis(10);
+
+    let session = paused_capture_sender();
+    let shared = &session.inner;
+    shared.set_peer(Some(Peer {
+        addr: bind(),
+        epoch: [1; 16],
+    }));
+    shared.stopped.store(false, Ordering::Release);
+    shared.peer_opus_generation.store(
+        shared
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire),
+        Ordering::Release,
+    );
+
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let input: [i16; codec::FRAME_SAMPLES] = std::array::from_fn(|index| {
+        let sample = index / CHANNELS;
+        let phase = sample as f64 * std::f64::consts::TAU / 96.0;
+        let level = if index % CHANNELS == 0 { 3000.0 } else { 1500.0 };
+        (phase.sin() * level) as i16
+    });
+    let push = || assert_eq!(session.push_capture(&input), input.len());
+    push();
+
+    let mut playback = codec::Playback::new(codec::PrimaryDecoder::new().unwrap(), start);
+    let mut primaries = 0u32;
+    let mut next_source = 1;
+    let mut budget = codec::repair_budget::RepairBudget::default();
+    let nominal_bytes = codec::RateControl::default().rate.bitrate as usize / 800;
+    let mut could_afford_repeat = false;
+    transmit_with_clock(
+        shared,
+        codec::PrimaryEncoder::new().unwrap(),
+        |_, kind, body, _| {
+            if kind == Kind::Lc3Audio {
+                assert_eq!(
+                    &body[..codec::HEADER],
+                    &codec::typed_header(
+                        u64::from(primaries),
+                        true,
+                        1,
+                        codec::PrimaryFormat::Opus,
+                        false,
+                    ),
+                );
+                let at = now.get();
+                assert_eq!(at, start + SLOT * primaries);
+                let overhead = 28 + wire::OVERHEAD + codec::HEADER;
+                let wire_bytes = body.len() - codec::HEADER + overhead;
+                let time = EvidenceTime::model(at);
+                budget.sent(time, 1, wire_bytes, 0, nominal_bytes + overhead);
+                could_afford_repeat |= budget.can_repeat(time, wire_bytes);
+                assert_eq!(
+                    playback.ingest(body, at),
+                    codec::Arrival::Accepted { signal: true },
+                );
+                playback.drain(at + Duration::from_millis(9), |_, _| {});
+                primaries += 1;
+            }
+            true
+        },
+        |_, kind, _| {
+            assert_eq!(kind, Kind::ArtworkCapability, "unexpected optional audio handoff");
+            true
+        },
+        || now.get(),
+        |delay| {
+            let next_capture = start + SLOT * next_source;
+            let elapsed = delay
+                .max(Duration::from_micros(500))
+                .min(next_capture - now.get());
+            now.set(now.get() + elapsed);
+            if now.get() == next_capture {
+                if next_source == SOURCES {
+                    shared.stopped.store(true, Ordering::Release);
+                } else {
+                    push();
+                    next_source += 1;
+                }
+            }
+        },
+        true,
+    );
+    assert_eq!(primaries, SOURCES);
+    assert!(could_afford_repeat, "exercise the codec guard with earned credit");
+    playback.drain(now.get() + Duration::from_millis(9), |_, _| {});
+    let evidence = playback.take_decode_evidence();
+    assert_eq!(
+        evidence.original_frames,
+        u64::from(SOURCES) * (codec::FRAME_SAMPLES / CHANNELS) as u64,
+    );
+}
+
+#[test]
 fn lc3_presets_change_native_packet_width_and_channel_format() {
     for (bitrate, channels, format) in [
         (64, SendChannels::Mono, codec::PrimaryFormat::Lc3Mono10),
         (128, SendChannels::Stereo, codec::PrimaryFormat::Lc3Stereo10),
     ] {
         let (packet, stats) = first_packet(
-            SendCodecPreference {
+            Some(SendCodecPreference {
                 lc3_bitrate_kbps: bitrate,
                 lc3_channels: channels,
                 ..Default::default()
-            },
+            }),
             true,
         );
         assert_eq!(
@@ -89,7 +214,7 @@ fn opus_selection_requires_peer_support_and_encodes_the_requested_channels_and_r
         opus_channels: SendChannels::Mono,
         ..Default::default()
     };
-    let (legacy, fallback_stats) = first_packet(settings, false);
+    let (legacy, fallback_stats) = first_packet(Some(settings), false);
     assert_eq!(
         &legacy[..codec::HEADER],
         &codec::typed_header(0, true, 1, codec::PrimaryFormat::Lc3Mono10, false)
@@ -102,11 +227,11 @@ fn opus_selection_requires_peer_support_and_encodes_the_requested_channels_and_r
     assert_eq!(fallback_stats.lc3_target_bps, Some(64_000));
     let opus_packet = |bitrate, channels, expected_channels| {
         let (packet, stats) = first_packet(
-            SendCodecPreference {
+            Some(SendCodecPreference {
                 opus_bitrate_kbps: bitrate,
                 opus_channels: channels,
                 ..settings
-            },
+            }),
             true,
         );
         assert_eq!(
@@ -149,20 +274,20 @@ fn opus_selection_requires_peer_support_and_encodes_the_requested_channels_and_r
 #[test]
 fn received_encoding_tracks_decoded_primary_and_expires_with_its_link() {
     let (lc3, _) = first_packet(
-        SendCodecPreference {
+        Some(SendCodecPreference {
             lc3_bitrate_kbps: 128,
             lc3_channels: SendChannels::Stereo,
             ..Default::default()
-        },
+        }),
         true,
     );
     let (mut opus, _) = first_packet(
-        SendCodecPreference {
+        Some(SendCodecPreference {
             codec: SendCodec::Opus,
             opus_bitrate_kbps: 64,
             opus_channels: SendChannels::Mono,
             ..Default::default()
-        },
+        }),
         true,
     );
     opus[..codec::HEADER].copy_from_slice(&codec::header(2, true, 1));

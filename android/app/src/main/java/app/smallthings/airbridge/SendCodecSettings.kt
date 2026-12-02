@@ -53,6 +53,8 @@ internal data class SendCodecSettings(
         (lc3.bitrateKbps shl 5) or (opus.bitrateKbps shl 13) or (opusSignal.wire shl 21)
 
     companion object {
+        fun preferredDefault() = SendCodecSettings(codec = SendCodec.OPUS)
+
         fun fromWireInt(value: Int): SendCodecSettings? {
             if (value ushr 23 != 0) return null
             return fromStoredInt(

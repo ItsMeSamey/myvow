@@ -3,6 +3,7 @@ package app.smallthings.airbridge
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -48,11 +49,31 @@ class PeerAudioPreferencesTest {
         val reopened = PeerAudioPreferences(store)
         assertEquals(opus, reopened.read("speaker").sendCodec)
         assertEquals(lc3.selectedOptions, reopened.readSendCodec("speaker").copy(codec = SendCodec.LC3).selectedOptions)
-        assertEquals(SendCodecSettings(), reopened.readSendCodec("phone"))
+        assertEquals(SendCodecSettings.preferredDefault(), reopened.readSendCodec("phone"))
         reopened.writeSendCodec("phone", opus)
         reopened.forgetRoutesAndBoost("speaker")
-        assertEquals(SendCodecSettings(), reopened.readSendCodec("speaker"))
+        assertEquals(SendCodecSettings.preferredDefault(), reopened.readSendCodec("speaker"))
         assertEquals(opus, reopened.readSendCodec("phone"))
+    }
+
+    @Test
+    fun unsetProfilePrefersOpusAndStoredZeroRetainsLc3() {
+        val store = MemoryPreferences()
+        val saved = PeerAudioPreferences(store)
+        val opus = SendCodecSettings(codec = SendCodec.OPUS)
+        val lc3 = SendCodecSettings()
+
+        assertEquals(opus, saved.read("unset").sendCodec)
+        assertNull(saved.readLegacySendCodec("unset"))
+        assertFalse(store.contains("unset.sendCodec"))
+        assertEquals(0, lc3.toStoredInt())
+        assertEquals(0, lc3.toWireInt())
+
+        saved.writeSendCodec("lc3", lc3)
+        val reopened = PeerAudioPreferences(store)
+        assertEquals(lc3, reopened.readLegacySendCodec("lc3"))
+        assertEquals(lc3, reopened.read("lc3").sendCodec)
+        assertEquals(opus, reopened.read("unset").sendCodec)
     }
 
     @Test
@@ -72,10 +93,10 @@ class PeerAudioPreferencesTest {
         val saved = PeerAudioPreferences(store)
         for (invalid in listOf(-1, 1 shl 24, 2, 1 shl 2, 3 shl 10, 1 shl 12, 3 shl 20, 3 shl 22)) {
             store.edit().putInt("peer.sendCodec", invalid).apply()
-            assertEquals(SendCodecSettings(), saved.readSendCodec("peer"))
+            assertEquals(SendCodecSettings.preferredDefault(), saved.readSendCodec("peer"))
         }
         store.edit().putString("peer.sendCodec", "invalid").apply()
-        assertEquals(SendCodecSettings(), saved.readSendCodec("peer"))
+        assertEquals(SendCodecSettings.preferredDefault(), saved.readSendCodec("peer"))
     }
 
     @Test

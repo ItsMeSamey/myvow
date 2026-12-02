@@ -642,16 +642,24 @@ fn directional_codec_profiles_persist_reopen_and_reject_stale_owners() {
 
 #[test]
 fn legacy_sender_profile_migrates_once_and_shared_profile_wins_on_reconnect() {
-    let mut engine = engine(&[FIRST], PreferenceStore::default());
-    let legacy = SendCodecPreference {
+    assert_legacy_sender_profile_migration(SendCodecPreference {
         codec: SendCodec::Opus,
         opus_bitrate_kbps: 96,
         ..Default::default()
-    };
+    });
+}
+
+#[test]
+fn explicit_zero_legacy_sender_profile_migrates_as_a_positive_revision() {
+    assert_legacy_sender_profile_migration(SendCodecPreference::default());
+}
+
+fn assert_legacy_sender_profile_migration(legacy: SendCodecPreference) {
+    let mut engine = engine(&[FIRST], PreferenceStore::default());
     engine.peer_directions.values.insert(
         FIRST.into(),
         PeerAudio {
-            send_codec_preference: legacy,
+            send_codec_preference: Some(legacy),
             ..Default::default()
         },
     );
@@ -675,6 +683,7 @@ fn legacy_sender_profile_migrates_once_and_shared_profile_wins_on_reconnect() {
         engine.preferences.accepted(FIRST).codec_profiles[0].preference,
         legacy
     );
+    assert!(engine.preferences.accepted(FIRST).codec_profiles[0].revision > 0);
     let updated = SendCodecPreference {
         lc3_bitrate_kbps: 128,
         ..Default::default()

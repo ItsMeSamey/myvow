@@ -49,6 +49,15 @@ pub struct SendCodecPreference {
 pub const SEND_CODEC_BITRATES_KBPS: [u16; 6] = [0, 32, 64, 96, 128, 160];
 
 impl SendCodecPreference {
+    /// The requested profile when neither endpoint has saved a choice.
+    /// The worker still requires current peer support before sending Opus.
+    pub fn preferred_default() -> Self {
+        Self {
+            codec: SendCodec::Opus,
+            ..Self::default()
+        }
+    }
+
     pub fn validate(self) -> io::Result<()> {
         if SEND_CODEC_BITRATES_KBPS.contains(&self.lc3_bitrate_kbps)
             && SEND_CODEC_BITRATES_KBPS.contains(&self.opus_bitrate_kbps)
@@ -112,8 +121,22 @@ fn channels(index: u32) -> SendChannels {
     }
 }
 
-#[derive(Default)]
 pub(super) struct SendCodecState(AtomicU32);
+
+impl SendCodecState {
+    const UNSET: u32 = u32::MAX;
+
+    fn preference(&self) -> Option<SendCodecPreference> {
+        let packed = self.0.load(Ordering::Relaxed);
+        (packed != Self::UNSET).then(|| SendCodecPreference::unpack(packed))
+    }
+}
+
+impl Default for SendCodecState {
+    fn default() -> Self {
+        Self(AtomicU32::new(Self::UNSET))
+    }
+}
 
 impl Session {
     /// Change only the outgoing encoder. The sender reads the settings at an
@@ -134,15 +157,31 @@ impl Session {
 
 impl Shared {
     pub(super) fn send_codec_preference(&self) -> SendCodecPreference {
-        self.preferences.local_codec_profile().unwrap_or_else(|| {
-            SendCodecPreference::unpack(self.send_codec.0.load(Ordering::Relaxed))
-        })
+        self.preferences
+            .local_codec_profile()
+            .or_else(|| self.send_codec.preference())
+            .unwrap_or_else(SendCodecPreference::preferred_default)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_profile_is_opus_with_unmodified_default_options() {
+        let preferred = SendCodecPreference::preferred_default();
+        assert_eq!(preferred.codec, SendCodec::Opus);
+        assert_eq!(
+            SendCodecPreference { codec: SendCodec::Lc3, ..preferred },
+            SendCodecPreference::default(),
+        );
+        assert_eq!(SendCodecState::default().preference(), None);
+        assert_eq!(
+            SendCodecState(AtomicU32::new(0)).preference(),
+            Some(SendCodecPreference::default()),
+        );
+    }
 
     #[test]
     fn sender_setting_packs_both_codecs_without_overlapping_fields() {

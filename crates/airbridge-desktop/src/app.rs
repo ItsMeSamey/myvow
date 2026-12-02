@@ -450,9 +450,8 @@ impl DaemonSnapshot {
     pub fn send_codec_preference(&self, peer_id: &str) -> SendCodecPreference {
         self.saved_audio
             .get(peer_id)
-            .map_or_else(SendCodecPreference::default, |audio| {
-                audio.send_codec_preference
-            })
+            .and_then(|audio| audio.send_codec_preference)
+            .unwrap_or_else(SendCodecPreference::preferred_default)
     }
 
     pub fn listening(&self) -> bool {
@@ -2138,6 +2137,19 @@ impl App {
                         let profile = view.desired.codec_profiles[usize::from(sender)];
                         if profile.revision == 0 && !incoming {
                             self.state.send_codec_preference(&peer.id)
+                        } else if profile.revision == 0 {
+                            // An unset remote register is not a saved LC3 choice.
+                            // Observe only the currently bound matching stream.
+                            let mut preference = profile.preference;
+                            if let Some(encoding) = self.live.as_ref()
+                                .filter(|live| self.direction.playback()
+                                    && live.stats.peer.is_some()
+                                    && live.peer.as_ref().is_some_and(|p| p.id == peer.id))
+                                .and_then(|live| live.stats.rx_audio_encoding)
+                            {
+                                preference.codec = encoding.codec;
+                            }
+                            preference
                         } else {
                             profile.preference
                         }
@@ -2916,16 +2928,13 @@ impl App {
                 let mut choices = Vec::new();
                 let title = match field {
                     Field::PeerSendCodec => {
-                        for (codec, label, detail) in [
-                            (SendCodec::Lc3, "LC3", "Default codec"),
-                            (SendCodec::Opus, "Opus", "Uses LC3 with older peers"),
-                        ] {
+                        for (codec, label) in [(SendCodec::Lc3, "LC3"), (SendCodec::Opus, "Opus")] {
                             let mut next = preference;
                             next.codec = codec;
                             choices.push(Choice {
                                 value: value(next),
                                 label: label.into(),
-                                detail: detail.into(),
+                                detail: String::new(),
                             });
                         }
                         "Outgoing codec"
@@ -3381,8 +3390,8 @@ struct PeerAudio {
     duplex_capture: Option<String>,
     #[serde(default = "normal_playback_gain_percent")]
     playback_gain_percent: u16,
-    #[serde(default)]
-    send_codec_preference: SendCodecPreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send_codec_preference: Option<SendCodecPreference>,
 }
 
 fn normal_playback_gain_percent() -> u16 {
@@ -3402,7 +3411,7 @@ impl Default for PeerAudio {
             capture: None,
             duplex_capture: None,
             playback_gain_percent: normal_playback_gain_percent(),
-            send_codec_preference: SendCodecPreference::default(),
+            send_codec_preference: None,
         }
     }
 }
@@ -3511,8 +3520,10 @@ impl PeerDirections {
     fn read(path: PathBuf) -> io::Result<Self> {
         let mut values: BTreeMap<String, PeerAudio> = read_audio_setting(&path)?;
         for audio in values.values_mut() {
-            if audio.send_codec_preference.validate().is_err() {
-                audio.send_codec_preference = SendCodecPreference::default();
+            if audio.send_codec_preference.is_some_and(|preference| preference.validate().is_err()) {
+                // Preserve the installed safe fallback for an invalid present
+                // record; absence alone selects the preferred codec default.
+                audio.send_codec_preference = Some(SendCodecPreference::default());
             }
         }
         Ok(Self {
@@ -4267,7 +4278,7 @@ impl Engine {
         preference.validate()?;
         self.peer_directions
             .update(peer_id, &self.state.known_peers, |audio| {
-                audio.send_codec_preference = preference;
+                audio.send_codec_preference = Some(preference);
             })?;
         if let Some(live) = self.live.as_ref().filter(|live| {
             live.view
@@ -5591,7 +5602,9 @@ impl Engine {
         }
         let audio = self.peer_directions.get(&peer.id);
         session.set_playback_gain_percent(u32::from(audio.playback_gain_percent()));
-        session.set_send_codec_preference(audio.send_codec_preference)?;
+        if let Some(preference) = audio.send_codec_preference {
+            session.set_send_codec_preference(preference)?;
+        }
         self.configure_peer_preferences(&session, peer)?;
         let link_id = self
             .desired
@@ -7413,6 +7426,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_legacy_codec_stays_unset_and_explicit_lc3_round_trips() {
+        let legacy = r#"{"direction":"Receive","capture":null,"duplex_capture":null}"#;
+        let unset: PeerAudio = serde_json::from_str(legacy).unwrap();
+        assert!(unset.send_codec_preference.is_none());
+        let serialized = serde_json::to_value(&unset).unwrap();
+        assert!(serialized.get("send_codec_preference").is_none());
+        let mut snapshot = DaemonSnapshot::default();
+        snapshot.saved_audio.insert("peer".into(), unset.clone());
+        assert_eq!(snapshot.send_codec_preference("peer"), SendCodecPreference::preferred_default());
+        assert_eq!(snapshot.send_codec_preference("missing"), SendCodecPreference::preferred_default());
+
+        let explicit = PeerAudio {
+            send_codec_preference: Some(SendCodecPreference::default()),
+            ..unset
+        };
+        let encoded = serde_json::to_value(&explicit).unwrap();
+        assert!(encoded.get("send_codec_preference").is_some());
+        let restored: PeerAudio = serde_json::from_value(encoded).unwrap();
+        assert_eq!(restored.send_codec_preference, Some(SendCodecPreference::default()));
+        snapshot.saved_audio.insert("peer".into(), restored);
+        assert_eq!(snapshot.send_codec_preference("peer"), SendCodecPreference::default());
+    }
+
+    #[test]
     fn sending_codec_persists_per_peer_and_updates_only_the_matching_live_session() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7461,7 +7498,7 @@ mod tests {
             peer_id: peer_id.into(),
             preference,
         };
-        assert_eq!(engine.snapshot().send_codec_preference(&peer.id), default);
+        assert_eq!(engine.snapshot().send_codec_preference(&peer.id), SendCodecPreference::preferred_default());
         assert!(engine.apply(set("unknown", opus)).is_err());
         engine.apply(set(&peer.id, opus)).unwrap();
         assert_eq!(engine.state.direction, Direction::Receive);
@@ -7485,10 +7522,10 @@ mod tests {
         drop(engine);
         let reopened = PeerDirections::read(path).unwrap();
         let saved = reopened.get(&peer.id);
-        assert_eq!(saved.send_codec_preference, lc3);
+        assert_eq!(saved.send_codec_preference, Some(lc3));
         assert_eq!(saved.direction, Direction::Receive);
         assert_eq!(saved.capture.as_deref(), Some("Speaker"));
-        assert_eq!(reopened.get(&other_peer.id).send_codec_preference, default);
+        assert_eq!(reopened.get(&other_peer.id).send_codec_preference, Some(default));
         fs::remove_dir_all(directory).unwrap();
     }
 

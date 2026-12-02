@@ -48,7 +48,8 @@ impl AudioPreferences {
             .codec_profiles
             .get_mut(usize::from(sender))
             .ok_or_else(|| invalid("Invalid codec profile direction"))?;
-        if register.preference != preference {
+        // An explicit selection can match the revision-zero wire value.
+        if register.revision == 0 || register.preference != preference {
             let revision = register
                 .revision
                 .checked_add(1)
@@ -61,6 +62,24 @@ impl AudioPreferences {
             };
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_zero_codec_profile_is_distinct_from_an_unset_register() {
+        let unset = AudioPreferences::default();
+        let lc3 = SendCodecPreference::from_packed(0).unwrap();
+        let saved = unset.edited_codec_profile(1, lc3, 0).unwrap();
+
+        assert_eq!(saved.codec_profiles[0], unset.codec_profiles[0]);
+        assert_eq!(saved.codec_profiles[1].preference.pack(), 0);
+        assert_eq!(saved.codec_profiles[1].revision, 1);
+        assert_eq!(unset.merged(saved).unwrap(), saved);
+        assert_eq!(saved.edited_codec_profile(1, lc3, 0).unwrap(), saved);
     }
 }
 

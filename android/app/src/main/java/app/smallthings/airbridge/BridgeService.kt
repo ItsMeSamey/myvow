@@ -914,7 +914,7 @@ class BridgeService : Service() {
     }
 
     private fun applySendCodec(handle: Long, deviceId: String) {
-        val settings = peerAudio.readSendCodec(deviceId)
+        val settings = peerAudio.readLegacySendCodec(deviceId) ?: return
         NativeBridge.setSendCodecPreference(
             handle, settings.codec.wire, settings.lc3.bitrateKbps, settings.lc3.channels.wire,
             settings.opus.bitrateKbps, settings.opus.channels.wire, settings.opusSignal.wire,

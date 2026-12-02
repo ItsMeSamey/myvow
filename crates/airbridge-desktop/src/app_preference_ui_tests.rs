@@ -10,6 +10,11 @@ fn fixture() -> (App, DaemonSnapshot) {
         listening: true,
         peers: peers.to_vec(),
         known_peers: peers.to_vec(),
+        // Existing picker cases exercise explicit LC3, not an unset default.
+        saved_audio: peers.iter().map(|peer| (peer.id.clone(), PeerAudio {
+            send_codec_preference: Some(SendCodecPreference::default()),
+            ..Default::default()
+        })).collect(),
         saved_preferences: peers
             .iter()
             .enumerate()
@@ -452,7 +457,7 @@ fn outgoing_codec_options_are_peer_bound_and_keep_each_codecs_options() {
             .saved_audio
             .entry(peer.clone())
             .or_default()
-            .send_codec_preference = preference;
+            .send_codec_preference = Some(preference);
         app.apply_snapshot(snapshot.clone());
     }
     let preference = app.peer_send_codec_preference().unwrap();
@@ -567,7 +572,7 @@ fn rapid_codec_reopen_and_chained_edits_keep_latest_peer_intent() {
             .saved_audio
             .entry(peer.clone())
             .or_default()
-            .send_codec_preference = preference;
+            .send_codec_preference = Some(preference);
     }
     app.apply_snapshot(snapshot.clone());
     let Some(Overlay::Picker(picker)) = &app.overlay else {
@@ -582,7 +587,7 @@ fn rapid_codec_reopen_and_chained_edits_keep_latest_peer_intent() {
             .saved_audio
             .get_mut(&peer)
             .unwrap()
-            .send_codec_preference = preference;
+            .send_codec_preference = Some(preference);
     }
     app.apply_snapshot(snapshot.clone());
     let Some(Overlay::Picker(picker)) = &app.overlay else {
@@ -684,6 +689,7 @@ fn help_parked_codec_picker_revalidates_send_and_preserves_other_updated_options
         .entry(peer.clone())
         .or_default()
         .send_codec_preference
+        .as_mut().unwrap()
         .lc3_channels = SendChannels::Mono;
     app.apply_snapshot(snapshot.clone());
     app.close_overlay();
@@ -989,8 +995,61 @@ fn synced_codec_change_closes_old_codec_specific_picker() {
         .entry(peer)
         .or_default()
         .send_codec_preference
+        .as_mut().unwrap()
         .codec = SendCodec::Opus;
     app.apply_snapshot(snapshot);
     assert!(app.overlay.is_none());
     assert!(app.take_commands().is_empty());
+}
+
+#[test]
+fn unset_outgoing_codec_shows_opus_and_can_select_explicit_lc3() {
+    let (mut app, mut snapshot) = fixture();
+    snapshot.saved_audio.clear();
+    app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.peer_send_codec_preference(), Some(SendCodecPreference::preferred_default()));
+    app.activate(Field::PeerSendCodec);
+    let Some(Overlay::Picker(picker)) = &app.overlay else { panic!("codec picker"); };
+    assert_eq!((picker.original, picker.index), (Some(1), 1));
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.take_commands().as_slice(), [DaemonCommand::SetPeerCodecProfile { incoming: false, preference, .. }] if preference.codec == SendCodec::Lc3));
+    app.activate(Field::Home);
+    app.activate(Field::SavedPeerAudio(1));
+    assert_eq!(app.peer_send_codec_preference(), Some(SendCodecPreference::preferred_default()));
+}
+
+#[test]
+fn unset_incoming_codec_uses_current_native_observation_and_keeps_saved_choice() {
+    let (mut app, mut snapshot) = fixture();
+    let peer = snapshot.known_peers[0].id.clone();
+    snapshot.saved_audio.get_mut(&peer).unwrap().direction = Direction::Duplex;
+    connected_codec_peer(&mut snapshot);
+    snapshot.live.as_mut().unwrap().stats.rx_audio_encoding = Some(airbridge_core::ReceivedAudioEncoding {
+        codec: SendCodec::Opus, channels: 2, bitrate_bps: None,
+    });
+    app.apply_snapshot(snapshot.clone());
+    app.activate(Field::PeerAudio);
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Opus);
+    app.activate(Field::PeerReceiveCodec);
+    let Some(Overlay::Picker(picker)) = &app.overlay else { panic!("incoming picker"); };
+    assert_eq!((picker.original, picker.index), (Some(1), 1));
+    key(&mut app, KeyCode::Home);
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.take_commands().as_slice(), [DaemonCommand::SetPeerCodecProfile { incoming: true, preference, .. }] if preference.codec == SendCodec::Lc3));
+
+    // An observed Opus stream cannot overwrite a positive saved LC3 register.
+    app.codec_edits.clear();
+    let view = snapshot.saved_preferences.get_mut(&peer).unwrap();
+    view.desired = view.desired.edited_codec_profile(1, SendCodecPreference::default(), 0).unwrap();
+    app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    snapshot.saved_preferences.get_mut(&peer).unwrap().desired = AudioPreferences::default();
+    snapshot.live.as_mut().unwrap().peer = Some(snapshot.known_peers[1].clone());
+    app.apply_snapshot(snapshot.clone());
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
+    snapshot.live.as_mut().unwrap().peer = Some(snapshot.known_peers[0].clone());
+    snapshot.live.as_mut().unwrap().stats.peer = None;
+    app.apply_snapshot(snapshot);
+    assert_eq!(app.peer_codec_preference(true).unwrap().codec, SendCodec::Lc3);
 }

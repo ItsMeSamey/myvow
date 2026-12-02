@@ -166,7 +166,7 @@ impl RepairHistory {
         mut can_spend: impl FnMut(usize, usize) -> bool,
     ) -> usize {
         let limit = output.len().min(MAX_PACKET);
-        if self.continuous(id, now, primary.len()) {
+        if id.format.is_lc3() && self.continuous(id, now, primary.len()) {
             for copies in (1..=self.count).rev() {
                 let extra = 1 + copies * primary.len();
                 if primary.len() + extra > limit || !can_spend(extra, copies) {
@@ -487,6 +487,33 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn equal_width_opus_is_plain_even_when_history_could_be_funded() {
+        let start = Instant::now();
+        let prior = FrameIdentity {
+            sequence: 0,
+            slots: 1,
+            format: PrimaryFormat::Opus,
+            source: 1,
+        };
+        let mut history = RepairHistory::default();
+        history.remember(prior, start, &[3; 70]);
+
+        let primary = [7; 70];
+        let current = FrameIdentity { sequence: 1, ..prior };
+        let mut output = [0; MAX_PACKET];
+        let extra = history.write(
+            current,
+            start + Duration::from_millis(10),
+            &primary,
+            &mut output,
+            |_, _| panic!("Opus must not request embedded-history credit"),
+        );
+        assert_eq!(extra, 0);
+        assert_eq!(output[..primary.len()], primary);
+    }
+
     #[test]
     fn profile_transition_spends_for_one_complete_prior_or_sends_only_primary() {
         let start = Instant::now();

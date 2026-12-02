@@ -3037,7 +3037,7 @@ fn transmit_with_clock(
                         s.capture_reader.lock().unwrap().submitted(end, through);
                     }
                     s.audio_evidence.record_submit(s.start, sent_at);
-                    if signal && continuous && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
+                    if signal && continuous && id.format.is_lc3() && repair.wants_repeat(evidence_time(sent_at), plain_wire) {
                         write_header(&mut body, false);
                         body[offset..offset + len].copy_from_slice(&encoded[..len]);
                         repair.arm_repeat(

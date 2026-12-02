@@ -162,7 +162,7 @@ internal data class PeerAudioSettings(
     val receive: Boolean = DEFAULT_RECEIVE,
     val playbackBoost: Int = DEFAULT_PLAYBACK_BOOST,
     val audioPreferences: AudioPreferences = AudioPreferences(),
-    val sendCodec: SendCodecSettings = SendCodecSettings(),
+    val sendCodec: SendCodecSettings = SendCodecSettings.preferredDefault(),
     val receiveCodec: SendCodecSettings = SendCodecSettings(),
     val protectionPreview: Int? = null,
 ) {
@@ -345,12 +345,12 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
         return editor
     }
 
-    fun readSendCodec(deviceId: String): SendCodecSettings = readLegacySendCodec(deviceId) ?: SendCodecSettings()
+    fun readSendCodec(deviceId: String): SendCodecSettings =
+        readLegacySendCodec(deviceId) ?: SendCodecSettings.preferredDefault()
 
     fun readLegacySendCodec(deviceId: String): SendCodecSettings? {
-        if (!preferences.contains("$deviceId.sendCodec")) return null
         val value = try {
-            preferences.getInt("$deviceId.sendCodec", 0)
+            preferences.getInt("$deviceId.sendCodec", -1)
         } catch (_: ClassCastException) {
             return null
         }

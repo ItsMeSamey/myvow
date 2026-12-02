@@ -570,7 +570,15 @@ class MainActivity : ComponentActivity() {
         val writer = BridgeRuntime.audioPreferenceLocalId?.let { audioPreferenceWriter(it, deviceId) }
         val sendCodec = writer?.let { preference.audioPreferences.codec(it) }
             ?.takeIf { it.revision != 0L }?.settings ?: preference.sendCodec
-        val receiveCodec = writer?.let { preference.audioPreferences.codec(1 - it).settings } ?: preference.receiveCodec
+        val actualRxCodec = receivingStats?.takeIf {
+            snapshot.receiveLatencyRoute != null && !it.playbackFailed && !it.remoteDisconnected
+        }?.rxCodec
+        val receiveCodec = writer?.let {
+            val profile = preference.audioPreferences.codec(1 - it)
+            val actual = SendCodec.entries.firstOrNull { codec -> codec.wire == actualRxCodec }
+            if (profile.revision == 0L && actual != null) profile.settings.copy(codec = actual)
+            else profile.settings
+        } ?: preference.receiveCodec
         val sendPreview = edits.displayValue(deviceId, AudioPreferenceField.SEND_CODEC, sendCodec.toWireInt())
         val receivePreview = edits.displayValue(deviceId, AudioPreferenceField.RECEIVE_CODEC, receiveCodec.toWireInt())
         val incomingCodecEnabled = enabled && writer != null && receivingStats?.peerSupportsCodecProfiles == true
