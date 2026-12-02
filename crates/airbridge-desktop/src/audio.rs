@@ -2375,6 +2375,9 @@ mod tests {
         signals.publish(&capture, &playback);
         assert!(!worker.route_running(AudioRoute::Receive));
         expect_wake(false);
+        // Removing playback must retire the old endpoint even when the same
+        // device is requested again before the worker consumes either change.
+        assert!(signals.take_route() == (route.clone(), false, true));
         assert!(signals.take_route() == (route, false, false));
         signals.publish(&capture, &playback);
         assert!(worker.route_running(AudioRoute::Receive));
