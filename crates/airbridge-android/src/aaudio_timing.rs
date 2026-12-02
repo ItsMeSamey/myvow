@@ -32,6 +32,7 @@ pub(super) enum TimestampPoll {
     Confirmed(Timestamp),
     BufferInFlight,
     Miss,
+    MissWithUnknownXruns,
     Unavailable,
 }
 
@@ -87,12 +88,17 @@ impl TimestampAccess {
             // make these presentation timestamps unsuitable for interpolation.
             self.output_xruns = Some(after as u32);
         }
-        if matches!(stamp, DeviceTimestamp::Miss)
-            && previous_xrun >= 0
-            && before == previous_xrun
-            && after == before
-        {
-            return Some(TimestampPoll::Miss);
+        if matches!(stamp, DeviceTimestamp::Miss) {
+            let changed_between_reads = before >= 0 && after >= 0 && before != after;
+            let changed_since_anchor = previous_xrun >= 0
+                && [before, after].into_iter().any(|count| count >= 0 && count != previous_xrun);
+            return Some(if changed_between_reads || changed_since_anchor {
+                TimestampPoll::Unavailable
+            } else if before < 0 || after < 0 || previous_xrun < 0 {
+                TimestampPoll::MissWithUnknownXruns
+            } else {
+                TimestampPoll::Miss
+            });
         }
         let DeviceTimestamp::Sample { frame, time_ns } = stamp else {
             return Some(TimestampPoll::Unavailable);
@@ -266,6 +272,10 @@ impl PresentationClock {
             later: None,
             missed_anchor: false,
         }
+    }
+
+    pub fn previous_xruns(&self) -> i32 {
+        self.later.map_or(-1, |stamp| stamp.xruns)
     }
 
     pub fn expire_interpolation(&mut self, now_ns: u64) -> bool {
@@ -475,7 +485,11 @@ mod tests {
         let observe = |clock: &mut PresentationClock, outcome, now_ms| {
             let time = match outcome {
                 Some(TimestampPoll::Confirmed(stamp)) => Some(stamp),
-                Some(TimestampPoll::Unavailable | TimestampPoll::Miss) | None => None,
+                Some(TimestampPoll::Miss | TimestampPoll::MissWithUnknownXruns) => {
+                    clock.miss();
+                    return;
+                }
+                Some(TimestampPoll::Unavailable) | None => None,
                 Some(TimestampPoll::BufferInFlight) => {
                     panic!("mock has a stable submission cursor")
                 }
@@ -692,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn a_temporary_miss_is_tolerated_only_at_an_unchanged_supported_xrun_count() {
+    fn a_temporary_miss_distinguishes_unknown_and_changed_xrun_counts() {
         let poll = |previous, before, after| {
             let next = Cell::new(before);
             TimestampAccess::new().poll(
@@ -703,12 +717,45 @@ mod tests {
             )
         };
         assert_eq!(poll(4, 4, 4), Some(TimestampPoll::Miss));
-        for (previous, before, after) in [(4, 4, 5), (4, 5, 5), (4, -1, -1), (-1, 4, 4)] {
+        for (previous, before, after) in [(4, 4, 5), (4, 5, 5), (4, 5, -1), (4, -1, 3), (-1, 5, 4)] {
             assert_eq!(
                 poll(previous, before, after),
                 Some(TimestampPoll::Unavailable)
             );
         }
+        for (previous, before, after) in [(4, -1, -1), (4, 4, -1), (4, -1, 4), (-1, 4, 4)] {
+            assert_eq!(
+                poll(previous, before, after),
+                Some(TimestampPoll::MissWithUnknownXruns)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_counter_does_not_erase_the_last_credible_xrun() {
+        let mut access = TimestampAccess::new();
+        let mut clock = PresentationClock::new(48_000);
+        clock.observe(Some(stamp(4800, 100, 4)), 101 * MILLIS);
+        clock.observe(Some(stamp(5760, 120, 4)), 122 * MILLIS);
+        let missing = access.poll(
+            || -1,
+            || DeviceTimestamp::Miss,
+            || Some(9600),
+            clock.previous_xruns(),
+        );
+        assert_eq!(missing, Some(TimestampPoll::MissWithUnknownXruns));
+        clock.miss();
+        assert_eq!(clock.previous_xruns(), 4);
+        assert_eq!(
+            clock.presented(marker(5280, 122, 4), 125 * MILLIS),
+            Presented::Unavailable
+        );
+        assert!(!clock.observe(Some(stamp(6720, 140, 4)), 141 * MILLIS));
+        assert_eq!(
+            clock.presented(marker(6240, 132, 4), 141 * MILLIS),
+            Presented::Unavailable
+        );
+        assert!(clock.observe(Some(stamp(7680, 160, 5)), 161 * MILLIS));
     }
 
     #[test]
