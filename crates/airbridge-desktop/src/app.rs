@@ -1937,17 +1937,13 @@ impl App {
                     }
                 }
                 fields.push(Field::PeerReceive);
-                if let Some(preference) = self
-                    .peer_codec_preference(true)
-                    .filter(|_| self.peer_incoming_codec_editable())
-                {
-                    fields.extend([
-                        Field::PeerReceiveCodec,
-                        Field::PeerReceiveBitrate,
-                        Field::PeerReceiveChannels,
-                    ]);
-                    if preference.codec == SendCodec::Opus {
-                        fields.push(Field::PeerReceiveOpusSignal);
+                if self.peer_incoming_codec_editable() {
+                    fields.push(Field::PeerReceiveCodec);
+                    if let Some(preference) = self.peer_codec_preference(true) {
+                        fields.extend([Field::PeerReceiveBitrate, Field::PeerReceiveChannels]);
+                        if preference.codec == SendCodec::Opus {
+                            fields.push(Field::PeerReceiveOpusSignal);
+                        }
                     }
                 }
                 if self.peer_playback_gain_percent().is_some() {
@@ -2108,6 +2104,15 @@ impl App {
     }
 
     pub fn peer_codec_preference(&self, incoming: bool) -> Option<SendCodecPreference> {
+        self.codec_selection(incoming).flatten()
+    }
+
+    pub fn peer_incoming_codec_unset(&self) -> bool {
+        matches!(self.codec_selection(true), Some(None))
+    }
+
+    // An available incoming field can have neither a saved choice nor a current observation.
+    fn codec_selection(&self, incoming: bool) -> Option<Option<SendCodecPreference>> {
         let peer = self.peer_audio_device()?;
         self.saved_device(&peer.id)?;
         let direction = self.peer_audio_toggle_direction();
@@ -2136,36 +2141,33 @@ impl App {
                     || {
                         let profile = view.desired.codec_profiles[usize::from(sender)];
                         if profile.revision == 0 && !incoming {
-                            self.state.send_codec_preference(&peer.id)
+                            Some(self.state.send_codec_preference(&peer.id))
                         } else if profile.revision == 0 {
                             // An unset remote register is not a saved LC3 choice.
                             // Observe only the currently bound matching stream.
-                            let mut preference = profile.preference;
-                            if let Some(encoding) = self.live.as_ref()
-                                .filter(|live| self.direction.playback()
-                                    && live.stats.peer.is_some()
-                                    && live.peer.as_ref().is_some_and(|p| p.id == peer.id))
-                                .and_then(|live| live.stats.rx_audio_encoding)
-                            {
-                                preference.codec = encoding.codec;
-                            }
-                            preference
+                            self.observed_receive_encoding()
+                                .map(|encoding| SendCodecPreference { codec: encoding.codec, ..profile.preference })
                         } else {
-                            profile.preference
+                            Some(profile.preference)
                         }
                     },
-                    |(_, _, preference)| *preference,
+                    |(_, _, preference)| Some(*preference),
                 ),
         )
     }
 
-    pub fn peer_receive_codec_status(&self) -> Option<String> {
+    fn observed_receive_encoding(&self) -> Option<airbridge_core::ReceivedAudioEncoding> {
         let peer = self.peer_audio_device()?;
         let live = self.live.as_ref()?;
-        if !self.direction.playback() || live.peer.as_ref()?.id != peer.id {
+        if !self.direction.playback() || live.peer.as_ref()?.id != peer.id
+            || live.stats.peer.is_none() || live.stats.remote_disconnected {
             return None;
         }
-        let encoding = live.stats.rx_audio_encoding?;
+        live.stats.rx_audio_encoding
+    }
+
+    pub fn peer_receive_codec_status(&self) -> Option<String> {
+        let encoding = self.observed_receive_encoding()?;
         let codec = match encoding.codec {
             SendCodec::Lc3 => "LC3",
             SendCodec::Opus => "Opus",
@@ -2182,12 +2184,12 @@ impl App {
     }
 
     pub fn peer_incoming_codec_editable(&self) -> bool {
-        self.peer_receive_codec_note().is_none() && self.peer_codec_preference(true).is_some()
+        self.peer_receive_codec_note().is_none() && self.codec_selection(true).is_some()
     }
 
     pub fn peer_receive_codec_note(&self) -> Option<&'static str> {
         let peer = self.peer_audio_device()?;
-        self.peer_codec_preference(true)?;
+        let _ = self.codec_selection(true)?;
         match self
             .live
             .as_ref()
@@ -2916,7 +2918,11 @@ impl App {
                     Field::PeerReceiveOpusSignal => Field::PeerOpusSignal,
                     field => field,
                 };
-                let preference = self.peer_codec_preference(incoming)?;
+                let preference = match self.peer_codec_preference(incoming) {
+                    Some(current) => current,
+                    None if incoming && field == Field::PeerSendCodec => SendCodecPreference::default(),
+                    None => return None,
+                };
                 let peer_id = self.peer_audio_device()?.id.clone();
                 let owner = self.state.saved_preferences.get(&peer_id)?.owner;
                 let value = |preference| Value::SendCodecPreference {
@@ -3036,7 +3042,11 @@ impl App {
             }
             _ => return None,
         };
-        let original = choices.iter().position(|choice| choice.value == current);
+        let original = if field == Field::PeerReceiveCodec && self.peer_incoming_codec_unset() {
+            None
+        } else {
+            choices.iter().position(|choice| choice.value == current)
+        };
         Some(Picker {
             title,
             index: original.unwrap_or(0),
@@ -3103,8 +3113,10 @@ impl App {
                 {
                     return;
                 }
-                let Some(mut current) = self.peer_codec_preference(incoming) else {
-                    return;
+                let mut current = match self.peer_codec_preference(incoming) {
+                    Some(current) => current,
+                    None if incoming && picker.title == "Incoming codec" => SendCodecPreference::default(),
+                    None => return,
                 };
                 match picker.title {
                     "Outgoing codec" | "Incoming codec" => current.codec = preference.codec,

@@ -584,7 +584,10 @@ class MainActivity : ComponentActivity() {
             } else getString(R.string.device_send_active_codec, label)
         }
         val receivingStats = connectedStats?.takeIf { snapshot.plan?.receive == true }
-        val incomingCodecStatus = receivingStats?.let { stats ->
+        val currentReceiveStats = receivingStats?.takeIf {
+            snapshot.receiveLatencyRoute != null && !it.playbackFailed && !it.remoteDisconnected
+        }
+        val incomingCodecStatus = currentReceiveStats?.let { stats ->
             val actual = SendCodec.entries.firstOrNull { it.wire == stats.rxCodec } ?: return@let null
             val label = getString(actual.label)
             val channels = when (stats.rxChannels) {
@@ -600,17 +603,10 @@ class MainActivity : ComponentActivity() {
         val writer = BridgeRuntime.audioPreferenceLocalId?.let { audioPreferenceWriter(it, deviceId) }
         val sendCodec = writer?.let { preference.audioPreferences.codec(it) }
             ?.takeIf { it.revision != 0L }?.settings ?: preference.sendCodec
-        val actualRxCodec = receivingStats?.takeIf {
-            snapshot.receiveLatencyRoute != null && !it.playbackFailed && !it.remoteDisconnected
-        }?.rxCodec
-        val receiveCodec = writer?.let {
-            val profile = preference.audioPreferences.codec(1 - it)
-            val actual = SendCodec.entries.firstOrNull { codec -> codec.wire == actualRxCodec }
-            if (profile.revision == 0L && actual != null) profile.settings.copy(codec = actual)
-            else profile.settings
-        } ?: preference.receiveCodec
+        val receiveCodec = edits.incomingCodec(
+            deviceId, writer?.let { preference.audioPreferences.codec(1 - it) }, currentReceiveStats?.rxCodec,
+        )
         val sendPreview = edits.displayValue(deviceId, AudioPreferenceField.SEND_CODEC, sendCodec.toWireInt())
-        val receivePreview = edits.displayValue(deviceId, AudioPreferenceField.RECEIVE_CODEC, receiveCodec.toWireInt())
         val incomingCodecEnabled = enabled && writer != null && receivingStats?.peerSupportsCodecProfiles == true
         val incomingCodecHint = when {
             incomingCodecEnabled -> null
@@ -621,7 +617,7 @@ class MainActivity : ComponentActivity() {
             deviceId, preference.copy(
                 protectionPreview = edits.displayValue(deviceId, AudioPreferenceField.PROTECTION, preference.protectionValue),
                 sendCodec = SendCodecSettings.fromWireInt(sendPreview) ?: sendCodec,
-                receiveCodec = SendCodecSettings.fromWireInt(receivePreview) ?: receiveCodec,
+                receiveCodec = receiveCodec,
             ), displayPlan, enabled,
             enabled || canCancelOpeningPlayback(deviceId, snapshot), codecStatus,
             incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,

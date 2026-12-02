@@ -163,7 +163,7 @@ internal data class PeerAudioSettings(
     val playbackBoost: Int = DEFAULT_PLAYBACK_BOOST,
     val audioPreferences: AudioPreferences = AudioPreferences(),
     val sendCodec: SendCodecSettings = SendCodecSettings.preferredDefault(),
-    val receiveCodec: SendCodecSettings = SendCodecSettings(),
+    val receiveCodec: SendCodecSettings? = null,
     val protectionPreview: Int? = null,
 ) {
     init {

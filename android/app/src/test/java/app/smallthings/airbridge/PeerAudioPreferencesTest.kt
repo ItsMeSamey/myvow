@@ -9,6 +9,36 @@ import org.junit.Test
 
 class PeerAudioPreferencesTest {
     @Test
+    fun unresolvedIncomingPickerSurvivesRouteAndBoostEditsAndAcceptsExplicitLc3() {
+        val saved = PeerAudioPreferences(MemoryPreferences())
+        val edits = PendingAudioPreferenceEdits()
+        val neutral = saved.readAudioPreferences("peer").codec(1)
+        val unresolved = edits.incomingCodec("peer", neutral, null)
+        val picker = incomingCodecChoices(unresolved, Int::toString)
+        assertNull(picker.selected)
+        assertEquals(R.string.device_receive_codec_default.toString(), picker.optionLabel(picker.selected))
+        assertEquals(listOf(SendCodec.LC3, SendCodec.OPUS), picker.options)
+        saved.writeRouteChoice("peer", AudioRoute.RECEIVE, false)
+        saved.writePlaybackBoost("peer", 150)
+        saved.writeRouteChoice("peer", AudioRoute.RECEIVE, true)
+        assertNull(saved.read("peer").receiveCodec)
+        assertEquals(neutral, saved.readAudioPreferences("peer").codec(1))
+
+        val observed = edits.incomingCodec("peer", neutral, SendCodec.OPUS.wire)
+        assertEquals(SendCodec.OPUS, observed?.codec)
+        val explicitLc3 = requireNotNull(picker.options.first())
+        val choice = SendCodecSettings(codec = explicitLc3)
+        val submission = requireNotNull(edits.submit("peer", "local", AudioPreferenceField.RECEIVE_CODEC,
+            choice.toWireInt(), Any(), Any()))
+        assertEquals(choice, edits.incomingCodec("peer", neutral, SendCodec.OPUS.wire))
+        assertNull(edits.incomingCodec("other", neutral, null))
+        edits.finish(submission.edit)
+        val committed = VersionedCodecPreference(choice, 1, 1)
+        assertEquals(choice, edits.incomingCodec("peer", committed, SendCodec.OPUS.wire))
+        assertNull(edits.incomingCodec("peer", neutral, null))
+    }
+
+    @Test
     fun existingDevicesWithoutBoostStartAtUnity() {
         val store = MemoryPreferences()
         store.edit().putBoolean("peer.send", true).putInt("invalid.playbackBoost", 400)

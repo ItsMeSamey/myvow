@@ -1515,7 +1515,16 @@ impl Rows {
             Field::PeerReceive,
             app.focus,
         );
-        if direction.playback() && app.peer_codec_labels(true).is_none() {
+        if app.peer_incoming_codec_unset() {
+            if app.peer_incoming_codec_editable() {
+                self.setting("Incoming codec", "Peer default", Field::PeerReceiveCodec, app.focus);
+            } else {
+                self.note("Incoming codec: Peer default", self.theme.dim);
+            }
+            if let Some(note) = app.peer_receive_codec_note() {
+                self.note(note, self.theme.dim);
+            }
+        } else if direction.playback() && app.peer_codec_labels(true).is_none() {
             self.note("Incoming audio settings unavailable", self.theme.dim);
         }
         if let Some((codec, bitrate, channels)) = app.peer_codec_labels(true) {

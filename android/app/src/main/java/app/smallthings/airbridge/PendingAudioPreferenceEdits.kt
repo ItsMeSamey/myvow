@@ -67,6 +67,13 @@ internal class PendingAudioPreferenceEdits(private val maximumKeys: Int = 64) {
         latest[Key(deviceId, field)]?.value ?: fallback
 
     @Synchronized
+    fun incomingCodec(deviceId: String, profile: VersionedCodecPreference?, observedWire: Int?): SendCodecSettings? {
+        latest[Key(deviceId, AudioPreferenceField.RECEIVE_CODEC)]?.let { return SendCodecSettings.fromWireInt(it.value) }
+        if (profile != null && profile.revision != 0L) return profile.settings
+        return SendCodec.entries.firstOrNull { it.wire == observedWire }?.let { SendCodecSettings(codec = it) }
+    }
+
+    @Synchronized
     fun isCurrent(edit: Edit): Boolean = latest[Key(edit.deviceId, edit.field)] === edit
 
     /** At most one edit may be taken with a particular posted wake. */

@@ -64,6 +64,7 @@
     <string name="device_send_active_codec">Sending %1$s</string>
     <string name="device_send_active_encoding">Sending %1$s · %2$d kb/s encoder target</string>
     <string name="device_receive_codec">Incoming codec</string>
+    <string name="device_receive_codec_default">Peer default</string>
     <string name="device_receive_quality">Incoming audio quality</string>
     <string name="device_receive_channels">Incoming %1$s channels</string>
     <string name="device_receive_opus_signal">Incoming Opus content</string>
