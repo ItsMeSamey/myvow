@@ -353,6 +353,7 @@ struct PeerAddress {
     current: Option<Peer>,
     last_confirmed: Option<Peer>,
     pending_retry_until_us: u64,
+    same_socket_retry_until_us: u64,
 }
 
 impl PeerAddress {
@@ -438,7 +439,6 @@ struct Shared {
     connected: AtomicBool,
     bound_peer_present: AtomicBool,
     remote_disconnected: AtomicBool,
-    same_socket_retry_until: AtomicU64,
     peer: Mutex<PeerAddress>,
     media: media::MediaState,
     routes: routes::RouteState,
@@ -806,7 +806,6 @@ impl Session {
             connected: AtomicBool::new(false),
             bound_peer_present: AtomicBool::new(false),
             remote_disconnected: AtomicBool::new(false),
-            same_socket_retry_until: AtomicU64::new(0),
             peer: Mutex::new(PeerAddress::default()),
             media: media::MediaState::default(),
             routes: routes::RouteState::default(),
@@ -914,12 +913,24 @@ impl Session {
     /// Read the current transport decision without waiting for a peer update.
     pub fn try_soft_timeout_state(&self) -> Option<SoftTimeoutState> {
         let s = &self.inner;
-        let peer = match s.peer.try_lock() {
-            Ok(peer) => peer,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let peer = s.try_peer_address()?;
         Some(s.soft_timeout_state(&peer))
+    }
+
+    /// Confirm an established transport's soft timeout and retire it atomically.
+    /// A current binding or eligible same-socket recovery keeps the session.
+    /// Contention defers the decision. The caller joins workers separately.
+    pub fn try_retire_expired_transport(&self) -> Option<SoftTimeoutState> {
+        let s = &self.inner;
+        let mut address = s.try_peer_address()?;
+        let state = s.soft_timeout_state(&address);
+        if state != SoftTimeoutState::Keep {
+            address.retired_unbound = true;
+            s.stopped.store(true, Ordering::Release);
+            drop(address);
+            s.wake_sender();
+        }
+        Some(state)
     }
 
     /// Retire this session on a confirmed absence or accepted Goodbye.
@@ -927,11 +938,7 @@ impl Session {
     /// Ordinary shutdown joins the workers separately, outside the peer lock.
     pub fn try_retire_if_unbound(&self) -> Option<UnboundRetirement> {
         let s = &self.inner;
-        let mut address = match s.peer.try_lock() {
-            Ok(peer) => peer,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let mut address = s.try_peer_address()?;
         // An accepted Goodbye is published before the receiver clears its binding.
         let goodbye = s.remote_disconnected.load(Ordering::Acquire);
         if !goodbye {
@@ -2202,10 +2209,18 @@ impl Shared {
         self.peer.lock().unwrap().current
     }
 
+    fn try_peer_address(&self) -> Option<std::sync::MutexGuard<'_, PeerAddress>> {
+        match self.peer.try_lock() {
+            Ok(peer) => Some(peer),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn soft_timeout_state(&self, peer: &PeerAddress) -> SoftTimeoutState {
         let retry_until_us = peer
             .pending_retry_until_us
-            .max(self.same_socket_retry_until.load(Ordering::Acquire));
+            .max(peer.same_socket_retry_until_us);
         let keep = !self.stopped.load(Ordering::Acquire)
             && (peer.current.is_some() || self.elapsed_micros() < retry_until_us);
         if self.remote_disconnected.load(Ordering::Acquire) {
@@ -2273,7 +2288,7 @@ impl Shared {
                 .fetch_add(1, Ordering::Release)
                 .wrapping_add(1);
             self.capture.revoke_idle();
-            self.same_socket_retry_until.store(0, Ordering::Release);
+            address.same_socket_retry_until_us = 0;
             address.pending_retry_until_us = 0;
             #[cfg(feature = "audio-latency")]
             {
@@ -3369,7 +3384,10 @@ impl Receiver {
             .as_mut()
             .and_then(|expired| expired.retry_deadline(peer, counter, s.elapsed_micros()))
         {
-            s.same_socket_retry_until.store(deadline, Ordering::Release);
+            let mut address = s.peer.lock().unwrap();
+            if !address.retired_unbound {
+                address.same_socket_retry_until_us = deadline;
+            }
         }
     }
 
@@ -3392,7 +3410,10 @@ impl Receiver {
             } else {
                 0
             };
-        s.peer.lock().unwrap().pending_retry_until_us = deadline;
+        let mut address = s.peer.lock().unwrap();
+        if !address.retired_unbound {
+            address.pending_retry_until_us = deadline;
+        }
     }
 
     fn sync_playback_policy(&mut self, s: &Shared) {

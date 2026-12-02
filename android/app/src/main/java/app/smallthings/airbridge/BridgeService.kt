@@ -1950,7 +1950,7 @@ class BridgeService : Service() {
         main.post {
             val remaining = deadline - SystemClock.elapsedRealtime()
             val action = recheckFailedStatsRead(handle, if (active) nativeHandle else 0L, remaining, established) {
-                NativeBridge.softTimeoutState(handle)
+                readSoftTimeout(handle, retireIfExpired = it)
             }
             when (action) {
                 SoftTimeoutAction.IGNORE -> Unit
@@ -2053,6 +2053,9 @@ class BridgeService : Service() {
         main.post { if (isCurrentSession(handle)) finishSession(message, recover = recover) }
     }
 
+    private fun readSoftTimeout(handle: Long, retireIfExpired: Boolean): Int =
+        if (retireIfExpired) NativeBridge.tryRetireExpiredTransport(handle) else NativeBridge.softTimeoutState(handle)
+
     private fun postSoftTimeout(handle: Long, openingDeadline: Long? = null) {
         main.post {
             // At initial startup, contention may defer the decision for a normal polling interval.
@@ -2063,7 +2066,7 @@ class BridgeService : Service() {
                     handle, if (active) nativeHandle else 0L,
                     opening = openingDeadline != null, deferOnContention = canDefer,
                 ) {
-                    NativeBridge.softTimeoutState(handle)
+                    readSoftTimeout(handle, retireIfExpired = it)
                 }
             } catch (_: Exception) {
                 if (isCurrentSession(handle)) finishSession("The audio link stopped.", recover = true)

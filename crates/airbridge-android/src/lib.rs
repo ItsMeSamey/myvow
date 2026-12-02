@@ -1264,6 +1264,23 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_softTimeoutSt
     _class: JClass<'_>,
     handle: jlong,
 ) -> jint {
+    soft_timeout_result(env, handle, Session::try_soft_timeout_state)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_tryRetireExpiredTransport(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jint {
+    soft_timeout_result(env, handle, Session::try_retire_expired_transport)
+}
+
+fn soft_timeout_result(
+    env: JNIEnv<'_>,
+    handle: jlong,
+    decide: impl FnOnce(&Session) -> Option<SoftTimeoutState>,
+) -> jint {
     jni_call(env, 3, |_| {
         let sessions = match session_registry().try_lock() {
             Ok(sessions) => sessions,
@@ -1271,7 +1288,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_softTimeoutSt
             Err(TryLockError::WouldBlock) => return Ok(3),
         };
         let active = sessions.active.get(&handle).ok_or(BridgeError::Inactive)?;
-        Ok(match active.session.try_soft_timeout_state() {
+        Ok(match decide(&active.session) {
             Some(SoftTimeoutState::Expired) => 1,
             Some(SoftTimeoutState::RemoteDisconnected) => 2,
             Some(SoftTimeoutState::Keep) => 0,

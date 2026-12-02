@@ -68,6 +68,8 @@ object NativeBridge {
     @JvmStatic external fun keepSocketAfterSoftTimeout(handle: Long): Boolean
     /** Nonblocking final timeout read. Contention leaves the session open for another poll. */
     @JvmStatic external fun softTimeoutState(handle: Long): Int
+    // Same result codes. Expired also commits retirement for this handle.
+    @JvmStatic external fun tryRetireExpiredTransport(handle: Long): Int
     @JvmStatic external fun requestAudioRoute(handle: Long, route: Int, intent: Int)
     /** Packed request ID, route and enabled triples. */
     @JvmStatic external fun takeAudioRouteRequests(handle: Long): LongArray

@@ -7,11 +7,11 @@ internal inline fun recheckSoftTimeout(
     currentHandle: Long,
     opening: Boolean = false,
     deferOnContention: Boolean = true,
-    readState: () -> Int,
+    readState: (retireIfExpired: Boolean) -> Int,
 ): SoftTimeoutAction {
     if (expectedHandle == 0L || expectedHandle != currentHandle) return SoftTimeoutAction.IGNORE
     val state = try {
-        readState()
+        readState(!opening)
     } catch (error: Throwable) {
         if (opening || (error !is Exception && error !is LinkageError)) throw error
         return SoftTimeoutAction.DEFER
@@ -20,7 +20,7 @@ internal inline fun recheckSoftTimeout(
         0 -> if (opening) SoftTimeoutAction.DEFER else SoftTimeoutAction.RESUME
         1 -> SoftTimeoutAction.REPLACE
         2 -> SoftTimeoutAction.REMOTE_DISCONNECTED
-        3 -> if (deferOnContention) SoftTimeoutAction.DEFER else SoftTimeoutAction.REPLACE
+        3 -> if (opening && !deferOnContention) SoftTimeoutAction.REPLACE else SoftTimeoutAction.DEFER
         else -> if (opening) error("Unrecognized native soft timeout state") else SoftTimeoutAction.DEFER
     }
 }
@@ -31,11 +31,11 @@ internal inline fun recheckFailedStatsRead(
     currentHandle: Long,
     remainingGraceMs: Long,
     established: Boolean,
-    readState: () -> Int,
+    readState: (retireIfExpired: Boolean) -> Int,
 ): SoftTimeoutAction {
     if (expectedHandle == 0L || expectedHandle != currentHandle) return SoftTimeoutAction.IGNORE
     val state = try {
-        readState()
+        readState(established && remainingGraceMs <= 0)
     } catch (error: Throwable) {
         if (error !is Exception && error !is LinkageError) throw error
         null

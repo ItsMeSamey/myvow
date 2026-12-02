@@ -96,6 +96,99 @@ fn unbound_retirement_loses_to_a_binding_published_after_the_stats_sample() {
 }
 
 #[test]
+fn soft_timeout_retirement_keeps_the_same_handle_after_rebinding() {
+    let session = paused_capture_sender();
+    let shared = &session.inner;
+    shared.stopped.store(false, Ordering::Release);
+    let peer = Peer {
+        addr: bind(),
+        epoch: [6; 16],
+    };
+    shared.set_peer(Some(peer));
+    shared.set_peer(None);
+
+    assert_eq!(
+        session.try_soft_timeout_state(),
+        Some(SoftTimeoutState::Expired)
+    );
+    shared.publish_peer(Some(peer), TransitionAges::default(), || {
+        assert_eq!(session.try_retire_expired_transport(), None);
+    });
+    let generation = shared
+        .audio_evidence
+        .link_generation
+        .load(Ordering::Acquire);
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::Keep)
+    );
+    assert_eq!(session.stats().peer, Some(peer.addr));
+    assert!(session.has_bound_peer());
+    assert_eq!(
+        shared
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire),
+        generation
+    );
+}
+
+#[test]
+fn soft_timeout_retirement_respects_retry_evidence_and_fences_late_binding() {
+    let session = paused_capture_sender();
+    let shared = &session.inner;
+    shared.stopped.store(false, Ordering::Release);
+    let peer = Peer {
+        addr: bind(),
+        epoch: [6; 16],
+    };
+    shared.set_peer(Some(peer));
+    shared.set_peer(None);
+
+    assert_eq!(
+        session.try_soft_timeout_state(),
+        Some(SoftTimeoutState::Expired)
+    );
+    shared.peer.lock().unwrap().pending_retry_until_us = u64::MAX;
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::Keep)
+    );
+    {
+        let mut address = shared.peer.lock().unwrap();
+        address.pending_retry_until_us = 0;
+        address.same_socket_retry_until_us = u64::MAX;
+    }
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::Keep)
+    );
+    shared.peer.lock().unwrap().same_socket_retry_until_us = 0;
+
+    let generation = shared
+        .audio_evidence
+        .link_generation
+        .load(Ordering::Acquire);
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::Expired)
+    );
+    shared.publish_peer(Some(peer), TransitionAges::default(), || {
+        panic!("retired transport announced a binding")
+    });
+    assert!(!session.has_bound_peer());
+    assert!(shared.stopped.load(Ordering::Acquire));
+    assert_eq!(session.stats().peer, None);
+    assert_eq!(
+        shared
+            .audio_evidence
+            .link_generation
+            .load(Ordering::Acquire),
+        generation
+    );
+}
+
+#[test]
 fn accepted_goodbye_wins_while_the_old_peer_address_is_still_present() {
     let session = paused_capture_sender();
     let shared = &session.inner;
@@ -106,6 +199,10 @@ fn accepted_goodbye_wins_while_the_old_peer_address_is_still_present() {
     shared.remote_disconnected.store(true, Ordering::Release);
     shared.stopped.store(true, Ordering::Release);
     assert_eq!(shared.current_peer(), Some(peer));
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::RemoteDisconnected)
+    );
     assert_eq!(
         session.try_retire_if_unbound(),
         Some(UnboundRetirement::RemoteDisconnected)
@@ -126,7 +223,7 @@ fn terminal_unbound_retirement_excludes_a_late_binding_and_its_announcement() {
         let peer = Peer { addr: bind(), epoch: [7; 16] };
         shared.set_peer(Some(peer));
         shared.set_peer(None);
-        shared.same_socket_retry_until.store(u64::MAX, Ordering::Release);
+        shared.peer.lock().unwrap().same_socket_retry_until_us = u64::MAX;
         assert!(session.keep_socket_after_soft_timeout());
         assert!(session.stats().peer.is_none());
         shared.remote_disconnected.store(goodbye, Ordering::Release);
@@ -2277,6 +2374,10 @@ fn only_the_expired_peers_fresh_pending_recovery_can_preserve_its_socket() {
     let fresh_deadline = shared.peer.lock().unwrap().pending_retry_until_us;
     assert!(fresh_deadline < cap);
     assert!(session.keep_socket_after_soft_timeout());
+    assert_eq!(
+        session.try_retire_expired_transport(),
+        Some(SoftTimeoutState::Keep)
+    );
     assert!(!session.has_authenticated_peer());
 
     receiver.pending = Some(pending(peer, now + Duration::from_millis(100)));
@@ -2297,13 +2398,11 @@ fn only_the_expired_peers_fresh_pending_recovery_can_preserve_its_socket() {
         fresh_deadline
     );
     receiver.pending = Some(pending(other, now));
-    shared
-        .same_socket_retry_until
-        .store(fresh_deadline, Ordering::Release);
+    shared.peer.lock().unwrap().same_socket_retry_until_us = fresh_deadline;
     receiver.observe_pending_recovery(shared, other, 30);
     assert_eq!(shared.peer.lock().unwrap().pending_retry_until_us, 0);
     assert!(session.keep_socket_after_soft_timeout());
-    shared.same_socket_retry_until.store(0, Ordering::Release);
+    shared.peer.lock().unwrap().same_socket_retry_until_us = 0;
     assert!(!session.keep_socket_after_soft_timeout());
 
     receiver.pending = Some(pending(peer, now - CHALLENGE_TIMEOUT));

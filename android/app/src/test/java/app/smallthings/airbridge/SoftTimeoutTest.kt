@@ -18,6 +18,41 @@ class SoftTimeoutTest {
     }
 
     @Test
+    fun establishedTimeoutClaimsRetirementAgainstCurrentBindingAfterObservedExpiry() {
+        val expired = 1
+        val rebound = 0
+        val admit: (Boolean) -> Int = { retire -> if (retire) rebound else expired }
+
+        assertEquals(SoftTimeoutAction.RESUME, recheckSoftTimeout(41, 41, readState = admit))
+        assertEquals(
+            SoftTimeoutAction.DEFER,
+            recheckFailedStatsRead(41, 41, 0, established = true, readState = admit),
+        )
+    }
+
+    @Test
+    fun failedStatsOnlyClaimEstablishedRetirementAfterGrace() {
+        val decisions = mutableListOf<Boolean>()
+        val expired: (Boolean) -> Int = { retire ->
+            decisions.add(retire)
+            1
+        }
+        assertEquals(
+            SoftTimeoutAction.DEFER,
+            recheckFailedStatsRead(41, 41, 1, established = true, readState = expired),
+        )
+        assertEquals(
+            SoftTimeoutAction.REPLACE,
+            recheckFailedStatsRead(41, 41, 0, established = true, readState = expired),
+        )
+        assertEquals(
+            SoftTimeoutAction.REPLACE,
+            recheckFailedStatsRead(41, 41, 0, established = false, readState = expired),
+        )
+        assertEquals(listOf(false, true, false), decisions)
+    }
+
+    @Test
     fun eligibleReadResumesAtMostOnePoll() {
         val session = QueuedTimeout()
         session.queueDecision()
@@ -67,7 +102,7 @@ class SoftTimeoutTest {
     @Test
     fun initialDeadlineBoundsContendedRetryAndHonorsFreshTransportState() {
         assertEquals(SoftTimeoutAction.DEFER, recheckSoftTimeout(41L, 41L) { 3 })
-        assertEquals(SoftTimeoutAction.REPLACE, recheckSoftTimeout(41L, 41L, deferOnContention = false) { 3 })
+        assertEquals(SoftTimeoutAction.REPLACE, recheckSoftTimeout(41L, 41L, opening = true, deferOnContention = false) { 3 })
         assertEquals(
             SoftTimeoutAction.DEFER,
             recheckSoftTimeout(41L, 41L, opening = true, deferOnContention = false) { 0 },
@@ -134,9 +169,9 @@ class SoftTimeoutTest {
             { throw IllegalStateException() }, { throw UnsatisfiedLinkError() },
         )
         for (probe in unavailable) {
-            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, 1, established = false, readState = probe))
-            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, 0, established = false, readState = probe))
-            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, -5_000, established = false, readState = probe))
+            assertEquals(SoftTimeoutAction.DEFER, recheckFailedStatsRead(41, 41, 1, established = false, readState = { probe() }))
+            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, 0, established = false, readState = { probe() }))
+            assertEquals(SoftTimeoutAction.REPLACE, recheckFailedStatsRead(41, 41, -5_000, established = false, readState = { probe() }))
         }
     }
 
@@ -148,7 +183,7 @@ class SoftTimeoutTest {
         )
         val expected = List(5) { SoftTimeoutAction.DEFER } + SoftTimeoutAction.REPLACE
         assertEquals(expected, probes.mapIndexed { index, probe ->
-            recheckFailedStatsRead(41, 41, -350L * index, established = true, readState = probe)
+            recheckFailedStatsRead(41, 41, -350L * index, established = true, readState = { probe() })
         })
     }
 

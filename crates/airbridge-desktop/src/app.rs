@@ -4942,7 +4942,7 @@ impl Engine {
         match self
             .live
             .as_ref()
-            .and_then(|live| live.session.try_soft_timeout_state())
+            .and_then(|live| live.session.try_retire_expired_transport())
         {
             Some(SoftTimeoutState::RemoteDisconnected) => self.finish_remote_disconnect(),
             Some(SoftTimeoutState::Expired) => {
