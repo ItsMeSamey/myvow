@@ -176,6 +176,10 @@ impl RecoveryMediaSelection {
             && state.headphones == self.headphones
     }
 
+    fn owns_live(&self, live: &Live) -> bool {
+        live.id == self.link_id && live.peer.as_ref().is_some_and(|peer| peer.id == self.peer_id)
+    }
+
     fn invalidated_by(&self, command: &DaemonCommand) -> bool {
         match command {
             DaemonCommand::Disconnect { link_id } => link_id == &self.link_id,
@@ -200,7 +204,6 @@ struct RecoveryMediaDisplay {
     selection: RecoveryMediaSelection,
     // Private lifetime evidence, separate from the inert rows given to the painter.
     source_session_id: String,
-    until: Instant,
     rows: Vec<RecoveryMediaRow>,
 }
 
@@ -1352,7 +1355,6 @@ impl App {
 
     fn update_state(&mut self, mut state: DaemonSnapshot, now: Instant) -> bool {
         state.request_started = None;
-        let expired_recovery = self.expire_recovery_media(now);
         let disposed_layout = (!self.media_control_layouts.is_empty() || self.recovery_media.is_some())
             && self.media_control_view.as_ref().is_some_and(|view| view.strong_count() == 0);
         if disposed_layout {
@@ -1360,7 +1362,7 @@ impl App {
             self.recovery_media = None;
         }
         if self.state == state {
-            return disposed_layout || expired_recovery;
+            return disposed_layout;
         }
 
         let before = std::mem::replace(&mut self.state, state);
@@ -1508,14 +1510,6 @@ impl App {
         true
     }
 
-    fn expire_recovery_media(&mut self, now: Instant) -> bool {
-        if self.recovery_media.as_ref().is_some_and(|display| now >= display.until) {
-            self.recovery_media = None;
-            return true;
-        }
-        false
-    }
-
     fn update_recovery_media(&mut self, before: &DaemonSnapshot, now: Instant) {
         let state = &self.state;
         if let Some(retired) = &mut self.recovery_media_retired {
@@ -1523,12 +1517,13 @@ impl App {
                 // With no prior marker, the first observed active Session is only
                 // a baseline, not proof that an old pending snapshot has been replaced.
                 retired.session_id = state.active_live()
-                    .filter(|live| !live.session_id.is_empty())
+                    .filter(|live| !live.session_id.is_empty() && retired.selection.owns_live(live))
                     .map(|live| live.session_id.clone());
             }
             let new_active_session = retired.session_id.as_ref().is_some_and(|previous| {
                 state.active_live().is_some_and(|live| {
                     !live.session_id.is_empty() && &live.session_id != previous
+                        && retired.selection.owns_live(live)
                 })
             });
             if retired.selection.matches(state) && !new_active_session {
@@ -1538,21 +1533,49 @@ impl App {
                 return;
             }
             self.recovery_media_retired = None;
+            self.recovery_media = None;
+            // Releasing a local-intent fence never recycles its old rows. A later
+            // valid inventory must establish the source for any new retained display.
+            return;
         }
+        let selection = RecoveryMediaSelection::current(state);
+        let owns_inventory = |live: &Live| selection.as_ref().is_some_and(|owner| owner.owns_live(live));
         let new_consent = state.capture_request.as_ref().is_some_and(|request| {
             before.capture_request.as_ref() != Some(request)
+                && state.live.as_ref().is_some_and(|live| {
+                    live.session_id == request.session_id && owns_inventory(live)
+                })
         });
+        if new_consent {
+            let prior_rows = before.active_live().is_some_and(|live| {
+                owns_inventory(live) && live.media.supported && !live.media.players.is_empty()
+            });
+            if prior_rows || !self.media_control_layouts.is_empty() || self.recovery_media.is_some() {
+                if let Some(selection) = selection.clone() {
+                    self.recovery_media_retired = Some(RecoveryMediaRetirement {
+                        selection,
+                        session_id: state.live.as_ref().map(|live| live.session_id.clone())
+                            .filter(|id| !id.is_empty()),
+                    });
+                }
+            }
+            self.recovery_media = None;
+            return; // identical pending/cleanup snapshots cannot revive pre-consent rows
+        }
         let fresh_media = state.live.as_ref().is_some_and(|live| {
-            live.media.supported && (live.media.players.is_empty()
+            owns_inventory(live) && live.media.supported && (live.media.players.is_empty()
                 || before.live.as_ref().is_none_or(|prior| {
                     prior.session_id != live.session_id || prior.media != live.media
                 }))
         });
-        if state.active_live().is_some() || new_consent || fresh_media
+        let active_inventory = state.active_live().is_some_and(|live| {
+            owns_inventory(live) && live.media.supported
+        });
+        if active_inventory || fresh_media
             || self.media_control_view.as_ref().is_some_and(|view| view.strong_count() == 0)
         {
-            // A new active Session is a boundary even if its default media is empty:
-            // supported=false cannot prove that fresh metadata is merely pending.
+            // A supported current-owner inventory is authoritative even when it
+            // contains Unknown playback or no rows. Loading alone proves neither.
             self.recovery_media = None;
             return;
         }
@@ -1560,10 +1583,10 @@ impl App {
             if !display.matches_selection(state) {
                 self.recovery_media = None;
             }
-            return; // retries and teardown cannot move the first observed loss deadline
+            return; // keep the same inert display through retries and loading
         }
-        let Some(prior) = before.active_live() else {
-            return; // never create a new window from an expired or retained display
+        let Some(prior) = before.active_live().filter(|live| live.media.supported) else {
+            return; // loading or a retained display cannot become a new source
         };
         let Some(peer) = &prior.peer else {
             return;
@@ -1577,44 +1600,45 @@ impl App {
         let mut display = RecoveryMediaDisplay {
             selection,
             source_session_id: prior.session_id.clone(),
-            // UI-only first-observed-loss budget, not backend freshness evidence.
-            until: now + SOFT_RECOVERY_WINDOW,
             rows: Vec::new(),
         };
         if !display.matches_selection(state) {
             return;
         }
         for player in prior.media.players.iter().take(MAX_MEDIA_CONTROL_LAYOUTS) {
-            let Some(layout) = self.media_control_layouts.get(&player.id) else {
-                continue; // a first-seen Unknown row never invents a control layout
-            };
-            if player.playback == MediaPlayback::Unknown && !layout.matches_unknown_track(player) {
-                continue; // no old shape paired with a replaced or unidentifiable track
-            }
+            let layout = self.media_control_layouts.get(&player.id).filter(|layout| {
+                player.playback != MediaPlayback::Unknown || layout.matches_unknown_track(player)
+            });
             let mut controls = [Vec::new(), Vec::new(), Vec::new()];
-            for &(label, action) in &layout.actions {
-                let group = match action {
-                    MediaAction::Previous | MediaAction::Rewind | MediaAction::SeekBackward => 0,
-                    MediaAction::Play | MediaAction::Pause => 1,
-                    _ => 2,
-                };
-                controls[group].push(label);
+            if let Some(layout) = layout {
+                for &(label, action) in &layout.actions {
+                    let group = match action {
+                        MediaAction::Previous | MediaAction::Rewind | MediaAction::SeekBackward => 0,
+                        MediaAction::Play | MediaAction::Pause => 1,
+                        _ => 2,
+                    };
+                    controls[group].push(label);
+                }
             }
-            let position_ms = if layout.unavailable {
-                layout.position_ms
-            } else {
-                self.playback_clocks.get(&player.id).map(|clock| clock.at(now))
-                    .or(layout.position_ms)
-            };
+            let position_ms = layout.and_then(|layout| {
+                if layout.unavailable {
+                    layout.position_ms
+                } else {
+                    self.playback_clocks.get(&player.id).map(|clock| clock.at(now))
+                        .or(layout.position_ms)
+                }
+            });
             display.rows.push(RecoveryMediaRow {
                 // Valid wire names/titles already fit these limits; char caps also
                 // bound malformed frontend data without splitting UTF-8.
                 name: player.name.chars().take(64).collect(),
                 title: player.title.as_deref().unwrap_or_default().chars().take(148).collect(),
                 controls,
-                seek_shape: layout.seekable,
+                // A current authoritative Unknown row without a matching validated
+                // layout remains as text only; it cannot inherit an older item's faces.
+                seek_shape: layout.is_some_and(|layout| layout.seekable),
                 position_ms,
-                duration_ms: layout.duration_ms,
+                duration_ms: layout.and_then(|layout| layout.duration_ms),
             });
         }
         if !display.rows.is_empty() {
@@ -1622,16 +1646,18 @@ impl App {
         }
     }
 
-    pub(crate) fn recovery_media_at(&self, now: Instant) -> Option<(&[RecoveryMediaRow], Instant)> {
+    pub(crate) fn recovery_media_rows(&self) -> Option<&[RecoveryMediaRow]> {
         self.recovery_media.as_ref()
-            .filter(|display| now < display.until && self.state.active_live().is_none()
-                && display.matches_selection(&self.state)
+            .filter(|display| display.matches_selection(&self.state)
+                && !self.state.active_live().is_some_and(|live| {
+                    display.selection.owns_live(live) && live.media.supported
+                })
                 && self.media_control_view.as_ref().is_none_or(|view| view.strong_count() > 0))
-            .map(|display| (display.rows.as_slice(), display.until))
+            .map(|display| display.rows.as_slice())
     }
 
     fn update_media_control_layouts(&mut self, before: &DaemonSnapshot, now: Instant) {
-        let live = self.state.active_live();
+        let live = self.state.active_live().filter(|live| live.media.supported);
         let same_owner = live.is_some_and(|live| {
             before.active_live().is_some_and(|prior| {
                 prior.session_id == live.session_id
@@ -1667,6 +1693,11 @@ impl App {
         });
         for player in &live.media.players {
             if player.playback == MediaPlayback::Unknown {
+                if self.media_control_layouts.get(&player.id)
+                    .is_some_and(|layout| !layout.matches_unknown_track(player))
+                {
+                    self.media_control_layouts.remove(&player.id);
+                }
                 if let Some(layout) = self.media_control_layouts.get_mut(&player.id) {
                     if !layout.unavailable {
                         // Freeze once at admission of Unknown, before clock reconciliation.
@@ -1695,7 +1726,7 @@ impl App {
         self.recovery_media = None;
         // A replacement painter may seed fresh known metadata, never old Unknown
         // geometry from a disposed view. No command or daemon state is changed.
-        if let Some(live) = self.state.active_live() {
+        if let Some(live) = self.state.active_live().filter(|live| live.media.supported) {
             for player in live.media.players.iter()
                 .filter(|player| player.playback != MediaPlayback::Unknown)
                 .take(MAX_MEDIA_CONTROL_LAYOUTS)
@@ -1715,7 +1746,7 @@ impl App {
 
     fn update_playback_clocks(&mut self, before: &DaemonSnapshot, now: Instant) {
         let clocks = &mut self.playback_clocks;
-        let Some(live) = self.state.active_live() else {
+        let Some(live) = self.state.active_live().filter(|live| live.media.supported) else {
             clocks.clear();
             return;
         };
@@ -2256,7 +2287,6 @@ impl App {
 
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let recovery_expired = self.expire_recovery_media(now);
         let notices = self.action_peer_notices.len();
         self.action_peer_notices
             .retain(|_, action| now < action.until);
@@ -2277,7 +2307,7 @@ impl App {
                 return true;
             }
         }
-        recovery_expired || refresh_ended
+        refresh_ended
             || self.action_peer_notices.len() != notices
             || self.pending_seeks.len() != count
     }
@@ -2315,7 +2345,8 @@ impl App {
                 if let Some(live) = self
                     .live
                     .as_ref()
-                    .filter(|live| self.recovering().is_none() && live.stats.peer.is_some())
+                    .filter(|live| self.recovering().is_none() && live.stats.peer.is_some()
+                        && live.media.supported && self.recovery_media_rows().is_none())
                 {
                     for player in &live.media.players {
                         if seek_window(player).is_some() {
@@ -3087,7 +3118,7 @@ impl App {
         if self.status_stale || self.page != Page::Home || self.overlay.is_some() {
             return None;
         }
-        self.active_live()
+        self.active_live().filter(|live| live.media.supported && self.recovery_media_rows().is_none())
     }
 
     fn begin_seek(&mut self, player_id: u32, pointer: bool) {
@@ -6431,7 +6462,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_media_display_has_one_first_observed_loss_deadline_and_no_inputs() {
+    fn persistent_recovery_media_survives_retry_loop_and_active_loading_without_inputs() {
         let now = Instant::now();
         let mut known = recovery_display_snapshot();
         known.capture_request = Some(CaptureRequest {
@@ -6442,14 +6473,36 @@ mod tests {
         app.activate(Field::Media(17, MediaAction::Pause));
         let loss_at = now + Duration::from_millis(500);
         let mut loss = recovery_display_loss(&known);
-        loss.capture_request = None; // transport cleanup is not new consent
+        loss.capture_request = None;
         app.apply_snapshot_at(loss.clone(), loss_at);
-        let (rows, until) = app.recovery_media_at(loss_at).unwrap();
-        assert_eq!(until, loss_at + SOFT_RECOVERY_WINDOW);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].position_ms, Some(20_500));
-        assert_eq!(rows[0].controls[1], ["Ⅱ"]);
+        assert_eq!(app.recovery_media_rows().unwrap()[0].position_ms, Some(20_500));
         assert!(app.take_actions().is_empty());
+        loss.live = None;
+        for (index, elapsed) in [1_000, 3_000, 7_000, 11_000, 15_000].into_iter().enumerate() {
+            loss.pending = Some(Pending {
+                id: format!("retry-{index}"), device: known.selected.as_ref().unwrap().peer.clone(),
+                direction: if index % 2 == 0 { OfferDirection::Outgoing } else { OfferDirection::Incoming },
+            });
+            loss.approved = true;
+            app.apply_snapshot_at(loss.clone(), loss_at + Duration::from_millis(elapsed));
+            let rows = app.recovery_media_rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].position_ms, Some(20_500));
+            assert_eq!(rows[0].controls[1], ["Ⅱ"]);
+        }
+        let mut loading = known.clone();
+        loading.capture_request = None;
+        let live = loading.live.as_mut().unwrap();
+        live.session_id = "new-active-loading".into();
+        live.media = MediaSnapshot::default();
+        app.apply_snapshot_at(loading.clone(), loss_at + Duration::from_secs(16));
+        assert!(app.active_live().is_some());
+        assert_eq!(app.recovery_media_rows().unwrap()[0].position_ms, Some(20_500));
+        // Even contradictory stale capabilities in an unsupported/loading snapshot
+        // cannot re-enable keyboard, pointer, seek, or an elapsed clock.
+        loading.live.as_mut().unwrap().media.players = known.live.as_ref().unwrap().media.players.clone();
+        app.apply_snapshot_at(loading.clone(), loss_at + Duration::from_secs(30));
+        assert!(app.playback_clocks.is_empty());
         assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
         app.activate(Field::Media(17, MediaAction::Pause));
         app.begin_pointer_seek(17, 1, 2);
@@ -6461,28 +6514,13 @@ mod tests {
             assert!(!matches!(app.focus, Field::Media(..) | Field::Seek(_)));
         }
         assert!(app.take_actions().is_empty());
-        loss.live = None;
-        app.apply_snapshot_at(loss.clone(), loss_at + Duration::from_millis(400));
-        assert_eq!(app.recovery_media_at(loss_at).unwrap().1, until);
-        loss.pending = Some(Pending {
-            id: "retry-one".into(), device: known.selected.as_ref().unwrap().peer.clone(),
-            direction: OfferDirection::Outgoing,
-        });
-        loss.approved = true;
-        app.apply_snapshot_at(loss.clone(), until - Duration::from_millis(2));
-        assert_eq!(app.recovery_media_at(until - Duration::from_millis(2)).unwrap().1, until);
-        // The same remembered peer's reciprocal retry has already been accepted.
-        loss.pending.as_mut().unwrap().direction = OfferDirection::Incoming;
-        app.apply_snapshot_at(loss.clone(), until - Duration::from_millis(1));
-        let (rows, retried_until) = app.recovery_media_at(until - Duration::from_millis(1)).unwrap();
-        assert_eq!(retried_until, until);
-        assert_eq!(rows[0].position_ms, Some(20_500));
-        assert!(app.recovery_media_at(until).is_none());
-        app.apply_snapshot_at(loss.clone(), until); // equal snapshot still expires storage
+        assert_eq!(app.recovery_media_rows().unwrap()[0].position_ms, Some(20_500));
+        // An identical inventory is still authoritative once supported/current.
+        loading.live.as_mut().unwrap().media = known.live.as_ref().unwrap().media.clone();
+        app.apply_snapshot_at(loading, loss_at + Duration::from_secs(31));
         assert!(app.recovery_media.is_none());
-        loss.pending.as_mut().unwrap().id = "retry-two".into();
-        app.apply_snapshot_at(loss, until + Duration::from_secs(5));
-        assert!(app.recovery_media.is_none());
+        app.activate(Field::Media(17, MediaAction::Pause));
+        assert_eq!(app.take_actions().len(), 1);
     }
 
     #[test]
@@ -6568,32 +6606,37 @@ mod tests {
                 assert!(app.recovery_media.is_some());
             }
         }
-        // Expiry and teardown can leave no prior Session marker at intent time.
+        // View disposal and teardown can leave no prior Session marker at intent time.
         let known = recovery_display_snapshot();
         let mut app = App::new();
         app.apply_snapshot_at(known.clone(), now);
+        let painter = Arc::new(());
+        app.bind_media_control_view(&painter);
         let mut loss = recovery_display_loss(&known);
         loss.live = None;
         app.apply_snapshot_at(loss.clone(), now + Duration::from_millis(10));
-        let deadline = app.recovery_media.as_ref().unwrap().until;
-        app.apply_snapshot_at(loss, deadline);
+        drop(painter);
+        let disposed_at = now + Duration::from_millis(20);
+        app.apply_snapshot_at(loss, disposed_at);
         app.send(DaemonCommand::SetOutput(None));
         app.take_actions();
         assert!(app.recovery_media_retired.as_ref().unwrap().session_id.is_none());
-        app.apply_snapshot_at(known.clone(), deadline + Duration::from_millis(10));
+        app.apply_snapshot_at(known.clone(), disposed_at + Duration::from_millis(10));
         assert_eq!(app.recovery_media_retired.as_ref().unwrap().session_id.as_deref(), Some("display-session"));
-        app.apply_snapshot_at(recovery_display_loss(&known), deadline + Duration::from_millis(20));
+        app.apply_snapshot_at(recovery_display_loss(&known), disposed_at + Duration::from_millis(20));
         assert!(app.recovery_media.is_none());
+        let painter = Arc::new(());
+        app.bind_media_control_view(&painter);
         let mut replacement = known;
         replacement.live.as_mut().unwrap().session_id = "subsequent-session".into();
-        app.apply_snapshot_at(replacement.clone(), deadline + Duration::from_millis(30));
+        app.apply_snapshot_at(replacement.clone(), disposed_at + Duration::from_millis(30));
         assert!(app.recovery_media_retired.is_none());
-        app.apply_snapshot_at(recovery_display_loss(&replacement), deadline + Duration::from_millis(40));
+        app.apply_snapshot_at(recovery_display_loss(&replacement), disposed_at + Duration::from_millis(40));
         assert!(app.recovery_media.is_some());
     }
 
     #[test]
-    fn recovery_media_display_clears_on_selection_consent_metadata_and_active_session_boundaries() {
+    fn persistent_recovery_media_clears_on_selection_consent_and_inventory_boundaries() {
         let now = Instant::now();
         let known = recovery_display_snapshot();
         for boundary in 0..11 {
@@ -6616,23 +6659,92 @@ mod tests {
                 7 => loss.live.as_mut().unwrap().media.players.clear(), // supported=true: advertised absence
                 8 => loss.live.as_mut().unwrap().media.players[0].title = Some("Replacement track".into()),
                 9 => loss.capture_request = Some(CaptureRequest {
-                    session_id: "new-consent-session".into(), request_id: 2, intent: None,
+                    session_id: "display-session".into(), request_id: 2, intent: None,
                 }),
-                _ => {
-                    let live = loss.live.as_mut().unwrap();
-                    live.session_id = "new-session".into();
-                    live.stats.peer = Some(LOOPBACK);
-                    live.media = MediaSnapshot::default(); // no proof that this empty state is pending
-                    loss.selected = loss.recovering.take();
-                }
+                _ => loss.headphones = true,
             }
             app.apply_snapshot_at(loss, now + Duration::from_millis(20));
             assert!(app.recovery_media.is_none(), "boundary {boundary}");
         }
+        for first_unknown in [false, true] {
+            let mut known = known.clone();
+            if first_unknown {
+                let player = &mut known.live.as_mut().unwrap().media.players[0];
+                player.playback = MediaPlayback::Unknown;
+                player.title = Some("Metadata-only row".into());
+            }
+            let mut app = App::new();
+            app.apply_snapshot_at(known.clone(), now);
+            let mut consent = known.clone();
+            consent.capture_request = Some(CaptureRequest {
+                session_id: "display-session".into(), request_id: 42, intent: None,
+            });
+            app.apply_snapshot_at(consent.clone(), now + Duration::from_millis(10));
+            assert!(app.recovery_media_retired.is_some());
+            let mut loss = recovery_display_loss(&consent);
+            app.apply_snapshot_at(loss.clone(), now + Duration::from_millis(20));
+            assert!(app.recovery_media.is_none()); // unchanged pending consent is still retired
+            loss.capture_request = None;
+            app.apply_snapshot_at(loss, now + Duration::from_secs(15));
+            assert!(app.recovery_media.is_none()); // teardown cleanup cannot clear the fence
+            let mut loading = known.clone();
+            loading.live.as_mut().unwrap().session_id = "post-consent-session".into();
+            loading.live.as_mut().unwrap().media = MediaSnapshot::default();
+            app.apply_snapshot_at(loading.clone(), now + Duration::from_secs(16));
+            assert!(app.recovery_media.is_none()); // retirement release cannot copy its old source
+            app.apply_snapshot_at(recovery_display_loss(&loading), now + Duration::from_secs(17));
+            assert!(app.recovery_media.is_none());
+        }
     }
 
     #[test]
-    fn recovery_media_unknown_rows_require_the_last_validated_track_identity() {
+    fn persistent_recovery_inventory_replaces_unknown_and_confirmed_empty_without_resurrection() {
+        let now = Instant::now();
+        let known = recovery_display_snapshot();
+        let mut app = App::new();
+        app.apply_snapshot_at(known.clone(), now);
+        app.apply_snapshot_at(recovery_display_loss(&known), now + Duration::from_millis(10));
+        let mut loading = known.clone();
+        loading.live.as_mut().unwrap().session_id = "new-session".into();
+        loading.live.as_mut().unwrap().media = MediaSnapshot::default();
+        app.apply_snapshot_at(loading.clone(), now + Duration::from_secs(15));
+        assert_eq!(app.recovery_media_rows().unwrap()[0].title, "Track");
+        let mut foreign = loading.clone();
+        foreign.live.as_mut().unwrap().id = "stale-unselected-link".into();
+        foreign.live.as_mut().unwrap().media = known.live.as_ref().unwrap().media.clone();
+        app.apply_snapshot_at(foreign, now + Duration::from_secs(16));
+        assert!(app.recovery_media_rows().is_some());
+        assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+        let mut unknown = loading.clone();
+        let mut row = known.live.as_ref().unwrap().media.players[0].clone();
+        row.playback = MediaPlayback::Unknown;
+        row.title = Some("Current unknown track".into());
+        row.can_pause = false;
+        row.position_ms = None;
+        row.duration_ms = None;
+        row.seek_token = None;
+        unknown.live.as_mut().unwrap().media = MediaSnapshot { supported: true, players: vec![row] };
+        app.apply_snapshot_at(unknown.clone(), now + Duration::from_secs(17));
+        assert!(app.recovery_media.is_none());
+        assert_eq!(app.live.as_ref().unwrap().media.players[0].title.as_deref(), Some("Current unknown track"));
+        assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+        app.apply_snapshot_at(recovery_display_loss(&unknown), now + Duration::from_secs(18));
+        let current = &app.recovery_media_rows().unwrap()[0];
+        assert_eq!(current.title, "Current unknown track");
+        assert!(current.controls.iter().all(Vec::is_empty));
+        assert!(!current.seek_shape && current.position_ms.is_none());
+        unknown.live.as_mut().unwrap().media.players.clear();
+        app.apply_snapshot_at(unknown, now + Duration::from_secs(19));
+        app.apply_snapshot_at(loading.clone(), now + Duration::from_secs(20));
+        assert!(app.recovery_media.is_none());
+        let mut loss = recovery_display_loss(&loading);
+        loss.live = None;
+        app.apply_snapshot_at(loss, now + Duration::from_secs(30));
+        assert!(app.recovery_media.is_none());
+    }
+
+    #[test]
+    fn persistent_recovery_unknown_rows_keep_current_text_without_inventing_old_controls() {
         let now = Instant::now();
         for identity in 0..4 {
             let known = recovery_display_snapshot();
@@ -6653,16 +6765,21 @@ mod tests {
             }
             app.apply_snapshot_at(unknown.clone(), now + Duration::from_millis(100));
             app.apply_snapshot_at(recovery_display_loss(&unknown), now + Duration::from_millis(200));
-            assert_eq!(app.recovery_media.is_some(), identity == 0);
-            if let Some((rows, _)) = app.recovery_media_at(now + Duration::from_millis(300)) {
+            let rows = app.recovery_media_rows().unwrap();
+            if identity == 0 {
                 assert_eq!(rows[0].title, "Track");
                 assert_eq!(rows[0].position_ms, Some(20_100));
+                assert_eq!(rows[0].controls[1], ["Ⅱ"]);
+            } else {
+                assert!(rows[0].controls.iter().all(Vec::is_empty));
+                assert!(!rows[0].seek_shape && rows[0].position_ms.is_none());
+                assert_eq!(rows[0].title, match identity { 1 => "Replacement", 2 => "", _ => "Track" });
             }
         }
     }
 
     #[test]
-    fn recovery_media_display_local_changes_disposal_and_first_unknown_never_reuse_rows() {
+    fn persistent_recovery_local_changes_disposal_and_first_unknown_never_invent_controls() {
         let now = Instant::now();
         let known = recovery_display_snapshot();
         for local_change in 0..3 {
@@ -6685,7 +6802,7 @@ mod tests {
                 }
                 _ => {
                     drop(painter);
-                    assert!(app.recovery_media_at(now + Duration::from_millis(11)).is_none());
+                    assert!(app.recovery_media_rows().is_none());
                     app.apply_snapshot_at(loss, now + Duration::from_millis(12));
                 }
             }
@@ -6696,7 +6813,10 @@ mod tests {
         let mut app = App::new();
         app.apply_snapshot_at(unknown.clone(), now);
         app.apply_snapshot_at(recovery_display_loss(&unknown), now + Duration::from_millis(10));
-        assert!(app.recovery_media.is_none());
+        let rows = app.recovery_media_rows().unwrap();
+        assert_eq!(rows[0].title, "Track");
+        assert!(rows[0].controls.iter().all(Vec::is_empty));
+        assert!(!rows[0].seek_shape && rows[0].position_ms.is_none() && rows[0].duration_ms.is_none());
     }
 
     #[test]

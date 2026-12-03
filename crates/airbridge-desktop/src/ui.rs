@@ -1720,34 +1720,28 @@ impl Rows {
                 now,
                 airbridge_core::monotonic_ns(),
             );
-            for (index, player) in live.media.players.iter().enumerate() {
-                if index > 0 {
-                    details.line(Line::styled("─".repeat(width), self.theme.border), None);
-                } else if !details.compact {
-                    details.blank();
-                }
-                if let Some(layout) = app.unavailable_media_layout(player) {
-                    details.unavailable_media_player(player, layout);
-                } else {
-                    let (position, advancing) = app.media_position_at(player, now);
-                    details.media_player(player, position, advancing);
+            if let Some(rows) = app.recovery_media_rows() {
+                details.recovery_media_rows(rows);
+            } else if live.media.supported {
+                for (index, player) in live.media.players.iter().enumerate() {
+                    if index > 0 {
+                        details.line(Line::styled("─".repeat(width), self.theme.border), None);
+                    } else if !details.compact {
+                        details.blank();
+                    }
+                    if let Some(layout) = app.unavailable_media_layout(player) {
+                        details.unavailable_media_player(player, layout);
+                    } else {
+                        let (position, advancing) = app.media_position_at(player, now);
+                        details.media_player(player, position, advancing);
+                    }
                 }
             }
             if let Some(error) = live.media_error() {
                 details.note(error, self.theme.dim);
             }
-        } else if let Some((rows, until)) = app.recovery_media_at(now) {
-            for (index, row) in rows.iter().enumerate() {
-                if index > 0 {
-                    details.line(Line::styled("─".repeat(width), self.theme.border), None);
-                } else if !details.compact {
-                    details.blank();
-                }
-                details.recovery_media_player(row);
-            }
-            if let Some(row) = details.rows.last_mut() {
-                row.next_update = Some(until); // expiration redraw only, never elapsed animation
-            }
+        } else if let Some(rows) = app.recovery_media_rows() {
+            details.recovery_media_rows(rows);
         }
         for row in details.rows {
             self.panel_row(row);
@@ -1919,6 +1913,17 @@ impl Rows {
                 span.style = span.style.patch(self.theme.dim)
                     .remove_modifier(Modifier::BOLD).add_modifier(Modifier::DIM);
             }
+        }
+    }
+
+    fn recovery_media_rows(&mut self, rows: &[RecoveryMediaRow]) {
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                self.line(Line::styled("─".repeat(self.width), self.theme.border), None);
+            } else if !self.compact {
+                self.blank();
+            }
+            self.recovery_media_player(row);
         }
     }
 
@@ -3172,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnecting_media_rows_are_static_unfocusable_and_expire_at_the_original_boundary() {
+    fn persistent_reconnecting_media_rows_stay_readonly_through_retries_loading_and_inventory() {
         let now = Instant::now();
         for width in [27, 88] {
             let mut player = media_fixture();
@@ -3195,7 +3200,7 @@ mod tests {
             let loss: crate::app::DaemonSnapshot = serde_json::from_value(value.clone()).unwrap();
             let loss_at = now + Duration::from_millis(500);
             app.apply_snapshot_at(loss, loss_at);
-            let (rows, until) = app.recovery_media_at(loss_at).unwrap();
+            let rows = app.recovery_media_rows().unwrap();
             let mut shapes = Rows::new(23, Theme::new());
             shapes.recovery_media_player(&rows[0]);
             assert!(shapes.rows.iter().all(|row| row.targets.is_empty() && row.next_update.is_none()));
@@ -3204,45 +3209,83 @@ mod tests {
             original_shapes.media_player(known_player, known_player.position_ms, None);
             assert_eq!(shapes.rows.iter().map(row_text).collect::<Vec<_>>(),
                 original_shapes.rows.iter().map(row_text).collect::<Vec<_>>());
-            let retry_at = loss_at + Duration::from_millis(400);
             let mut original_glyph_cells = None;
-            for at in [loss_at, retry_at, until - Duration::from_millis(1)] {
-                if at == retry_at {
+            for (attempt, elapsed) in [0, 1_000, 4_000, 8_000, 15_000].into_iter().enumerate() {
+                let at = loss_at + Duration::from_millis(elapsed);
+                if elapsed > 0 {
                     value["live"] = serde_json::Value::Null;
                     value["approved"] = serde_json::json!(true);
                     value["pending"] = serde_json::json!({
-                        "id": "retry-session", "device": known.live.as_ref().unwrap().peer.clone(),
-                        "direction": "Outgoing",
+                        "id": format!("retry-{attempt}"), "device": known.live.as_ref().unwrap().peer.clone(),
+                        "direction": if attempt % 2 == 0 { "Incoming" } else { "Outgoing" },
                     });
-                    let retry = serde_json::from_value(value.clone()).unwrap();
-                    app.apply_snapshot_at(retry, at);
+                    app.apply_snapshot_at(serde_json::from_value(value.clone()).unwrap(), at);
                 }
                 terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), at)).unwrap();
                 let buffer = terminal.backend().buffer();
-                assert!(buffer_contains(buffer, "Reconnecting"));
-                assert!(buffer_contains(buffer, "Music"));
-                assert!(buffer_contains(buffer, "0:12"));
-                assert!(buffer_contains(buffer, "▶"));
+                for text in ["Reconnecting", "Music", "0:12", "▶"] { assert!(buffer_contains(buffer, text)); }
                 assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
                 assert!(view.seek_offset(17, 12).is_none());
-                let play = buffer.content().iter().find(|cell| cell.symbol() == "▶").unwrap();
-                assert!(play.modifier.contains(Modifier::DIM));
                 let glyph_cells: Vec<_> = buffer.content().iter().enumerate()
                     .filter(|(_, cell)| matches!(cell.symbol(), "▶" | "⏮" | "⏭" | "↶"))
                     .map(|(index, cell)| (index, cell.symbol().to_owned(), cell.modifier)).collect();
-                if let Some(original) = &original_glyph_cells {
-                    assert_eq!(&glyph_cells, original); // teardown/retry cannot move or enable shapes
-                } else {
-                    original_glyph_cells = Some(glyph_cells);
-                }
+                assert!(glyph_cells.iter().all(|(_, _, style)| style.contains(Modifier::DIM)));
+                if let Some(original) = &original_glyph_cells { assert_eq!(&glyph_cells, original); }
+                else { original_glyph_cells = Some(glyph_cells); }
                 assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
             }
-            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), until)).unwrap();
-            assert!(!buffer_contains(terminal.backend().buffer(), "Music"));
-            assert!(!buffer_contains(terminal.backend().buffer(), "▶"));
-            app.apply_snapshot_at(known, until + Duration::from_millis(10));
-            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), until + Duration::from_millis(10))).unwrap();
+            let mut loading = serde_json::to_value(&known).unwrap();
+            loading["live"]["session_id"] = serde_json::json!("new-active-loading");
+            loading["live"]["media"] = serde_json::json!({"supported": false, "players": []});
+            for elapsed in [16, 30] {
+                let at = loss_at + Duration::from_secs(elapsed);
+                app.apply_snapshot_at(serde_json::from_value(loading.clone()).unwrap(), at);
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), at)).unwrap();
+                assert!(app.active_live().is_some());
+                let buffer = terminal.backend().buffer();
+                for text in ["Music", "Track", "0:12", "▶"] { assert!(buffer_contains(buffer, text)); }
+                assert!(buffer.content().iter().find(|cell| cell.symbol() == "▶").unwrap().modifier.contains(Modifier::DIM));
+                assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+                assert!(view.seek_offset(17, 12).is_none());
+                assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+            }
+            let mut fresh = loading.clone();
+            fresh["live"]["media"] = serde_json::to_value(&known.live.as_ref().unwrap().media).unwrap();
+            app.apply_snapshot_at(serde_json::from_value(fresh.clone()).unwrap(), loss_at + Duration::from_secs(31));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(31))).unwrap();
+            assert!(app.recovery_media_rows().is_none());
             assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
+            let mut unknown = fresh.clone();
+            let row = &mut unknown["live"]["media"]["players"][0];
+            row["playback"] = serde_json::json!("Unknown");
+            row["title"] = serde_json::json!("New item");
+            row["can_play"] = serde_json::json!(false);
+            for key in ["position_ms", "duration_ms", "seek_token"] { row[key] = serde_json::Value::Null; }
+            app.apply_snapshot_at(serde_json::from_value(unknown.clone()).unwrap(), loss_at + Duration::from_secs(32));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(32))).unwrap();
+            assert!(buffer_contains(terminal.backend().buffer(), "New item"));
+            assert!(!buffer_contains(terminal.backend().buffer(), "Track"));
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            let mut lost_unknown = unknown.clone();
+            lost_unknown["live"]["stats"]["peer"] = serde_json::Value::Null;
+            lost_unknown["recovering"] = lost_unknown["selected"].take();
+            app.apply_snapshot_at(serde_json::from_value(lost_unknown).unwrap(), loss_at + Duration::from_secs(33));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(33))).unwrap();
+            assert!(buffer_contains(terminal.backend().buffer(), "New item"));
+            assert!(!buffer_contains(terminal.backend().buffer(), "▶"));
+            unknown["live"]["media"]["players"] = serde_json::json!([]);
+            for (offset, state) in [(34, unknown), (35, loading)] {
+                app.apply_snapshot_at(serde_json::from_value(state).unwrap(), loss_at + Duration::from_secs(offset));
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(offset))).unwrap();
+                assert!(!buffer_contains(terminal.backend().buffer(), "Music"));
+            }
+            app.apply_snapshot_at(serde_json::from_value(fresh.clone()).unwrap(), loss_at + Duration::from_secs(36));
+            fresh["live"]["stats"]["peer"] = serde_json::Value::Null;
+            fresh["recovering"] = fresh["selected"].take();
+            app.apply_snapshot_at(serde_json::from_value(fresh).unwrap(), loss_at + Duration::from_secs(37));
+            app.activate(Field::Disconnect);
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(37))).unwrap();
+            assert!(!buffer_contains(terminal.backend().buffer(), "Music"));
         }
     }
 
