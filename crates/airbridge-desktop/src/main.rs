@@ -679,7 +679,7 @@ mod tests {
                             .tick(&mut app, manager, busy, vec![missed_status()], deadline)
                             .0
                     );
-                    assert_eq!(app.live.as_ref().unwrap().session_id, "session");
+                    assert!(app.active_live() == snapshot.active_live());
                     assert!(app.overlay.is_some());
                     assert!(
                         matches!(app.visible_notice(), Some(Notice::Error(text)) if text.contains("Showing last known status"))

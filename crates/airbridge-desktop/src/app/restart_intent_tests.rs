@@ -265,7 +265,10 @@ fn a_remote_disconnect_or_rejected_recovery_stays_canceled_after_restart() {
         let mut restarted = engine(&dir.0, &known);
         restarted.restore_active_peer(Instant::now()).unwrap();
         if remote_closed {
-            assert!(restarted.finish_remote_disconnect());
+            assert!(restarted.finish_remote_disconnect(Stats {
+                remote_disconnected: true,
+                ..Stats::default()
+            }));
         } else {
             restarted.state.pending = Some(Pending {
                 id: "recovery-request".into(),
@@ -349,7 +352,10 @@ fn remote_erase_retries_without_another_user_action_or_before_orderly_shutdown()
         let mut running = engine(&config, &known);
         running.restore_active_peer(Instant::now()).unwrap();
         interrupt_storage(&config);
-        assert!(running.finish_remote_disconnect());
+        assert!(running.finish_remote_disconnect(Stats {
+            remote_disconnected: true,
+            ..Stats::default()
+        }));
         restore_storage(&config);
         if shutting_down {
             running.flush_active_peer_write(Instant::now()).unwrap();
@@ -371,7 +377,10 @@ fn failed_remote_erase_and_supersession_never_resurrect_the_previous_peer() {
     running.restore_active_peer(Instant::now()).unwrap();
     interrupt_storage(&config);
 
-    assert!(running.finish_remote_disconnect());
+    assert!(running.finish_remote_disconnect(Stats {
+        remote_disconnected: true,
+        ..Stats::default()
+    }));
     assert!(running.desired.is_none());
     assert!(running.finish_prior_selection().is_err());
     restore_storage(&config);
