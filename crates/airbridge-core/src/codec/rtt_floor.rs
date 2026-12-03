@@ -2,6 +2,7 @@
 // first step, then distinguish a stable elevated delay from a growing queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delay {
+    Unmeasured,
     Clear,
     Holding,
     Rising,
@@ -38,8 +39,12 @@ pub(super) struct RttFloor {
 impl RttFloor {
     pub(super) fn observe(&mut self, sample: Option<(u64, u64)>, clean: bool) -> Delay {
         let Some((at_ms, rtt_us)) = sample else {
-            self.plateau = None;
-            return Delay::Clear;
+            // Only measured delay can advance a plateau. The next real sample
+            // checks elapsed time against the last observation.
+            if !clean {
+                self.plateau = None;
+            }
+            return Delay::Unmeasured;
         };
         let floor = self.floor_us.get_or_insert(rtt_us);
         if rtt_us <= floor.saturating_add(15_000.max(*floor / 2)) {
