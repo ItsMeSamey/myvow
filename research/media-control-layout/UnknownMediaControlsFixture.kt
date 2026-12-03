@@ -21,6 +21,8 @@ import org.robolectric.shadows.ShadowChoreographer
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.vow.VowMediaSeekBar
 import smallthingz.ui.vow.VowTransportButton
+import smallthingz.ui.vow.VowTransportRole
+import smallthingz.ui.reverb.ReverbTheme
 import java.lang.reflect.Proxy
 import java.time.Duration
 
@@ -57,6 +59,7 @@ class UnknownMediaControlsFixture {
         assertEquals(listOf("controlMedia"), calls)
         calls.clear()
         val before = children(transport).filter { it.visibility == View.VISIBLE }.map { it to (it.width to it.height) }
+        val labels = children(transport).filterIsInstance<VowTransportButton>().associateWith { it.contentDescription.toString() }
         val frozenDuration = field<ParagraphView>(row, "total").getText().toString()
         assertTrue(playback.requestFocus())
         playback.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
@@ -70,10 +73,30 @@ class UnknownMediaControlsFixture {
             assertFalse(button.isEnabled)
             assertFalse(button.isFocusable)
             assertFalse(button.requestFocus())
-            button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+            if (button.width > 0 && button.height > 0) {
+                assertDisabledNode(button, labels.getValue(button))
+                // Overflow changes must hide only the omitted face, then restore its disabled node.
+                markOverflowed(button, true)
+                assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, button.importantForAccessibility)
+                assertNull(button.createAccessibilityNodeInfo())
+                markOverflowed(button, false)
+                assertDisabledNode(button, labels.getValue(button))
+                hover(button)
+            }
+            assertFalse(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            assertFalse(button.performAccessibilityAction(AccessibilityNodeInfo.ACTION_LONG_CLICK, null))
             button.performClick() // Also exercise a late callback queued before the binding changed.
             touch(button)
         }
+        val decorative = VowTransportButton(screen.root.context, field<ReverbTheme>(transport, "theme"),
+            VowTransportRole.TRACK, null)
+        try {
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, decorative.importantForAccessibility)
+            assertFalse(decorative.isClickable)
+            assertFalse(decorative.isFocusable)
+            assertNull(decorative.createAccessibilityNodeInfo())
+            assertFalse(decorative.performClick())
+        } finally { decorative.close() }
         assertFalse(seek.isEnabled)
         assertFalse(seek.isFocusable)
         seek.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null)
@@ -91,6 +114,10 @@ class UnknownMediaControlsFixture {
         bind(screen, owner, listOf(known.copy(playing = false, positionMs = 7_000)))
         await("Fresh paused playback becomes actionable") { playback.isEnabled && playback.isFocusable }
         assertTrue(playback.contentDescription.toString().startsWith("Play"))
+        val restored = checkNotNull(playback.createAccessibilityNodeInfo())
+        assertTrue(restored.isEnabled)
+        assertTrue(restored.isClickable)
+        assertTrue(restored.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
         assertTrue(playback.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
         assertEquals(listOf("controlMedia"), calls)
     }
@@ -125,6 +152,37 @@ class UnknownMediaControlsFixture {
         assertTrue(calls.isEmpty())
         screen.close()
         assertTrue(rows(screen).isEmpty())
+    }
+
+    private fun assertDisabledNode(button: VowTransportButton, label: String) {
+        assertTrue(label.isNotBlank() && label != "null")
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, button.importantForAccessibility)
+        val node = checkNotNull(button.createAccessibilityNodeInfo())
+        assertEquals(label, node.contentDescription.toString())
+        assertFalse(node.isEnabled)
+        assertFalse(node.isClickable)
+        assertFalse(node.isLongClickable)
+        assertFalse(node.isFocusable)
+        assertTrue(node.isVisibleToUser)
+        assertTrue(node.isImportantForAccessibility)
+        assertTrue(node.isScreenReaderFocusable)
+        assertTrue(node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ||
+            it.id == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS })
+        assertTrue(node.actionList.none { it.id == AccessibilityNodeInfo.ACTION_CLICK ||
+            it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK || it.id == AccessibilityNodeInfo.ACTION_FOCUS })
+    }
+
+    private fun markOverflowed(button: VowTransportButton, overflowed: Boolean) {
+        button.javaClass.declaredMethods.single { it.name.startsWith("markOverflowed") && it.parameterCount == 1 }
+            .apply { isAccessible = true }.invoke(button, overflowed)
+    }
+
+    private fun hover(button: VowTransportButton) {
+        val now = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_EXIT)) {
+            val event = MotionEvent.obtain(now, now, action, button.width / 2f, button.height / 2f, 0)
+            try { button.dispatchHoverEvent(event) } finally { event.recycle() }
+        }
     }
 
     private fun assertNoControls(row: Any) {
