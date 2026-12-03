@@ -295,7 +295,9 @@ internal class ConnectionMetrics {
 
     private fun record(sample: ConnectionMetricSample) {
         val last = history.lastOrNull()
-        if (last?.time == sample.time && last.hasMeasurement == sample.hasMeasurement) history.removeLast()
+        // Different observations in one chart millisecond can break just one trace.
+        if (last != null && last.receiveRoute === sample.receiveRoute && last.sendRoute === sample.sendRoute &&
+            last == sample) return
         history.addLast(sample)
         while (history.size > MAX_SAMPLES || history.first().time < sample.time - METRIC_HISTORY_MS) history.removeFirst()
     }

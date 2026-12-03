@@ -169,6 +169,40 @@ class ConnectionMetricsTest {
         assertEquals(listOf(listOf(1_000L), listOf(1_200L)), runs(false))
     }
 
+    @Test fun missingSeriesAtSameMillisecondKeepsOnlyItsOwnGap() {
+        val series = ConnectionMetricGraph.Series.entries
+        for (missing in series) {
+            val metrics = ConnectionMetrics()
+            fun poll(at: Long, sequence: Int, withGap: Boolean = false) {
+                val stamp = MetricPollTime(at, at * 1_000_000 + sequence)
+                val value = sequence * 1_000_000L
+                val reading = observation(value, value, 3_000_000_000L, id = sequence.toLong())
+                val scopeOnly = longArrayOf(3, 4, 5)
+                val snapshot = stats(
+                    rttMs = 0f,
+                    errorPermille = if (withGap && missing == ConnectionMetricGraph.Series.ERROR_RATE) -1 else sequence * 10,
+                    receive = if (withGap && missing == ConnectionMetricGraph.Series.RECEIVE_LATENCY) scopeOnly else reading,
+                    send = if (withGap && missing == ConnectionMetricGraph.Series.SEND_LATENCY) scopeOnly else reading,
+                )
+                metrics.sample("peer", at, stamp.monotonicNs, snapshot, receiveRoute, sendRoute, stamp)
+            }
+
+            poll(1_000, 1)
+            poll(1_200, 2, withGap = true)
+            poll(1_200, 3)
+            poll(1_400, 4)
+
+            val a = 1_000L to 1f
+            val b = 1_200L to 3f
+            val c = 1_400L to 4f
+            for (trace in series) {
+                val runs = metricGraphRuns(metrics.snapshot(), trace.read)
+                val expected = if (trace == missing) listOf(listOf(a), listOf(b, c)) else listOf(listOf(a, b, c))
+                assertEquals("gap in $missing, drawing $trace", expected, runs.map { run -> run.map { it.time to it.value } })
+            }
+        }
+    }
+
     @Test fun delayedUiCallbacksPreserveWorkerPollSpacingAndExpiredObservations() {
         val metrics = ConnectionMetrics()
         val displayMs = 4_000L

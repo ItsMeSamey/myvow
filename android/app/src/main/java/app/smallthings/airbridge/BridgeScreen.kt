@@ -1038,8 +1038,8 @@ internal class BridgeScreen(
         }
         homeContent.addHomePanel(permissionCard, SECTION_GAP)
         mediaSection.addItem(mediaSummary, 0)
-        mediaSection.addItem(mediaPlayerRows, 0)
         mediaSection.addItem(mediaNotice, 0)
+        mediaSection.addItem(mediaPlayerRows, 0)
 
         val nearbyHeader = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
