@@ -132,7 +132,7 @@ class VowTransportButton(
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-        onClick != null && !overflowed &&
+        onClick != null &&
             (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || containsFace(event.x, event.y)) &&
             super.dispatchHoverEvent(event)
 }
