@@ -134,7 +134,7 @@ impl Encoder {
         if self.configured != Some(rate) {
             self.setting(opus::OPUS_SET_BITRATE_REQUEST, rate.bitrate)?;
             self.setting(opus::OPUS_SET_PACKET_LOSS_PERC_REQUEST, rate.loss_percent)?;
-            let fec = i32::from(rate.loss_percent >= 2 && rate.bitrate >= 32_000);
+            let fec = i32::from(rate.loss_percent >= 2);
             self.setting(opus::OPUS_SET_INBAND_FEC_REQUEST, fec)?;
             self.configured = Some(rate);
         }
@@ -189,6 +189,28 @@ impl Encoder {
         })?;
         self.silk = output[0] >> 3 < 16;
         Ok(length)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fec_and_bitrate_for_test(&self) -> (i32, i32) {
+        let mut fec = 0;
+        let mut bitrate = 0;
+        // SAFETY: each GET request writes one i32 to its supplied pointer.
+        unsafe {
+            checked(opus::opus_encoder_ctl(
+                self.handle.as_ptr(),
+                opus::OPUS_GET_INBAND_FEC_REQUEST as i32,
+                &raw mut fec,
+            ))
+            .unwrap();
+            checked(opus::opus_encoder_ctl(
+                self.handle.as_ptr(),
+                opus::OPUS_GET_BITRATE_REQUEST as i32,
+                &raw mut bitrate,
+            ))
+            .unwrap();
+        }
+        (fec, bitrate)
     }
 }
 
