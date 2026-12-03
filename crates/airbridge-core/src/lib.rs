@@ -11,6 +11,7 @@ mod decode_wake;
 mod diagnostics;
 mod feedback_receipt;
 mod feedback_wire;
+mod heartbeat_retry;
 mod evidence_time;
 mod return_probe;
 mod playback_owner;
@@ -1550,6 +1551,7 @@ impl Session {
         mut device: DeviceFrameTime,
     ) -> Option<LatencyBounds> {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let (offset, tag) = timing.marker?;
         if offset != device.frame_offset
             || timing.session != s.timing_session
@@ -1577,12 +1579,16 @@ impl Session {
         if let Some(generation) = generation {
             self.record_qualified_stage(generation);
         }
+        if s.latency.output_change_serial() != output_change {
+            return None;
+        }
         result
     }
 
     #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
     fn record_qualified_stage(&self, generation: u64) {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let route = s.playout.recovery_epoch();
         let Some(stage) = s.latency.qualified_stage(generation, route, s.timing_now()) else {
             return;
@@ -1590,7 +1596,7 @@ impl Session {
         let Some(presentation_ns) = s.timing_origin.checked_add(stage.device.time_ns) else {
             return;
         };
-        if s.playout.recovery_epoch() == route {
+        if s.playout.recovery_epoch() == route && s.latency.output_change_serial() == output_change {
             s.receive_burst.record_qualified_stage(
                 generation,
                 stage.tag,
@@ -1612,6 +1618,7 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn latest_presentation_snapshot(&self) -> LatencySnapshot {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let mut snapshot = s.latency.presentation_snapshot(
             || s.playout.recovery_epoch(),
             || s.timing_now(),
@@ -1622,7 +1629,7 @@ impl Session {
         if let Some(generation) = s.receive_burst.tag_window_generation() {
             self.record_qualified_stage(generation);
         }
-        if s.return_path.unconfirmed() {
+        if s.return_path.unconfirmed() || s.latency.output_change_serial() != output_change {
             snapshot.observation = None;
         }
         snapshot
@@ -1676,6 +1683,14 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn invalidate_presentation_latency(&self) {
         self.inner.latency.invalidate_at(|| self.inner.timing_now());
+    }
+
+    /// Invalidate native output timing without waiting on the measurement
+    /// clock. A device move also changes the receive presentation scope.
+    #[cfg(feature = "audio-latency")]
+    pub fn notify_output_presentation_change(&self, moved: bool) {
+        let s = &self.inner;
+        s.latency.defer_output_change(s.timing_now(), moved);
     }
 
     /// The active output stream moved to another device without reopening.
@@ -2718,7 +2733,9 @@ impl Shared {
         same_source: impl Fn() -> bool,
         mut send: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
         generation: u64,
-    ) {
+    ) -> heartbeat_retry::PingHandoff {
+        use heartbeat_retry::PingHandoff;
+
         let mut ping = [0; silence_run::TIMED_PING_SPAN_BYTES];
         let probe_time = EvidenceTime::capture();
         #[cfg(test)]
@@ -2736,10 +2753,11 @@ impl Shared {
         };
         ping[..8].copy_from_slice(&(sent_us | PING_CAPABILITIES).to_le_bytes());
         if plain_only {
-            if same_source() {
-                send(peer, Kind::Ping, &ping[..8]);
-            }
-            return;
+            return if same_source() {
+                PingHandoff::from_attempt(send(peer, Kind::Ping, &ping[..8]))
+            } else {
+                PingHandoff::Skipped
+            };
         }
         #[cfg(feature = "audio-latency")]
         let epoch = self.latency.epoch.load(Ordering::Acquire);
@@ -2753,20 +2771,21 @@ impl Shared {
                     let sent = send(peer, Kind::Ping, &ping);
                     self.record_silence_handoff(sent, peer, ping.len());
                     if sent {
-                        return;
+                        return PingHandoff::Sent;
                     }
                 }
             }
         }
         // A failed socket write or a clock update can outlive this capture
         // route. Keep the heartbeat but omit a certificate from the old route.
-        if checkpoint.is_some() && same_source() {
+        let sent = if checkpoint.is_some() && same_source() {
             let packet = &ping[..silence_run::PING_SPAN_BYTES];
             let sent = send(peer, Kind::Ping, packet);
             self.record_silence_handoff(sent, peer, packet.len());
+            sent
         } else {
-            send(peer, Kind::Ping, &ping[..8]);
-        }
+            send(peer, Kind::Ping, &ping[..8])
+        };
         #[cfg(feature = "audio-latency")]
         {
             let at = self.timing_now();
@@ -2774,6 +2793,7 @@ impl Shared {
                 send(peer, Kind::ClockPing, &at.to_le_bytes());
             }
         }
+        PingHandoff::from_attempt(sent)
     }
 
     #[cfg(feature = "audio-latency")]
@@ -2814,7 +2834,7 @@ impl Shared {
         &self,
         binding: u64,
         now: impl FnOnce() -> u64,
-    ) -> (u64, feedback_wire::Timing, u64) {
+    ) -> (u64, feedback_wire::Timing, latency::OutputTimingToken) {
         let _publication = self.playback_publication.lock().unwrap();
         let route = self.playout.recovery_epoch();
         let (timing, token) = self.latency.feedback_timing(binding, route, now);
@@ -2822,7 +2842,12 @@ impl Shared {
     }
 
     #[cfg(feature = "audio-latency")]
-    fn feedback_offer_is_current(&self, binding: u64, route: u64, token: u64) -> bool {
+    fn feedback_offer_is_current(
+        &self,
+        binding: u64,
+        route: u64,
+        token: latency::OutputTimingToken,
+    ) -> bool {
         self.latency.feedback_token_is_current(token)
             && self.playout.recovery_epoch() == route
             && self.audio_evidence.link_generation.load(Ordering::Acquire) == binding
@@ -2943,6 +2968,7 @@ fn transmit_with_clock_guarded(
         EvidenceTime::live(active)
     };
     let mut heartbeat = clock();
+    let mut heartbeat_retry = heartbeat_retry::HeartbeatRetry::default();
     let mut recovery_hello = None;
     let mut previous = None;
     let mut measured_generation = 0;
@@ -2980,6 +3006,7 @@ fn transmit_with_clock_guarded(
             )
         };
         if previous != peer || measured_generation != generation {
+            heartbeat_retry.clear();
             repair.reset();
             last_primary = None;
             overlap_units = 0;
@@ -3006,6 +3033,7 @@ fn transmit_with_clock_guarded(
         let mut capture_deadline = None;
         if let Some(peer) = peer {
             if s.playback_owner.retained() {
+                heartbeat_retry.clear();
                 let current = || {
                     !s.stopped.load(Ordering::Acquire)
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
@@ -3095,6 +3123,7 @@ fn transmit_with_clock_guarded(
                     continue 'session;
                 }
                 if recovering != s.return_path.recovering(generation) {
+                    heartbeat_retry.clear();
                     continue 'session;
                 }
                 let capture_scope = s.return_scope(generation, input_source);
@@ -3537,7 +3566,18 @@ fn transmit_with_clock_guarded(
             } else {
                 recovery_hello = None;
             }
-            let heartbeat_scope=s.return_scope(generation, input_source);
+            let heartbeat_scope = s.return_scope(generation, input_source);
+            let retry_scope = (!recovering && !s.playback_owner.retained()).then_some(heartbeat_scope);
+            heartbeat_retry.retain_scope(retry_scope);
+            let retry_current = || {
+                !s.stopped.load(Ordering::Acquire)
+                    && s.connected.load(Ordering::Acquire)
+                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && !s.playback_owner.retained()
+                    && !s.return_path.recovering(generation)
+                    && heartbeat_scope
+                        == s.return_scope(generation, s.capture_source.load(Ordering::Acquire))
+            };
             let nudge = s.return_path.take_nudge(heartbeat_scope,|| evidence_time(clock()));
             if heartbeat <= now || nudge {
                 let same_source = || {
@@ -3545,7 +3585,7 @@ fn transmit_with_clock_guarded(
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
                         && (!nudge || s.return_scope(generation,input_source)==heartbeat_scope)
                 };
-                s.send_heartbeat(
+                let handoff = s.send_heartbeat(
                     peer.addr,
                     if nudge || recovering {None} else {silence.take_checkpoint()},
                     nudge || recovering,
@@ -3562,6 +3602,27 @@ fn transmit_with_clock_guarded(
                     generation,
                 );
                 heartbeat = now + HEARTBEAT;
+                let retry_scope = retry_scope.filter(|_| {
+                    !nudge && handoff == heartbeat_retry::PingHandoff::Failed && retry_current()
+                });
+                heartbeat_retry.record_regular(retry_scope, heartbeat, handoff, &clock);
+            } else if heartbeat_retry.take_due(heartbeat, &clock) {
+                // A retry sends a plain Ping and leaves the regular deadline intact.
+                let before_regular = || retry_current() && clock() < heartbeat;
+                s.send_heartbeat(
+                    peer.addr,
+                    None,
+                    true,
+                    #[cfg(test)]
+                    virtual_wire_clock.then(&clock),
+                    &before_regular,
+                    |addr, kind, body| {
+                        send(addr, kind, body, Some(&|attempt| {
+                            matches!(attempt, AudioAttempt::First) && before_regular()
+                        }))
+                    },
+                    generation,
+                );
             }
             let now = clock();
             let mut send_control = |kind, payload: &[u8]| {
@@ -3663,7 +3724,10 @@ fn transmit_with_clock_guarded(
             }
         }
         let now = clock();
-        let delay = heartbeat.min(capture_deadline.unwrap_or(heartbeat)).saturating_duration_since(now);
+        let heartbeat_wake = heartbeat_retry.next_wake(heartbeat);
+        let delay = heartbeat_wake
+            .min(capture_deadline.unwrap_or(heartbeat_wake))
+            .saturating_duration_since(now);
         wait(if peer.is_some() {
             delay
                 .min(repair.repeat_wait(evidence_time(now)))
@@ -4474,8 +4538,10 @@ impl Receiver {
                         );
                         #[cfg(feature = "receive-burst-diagnostics")]
                         if let Some(tag) = _accepted {
-                            if let Some(generation) = s.receive_burst.tag_window_generation() {
-                                let output = s.latency.output_timing_generation();
+                            if let (Some(generation), Some(output)) = (
+                                s.receive_burst.tag_window_generation(),
+                                s.latency.output_timing_generation(),
+                            ) {
                                 enqueue_start = Some((generation, tag, output, monotonic_ns()));
                             }
                         }
@@ -4486,7 +4552,7 @@ impl Receiver {
                     // The FIFO release-store lies between these two worker clock
                     // reads, even when the worker was preempted on either side.
                     let after_ns = monotonic_ns();
-                    if s.latency.output_timing_generation() == output {
+                    if s.latency.output_timing_generation() == Some(output) {
                         s.receive_burst
                             .tag_enqueued(generation, tag, before_ns, after_ns, output);
                     }

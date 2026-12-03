@@ -657,7 +657,7 @@ fn run(session: &Session, signals: &Signals) -> io::Result<()> {
         }
         signals.phase.store(Phase::Opening as u8, Relaxed);
         let result = run_paired(session, route, signals, &cancelled, &mut context_retry_at);
-        session.invalidate_presentation_latency();
+        session.notify_output_presentation_change(false);
         session.retire_capture_source();
         signals.reset_status();
         result
@@ -906,7 +906,7 @@ fn run_paired(
                     AudioRoute::Receive => {
                         playback_owner = None;
                         preroll = Some(session.begin_playback_preroll());
-                        session.invalidate_presentation_latency();
+                        session.notify_output_presentation_change(false);
                     }
                 }
                 if route == AudioRoute::Send {
@@ -1113,7 +1113,7 @@ fn run_paired(
         } else {
             playback_owner = None;
             if playback_was_running {
-                session.invalidate_presentation_latency();
+                session.notify_output_presentation_change(false);
             }
             // A failed first write can consume the opening token before Running is published.
             if preroll.is_none() && playback.device.is_some() {
