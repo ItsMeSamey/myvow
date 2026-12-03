@@ -288,6 +288,8 @@ struct Players {
     resume_at: usize,
     list_retry: QueryRetry,
     owner_retries: HashMap<String, QueryRetry>,
+    #[cfg(test)]
+    root_properties: Option<Box<dyn FnMut(&str, Instant) -> Option<Value> + Send>>,
     active: Vec<RegisteredPlayer>,
 }
 
@@ -651,7 +653,13 @@ impl Players {
             }
             if root_checked_at.is_none_or(|at| at.elapsed() >= ARTWORK_RETRY) {
                 root_checked_at = Some(started);
-                let root = busctl(
+                #[allow(unused_labels)]
+                let root = 'query_root: {
+                    #[cfg(test)]
+                    if let Some(read) = self.root_properties.as_mut() {
+                        break 'query_root read(owner, deadline);
+                    }
+                    busctl(
                     &[
                         "call",
                         owner,
@@ -664,7 +672,8 @@ impl Players {
                     deadline,
                 )
                 .ok()
-                .and_then(|reply| serde_json::from_slice::<Value>(&reply).ok());
+                .and_then(|reply| serde_json::from_slice::<Value>(&reply).ok())
+                };
                 let root = root.as_ref().map(|reply| &reply["data"][0]);
                 if let Some(root) = root {
                     has_track_list = capability(root, "HasTrackList") == Some(true);
@@ -2059,12 +2068,25 @@ mod tests {
         let mut old = registration(&reply, 7);
         old.observed_at -= OBSERVATION_GRACE;
         old.position_observed_at = old.observed_at;
+        // Exercise the formerly ambient root GetAll path without waiting on wall time.
+        old.root_checked_at -= ARTWORK_RETRY;
         let original = old.state.clone();
         let service = old.service.clone();
         let owner = old.owner.clone();
         let list = || vec![BusEntry { name: service.clone(), connection: Some(owner.clone()) }];
         let mut players = Players { active: vec![old], last_id: original.id,
             last_seek_token: 7, ..Players::default() };
+        let root_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_reads = root_reads.clone();
+        let root_identity = original.name.clone();
+        players.root_properties = Some(Box::new(move |queried_owner, _| {
+            assert_eq!(queried_owner, ":1.1");
+            counted_reads.fetch_add(1, Ordering::Relaxed);
+            Some(json!({ "data": [{
+                "Identity": { "type": "s", "data": root_identity },
+                "HasTrackList": { "type": "b", "data": false }
+            }]}))
+        }));
         let cache = Mutex::new(players.active.clone());
         let stopped = AtomicBool::new(false);
         players.discover(&stopped, &cache, |_| Ok(list()),
@@ -2077,9 +2099,11 @@ mod tests {
             |_, _, _| panic!("expired row resolved"),
             |_, _| panic!("expired row validated"),
             |_| panic!("expired row dispatched")), MediaControlResult::Unavailable);
+        assert_eq!(root_reads.load(Ordering::Relaxed), 0);
         players.owner_retries.clear();
         players.discover(&stopped, &cache, |_| Ok(list()), |_, _| Ok(reply.clone())).unwrap();
         players.refresh_action_cache(&cache, Instant::now());
+        assert_eq!(root_reads.load(Ordering::Relaxed), 1);
         let restored = &players.active[0];
         assert_eq!(restored.state.id, original.id);
         assert_eq!(restored.state.name, original.name);
