@@ -396,6 +396,34 @@ impl Session {
         Ok(())
     }
 
+    /// Queue only for the media owner observed by the calling presentation.
+    pub fn request_media_action_for_revision(
+        &self, expected_revision: u64, player_id: u32, action: MediaAction,
+    ) -> io::Result<()> {
+        if action == MediaAction::SeekTo {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "Absolute seek requires a track and position"));
+        }
+        self.inner.media.request_control_for_revision(
+            Some(expected_revision), player_id, action, None,
+            crate::return_probe::control_now(),
+        )?;
+        self.inner.wake_sender();
+        Ok(())
+    }
+
+    /// Seek only while the observed media owner still owns the advertised item.
+    pub fn request_media_seek_for_revision(
+        &self, expected_revision: u64, player_id: u32, seek: MediaSeek,
+    ) -> io::Result<()> {
+        self.inner.media.request_control_for_revision(
+            Some(expected_revision), player_id, MediaAction::SeekTo, Some(seek),
+            crate::return_probe::control_now(),
+        )?;
+        self.inner.wake_sender();
+        Ok(())
+    }
+
     /// Claim a peer control once. Complete it with the platform result.
     pub fn take_media_controls(&self) -> Vec<MediaControl> {
         self.inner.media.take(crate::return_probe::control_now()).into_iter().collect()
@@ -890,11 +918,30 @@ impl MediaState {
         seek: Option<MediaSeek>,
         now: Instant,
     ) -> io::Result<()> {
+        self.request_control_for_revision(None, player_id, action, seek, now)
+    }
+
+    fn request_control_for_revision(
+        &self,
+        expected_revision: Option<u64>,
+        player_id: u32,
+        action: MediaAction,
+        seek: Option<MediaSeek>,
+        now: Instant,
+    ) -> io::Result<()> {
         let mut data = self.data.lock().unwrap();
         if !data.connected {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "The peer disconnected",
+            ));
+        }
+        // Check under the same mutex as player validation and queue admission.
+        // A replacement peer can advertise identical labels and seek tokens.
+        if expected_revision.is_some_and(|revision| revision != data.peer_revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "That media session has already ended",
             ));
         }
         let snapshot = data.projected_media(now);
@@ -1766,6 +1813,43 @@ mod tests {
         let (revision, media) = read();
         assert_eq!(revision, next);
         assert_eq!(media.players[0].title.as_deref(), Some("New"));
+    }
+
+    #[test]
+    fn revision_scoped_commands_reject_same_label_replacement_without_queue_mutation() {
+        for (action, seek) in [
+            (MediaAction::Pause, None),
+            (MediaAction::SeekTo, Some(MediaSeek { track_token: 17, position_ms: 12_000 })),
+        ] {
+            let receiver = MediaState::default();
+            let source = MediaState::default();
+            for member in [&receiver, &source] { member.bind_peer(Some([1; 16])); }
+            source.publish(vec![player(7, "Unchanged title")]).unwrap();
+            transfer(&source, &receiver);
+            let old_revision = receiver.data.lock().unwrap().peer_revision;
+            for member in [&receiver, &source] { member.bind_peer(Some([2; 16])); }
+            source.publish(vec![player(7, "Unchanged title")]).unwrap();
+            transfer(&source, &receiver);
+            let current_revision = receiver.data.lock().unwrap().peer_revision;
+            assert_ne!(old_revision, current_revision);
+            let before = {
+                let data = receiver.data.lock().unwrap();
+                (data.outgoing_id, data.outbound.is_some(), data.pending.len(), data.status)
+            };
+            let error = receiver.request_control_for_revision(
+                Some(old_revision), 7, action, seek, Instant::now(),
+            ).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let after = {
+                let data = receiver.data.lock().unwrap();
+                (data.outgoing_id, data.outbound.is_some(), data.pending.len(), data.status)
+            };
+            assert_eq!(before, after);
+            receiver.request_control_for_revision(
+                Some(current_revision), 7, action, seek, Instant::now(),
+            ).unwrap();
+            assert!(receiver.data.lock().unwrap().outbound.is_some());
+        }
     }
 
     #[test]
