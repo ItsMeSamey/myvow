@@ -20,6 +20,7 @@ class VowTransportButton(
     private val theme: ReverbTheme,
     internal val role: VowTransportRole,
     private val onClick: (() -> Unit)?,
+    private val readOnlyPresentation: Boolean = false,
 ) : NativeMaterialButtonView(context, transportRecipe(theme, role), theme.density, theme.fontResolver, onClick = onClick ?: {}) {
     private var overflowed = false
     private var glyph: Drawable? = null
@@ -29,7 +30,8 @@ class VowTransportButton(
     init {
         joinActionSurface()
         defaultFocusHighlightEnabled = false
-        if (onClick == null) disableAction(theme)
+        if (readOnlyPresentation) setActionAvailable(false)
+        else if (onClick == null) disableAction(theme)
         else bind("", enabled = true, palette = theme.palette.buttonPalette)
     }
 
@@ -43,7 +45,7 @@ class VowTransportButton(
 
     /** Keep the same themed face while removing every input path during unavailable playback. */
     internal fun setActionAvailable(available: Boolean) {
-        val enabled = available && onClick != null
+        val enabled = available && onClick != null && !readOnlyPresentation
         if (isEnabled != enabled) {
             cancelTransportInput()
             if (!enabled) clearFocus()
@@ -54,7 +56,7 @@ class VowTransportButton(
         isClickable = enabled
         isFocusable = enabled && !overflowed
         isFocusableInTouchMode = enabled && !overflowed
-        importantForAccessibility = if (onClick != null && !overflowed) IMPORTANT_FOR_ACCESSIBILITY_YES
+        importantForAccessibility = if ((onClick != null || readOnlyPresentation) && !overflowed) IMPORTANT_FOR_ACCESSIBILITY_YES
             else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
@@ -97,7 +99,7 @@ class VowTransportButton(
         cancelTransportInput()
         if (value) clearFocus()
         isFocusable = !value && isEnabled
-        importantForAccessibility = if (value || onClick == null) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        importantForAccessibility = if (value || (onClick == null && !readOnlyPresentation)) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             else IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
@@ -132,7 +134,7 @@ class VowTransportButton(
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-        onClick != null &&
+        (onClick != null || readOnlyPresentation) &&
             (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || containsFace(event.x, event.y)) &&
             super.dispatchHoverEvent(event)
 }

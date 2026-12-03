@@ -33,6 +33,7 @@ class VowMediaTransport(
     private val forward: List<VowTransportButton>,
     private val theme: ReverbTheme,
     private val canUseControls: (() -> Boolean)?,
+    private val readOnlyPresentation: Boolean = false,
 ) : ViewGroup(context), AutoCloseable {
     private data class Tile(
         val action: VowTransportButton, val lane: TransportLane, val bounds: TransportLane, val top: Int,
@@ -79,7 +80,7 @@ class VowMediaTransport(
     }
     private val actions = backward + playback + forward
     private val more = VowTransportButton(context, theme, VowTransportRole.TRACK,
-        if (canUseControls != null) ::openOverflow else null).apply {
+        if (canUseControls != null) ::openOverflow else null, readOnlyPresentation = readOnlyPresentation).apply {
         setTransportIcon(CachedPathIconDrawable({ moreIcon }, density, theme.palette.muted))
         filterTouchesWhenObscured = true
         visibility = GONE
@@ -97,8 +98,9 @@ class VowMediaTransport(
         if (canUseControls == null) {
             isEnabled = false
             descendantFocusability = FOCUS_BLOCK_DESCENDANTS
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            actions.forEach { it.disableAction(theme) }
+            importantForAccessibility = if (readOnlyPresentation) IMPORTANT_FOR_ACCESSIBILITY_NO
+                else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            actions.forEach { if (readOnlyPresentation) it.setActionAvailable(false) else it.disableAction(theme) }
         } else importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         setWillNotDraw(false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isForceDarkAllowed = false
@@ -108,7 +110,7 @@ class VowMediaTransport(
     }
 
     fun setControlsAvailable(available: Boolean) {
-        val enabled = available && canUseControls != null
+        val enabled = available && canUseControls != null && !readOnlyPresentation
         if (!enabled) closeOverflow()
         isEnabled = enabled
         descendantFocusability = if (enabled) FOCUS_BEFORE_DESCENDANTS else FOCUS_BLOCK_DESCENDANTS
@@ -124,7 +126,7 @@ class VowMediaTransport(
     }
 
     fun setPlayerLabel(name: String) {
-        if (canUseControls == null) return
+        if (canUseControls == null && !readOnlyPresentation) return
         if (playerLabel != name) {
             playerLabel = name
             closeOverflow()

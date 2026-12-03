@@ -157,6 +157,10 @@ internal class RecoveringMediaPresentation private constructor(
             RemoteMediaCommand.SEEK_BACKWARD, RemoteMediaCommand.PLAY, RemoteMediaCommand.PAUSE,
             RemoteMediaCommand.SEEK_FORWARD, RemoteMediaCommand.FAST_FORWARD, RemoteMediaCommand.NEXT)
 
+        /** Already rendered, token-free rows; never converted back into command-capable players. */
+        fun fromDisplayed(selectionId: String, players: List<RecoveringMediaPlayer>, expiresAtMs: Long): RecoveringMediaPresentation? =
+            players.take(16).takeIf { it.isNotEmpty() }?.let { RecoveringMediaPresentation(selectionId, it, expiresAtMs) }
+
         fun from(selectionId: String, media: RemoteMediaState, expiresAtMs: Long): RecoveringMediaPresentation? {
             if (!media.supported || media.players.isEmpty()) return null
             val players = media.players.map { player ->
