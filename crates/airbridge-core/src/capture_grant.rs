@@ -82,7 +82,7 @@ impl CaptureGrantSummary {
 
     fn incompatible() -> Self { Self { session: [0; 16], authority: 1 } }
 
-    fn merge(self, other: Self) -> Self {
+    pub(crate) fn merge(self, other: Self) -> Self {
         // Missing detail supplies no known dependency, not a conflicting one.
         // Complete coverage is checked separately and remains lost when an
         // unknown span participates. Existing old/conflicting grants survive.
@@ -91,7 +91,7 @@ impl CaptureGrantSummary {
         if self == other { self } else { Self::incompatible() }
     }
 
-    fn exact_grant(self) -> Option<SendGrant> {
+    pub(crate) fn exact_grant(self) -> Option<SendGrant> {
         (self.authority != 0 && self.authority & 1 == 0).then_some(SendGrant {
             session: self.session, authority: self.authority, ready: true,
         })
@@ -317,6 +317,13 @@ impl CaptureProvenance {
             .is_some_and(|grant| authority.status(grant) == GrantStatus::Current)
     }
 
+    /// Complete original acquisition coverage only. Callers separately verify
+    /// current grants, binding scope and retained history; this grants no send
+    /// authority and does not establish physical capture time.
+    pub(crate) fn has_complete_acquisitions(&self) -> bool {
+        self.complete_acquisitions()
+    }
+
     fn complete_acquisitions(&self) -> bool {
         if !self.precise || self.frames == 0 || self.contributions().next().is_none()
             || self.contributions().any(|source| {
@@ -386,6 +393,12 @@ impl Authority {
         self.serial.store(0, Ordering::Release);
     }
 
+    /// Terminal Stop or checked authority exhaustion is absorbing. Ordinary
+    /// source turnover and missing acquisition/binding proof are not terminal.
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.serial.load(Ordering::Acquire) == 0
+    }
+
     /// Explicit source/consent retirement only, not natural completion or renewal.
     pub(crate) fn retire(&self) -> Option<Turnover> {
         let previous = self.serial.fetch_update(Ordering::AcqRel, Ordering::Acquire,
@@ -433,6 +446,7 @@ mod tests {
         let producer = CaptureProducer::new();
         let five = acquired(&authority, &producer, 5);
         let adjacent = CaptureProvenance::mix(10, vec![(0, five.clone()), (5, five.clone())]);
+        assert!(adjacent.has_complete_acquisitions());
         assert!(adjacent.from_binding(1));
         assert!(adjacent.grants_current(&authority));
         assert!(!adjacent.from_binding(2));
@@ -449,6 +463,7 @@ mod tests {
             (0, five.clone()), (0, five.unqualified_frames(5)),
         ]);
         for incomplete in [&tail, &gap, &empty, &empty_constituent, &unqualified] {
+            assert!(!incomplete.has_complete_acquisitions());
             assert!(!incomplete.from_binding(1));
             assert!(!incomplete.slice_frames(0, 5).unwrap().from_binding(1));
         }
@@ -513,6 +528,7 @@ mod tests {
         assert_eq!(original.frames(), 480);
         assert!(original.contains_grant(authority.grant()));
         assert!(original.grants_current(&authority));
+        assert!(!original.has_complete_acquisitions());
         assert!(!original.from_binding(1));
         assert!(!original.slice_frames(0, 240).unwrap().from_binding(1));
         assert!(producer.acquire().is_none());
@@ -533,7 +549,7 @@ mod tests {
             .withhold_binding().finish(480);
         assert_eq!(original.frames(), 480);
         assert!(original.grants_current(&authority));
-        assert!(original.complete_acquisitions());
+        assert!(original.has_complete_acquisitions());
         assert!(!original.from_binding(1));
     }
 
@@ -644,6 +660,7 @@ mod tests {
             authority.status(source.receipt.grant) == GrantStatus::Current
         }));
         assert!(!capped.grants_current(&authority));
+        assert!(!capped.has_complete_acquisitions());
         assert!(!capped.from_binding(1));
         assert!(capped.snapshot_single_detail().is_none());
         let sliced = capped.slice_frames(200, 20).unwrap();

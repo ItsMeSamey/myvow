@@ -17,6 +17,7 @@ object NativeBridge {
     @JvmStatic external fun startDiscovered(reservation: String, playback: Boolean): Long
     @JvmStatic external fun discardDiscovered(reservation: String)
     @JvmStatic external fun startMicrophone(handle: Long)
+    @JvmStatic external fun microphoneReady(handle: Long): Boolean
     @JvmStatic external fun stopMicrophone(handle: Long)
     @JvmStatic external fun setPlayback(handle: Long, enabled: Boolean): Boolean
     @JvmStatic external fun playbackReady(handle: Long): Boolean
@@ -43,10 +44,21 @@ object NativeBridge {
     /** Call only after this exact snapshot is durably saved, outside native locks. */
     @JvmStatic external fun commitAudioPreferences(handle: Long, persisted: LongArray, storageOperation: Long)
     @JvmStatic external fun localAddress(handle: Long): String
-    @JvmStatic external fun setRecordCaptureEnabled(handle: Long, enabled: Boolean)
+    /** Prepare only while the preceding provider is fully closed. Zero is unavailable. */
+    @JvmStatic external fun prepareRecordCapture(handle: Long): Long
+    /** Pins the original committed grant before any Android provider is opened. */
+    @JvmStatic external fun recordCaptureReady(handle: Long, token: Long): Int
+    /** Validate the same owner immediately before Android starts the opened provider. */
+    @JvmStatic external fun startRecordCapture(handle: Long, token: Long): Int
+    /** Commit only after Android reports actual recording, with the original durable grant. */
+    @JvmStatic external fun recordCaptureStarted(handle: Long, token: Long): Boolean
+    @JvmStatic external fun cancelRecordCapture(handle: Long, token: Long)
+    const val CAPTURE_RETIRED = -1
+    const val CAPTURE_WAIT = 0
+    const val CAPTURE_READY = 1
     /** Blocks on the configured Android input until it is stopped or fails. */
     // True when Android invalidated the active AudioRecord.
-    @JvmStatic external fun runCapture(handle: Long, record: AudioRecord, mono: Boolean): Boolean
+    @JvmStatic external fun runCapture(handle: Long, token: Long, record: AudioRecord, mono: Boolean): Boolean
     @JvmStatic external fun stats(handle: Long): NativeStats
     @JvmStatic external fun receiveBurstScope(handle: Long): LongArray?
     @JvmStatic external fun readReceiveBurst(

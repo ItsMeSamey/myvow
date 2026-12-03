@@ -1104,6 +1104,14 @@ impl Session {
             .then_some(grant)
     }
 
+    /// A pending provider must stop waiting after permanent lifetime retirement,
+    /// including the terminal authority fence before worker shutdown is visible.
+    /// Initial authentication and transient same-peer publication are not ended.
+    pub fn capture_activation_ended(&self) -> bool {
+        self.inner.capture_authority.is_terminated()
+            || self.inner.stopped.load(Ordering::Acquire)
+    }
+
     pub fn begin_capture(&self, producer: &CaptureProducer) -> CaptureAcquisition {
         self.begin_capture_with_grant(producer, self.capture_grant())
     }
@@ -5414,6 +5422,33 @@ mod capture_grant_admission_tests {
     }
 
     #[test]
+    fn activation_ended_distinguishes_wait_renewal_and_terminal_fence() {
+        let session = unbound_session();
+        assert!(!session.capture_activation_ended());
+        assert!(session.capture_activation_grant().is_none());
+        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
+        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
+            assert!(!session.capture_activation_ended());
+            assert!(session.capture_activation_grant().is_none());
+        });
+        session.revoke_capture_handoff();
+        assert!(!session.capture_activation_ended());
+        session.retire_capture_source();
+        assert!(!session.capture_activation_ended());
+        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
+            assert!(!session.capture_activation_ended());
+            assert!(session.capture_activation_grant().is_none());
+        });
+        assert!(session.capture_activation_grant().is_some());
+        session.inner.retire_capture_provenance();
+        assert!(!session.inner.stopped.load(Ordering::Acquire));
+        assert!(session.capture_activation_ended());
+        session.retire_capture_source();
+        assert!(session.capture_activation_ended());
+        assert!(session.capture_activation_grant().is_none());
+    }
+
+    #[test]
     fn stable_source_grant_does_not_override_paused_transport_admission() {
         let (session, _) = owned_session();
         let original = session.capture_activation_grant().unwrap();
@@ -5653,6 +5688,7 @@ mod capture_grant_admission_tests {
             assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
             assert!(session.capture_activation_grant().is_none());
             assert_eq!(session.capture_grant(), original);
+            assert!(!session.capture_activation_ended());
             let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
             assert!(proof.contains_grant(original));
             assert!(!proof.from_binding(expected));

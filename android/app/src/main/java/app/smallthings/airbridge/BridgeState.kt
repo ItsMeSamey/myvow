@@ -320,6 +320,7 @@ internal data class BridgeSnapshot(
     val waitingForAudio: Boolean = false,
     val playbackOpening: Boolean = false,
     val playbackOpeningVisible: Boolean = false,
+    val captureOpeningSource: AudioSource? = null,
     val pendingRoutePlan: SessionPlan? = null,
     val discoveryError: String? = null,
     val listener: ListenerPhase = ListenerPhase.STOPPED,
@@ -363,9 +364,12 @@ internal data class BridgeSnapshot(
 
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending &&
-            stats?.receiveOnly != true && plan != null && plan.source == null
+            stats?.receiveOnly != true && plan != null && plan.source == null && captureOpeningSource == null
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending
-    val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: if (playbackOpening) plan?.copy(receive = true) else plan
+    val canCancelOpeningCapture: Boolean get() = captureOpeningSource != null && phase == Phase.WAITING && !routePending
+    val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: plan?.let {
+        it.copy(source = captureOpeningSource ?: it.source, receive = playbackOpening || it.receive)
+    }
 
     private val hasConnectedStats: Boolean get() = phase == Phase.CONNECTED && !recovering && stats?.peer != null
 
@@ -424,7 +428,7 @@ internal object BridgeRuntime {
     fun updateReceiveDiagnosticRoute(peer: DesiredLink?, state: BridgeSnapshot) {
         val output = state.receiveLatencyRoute.takeIf {
             peer != null && peer === desiredLink && state.plan?.source == null &&
-                !state.routePending && !state.playbackOpening &&
+                !state.routePending && !state.playbackOpening && state.captureOpeningSource == null &&
                 state.stats?.let { !it.playbackFailed && !it.remoteDisconnected } == true
         }
         val previous = receiveDiagnosticRoute

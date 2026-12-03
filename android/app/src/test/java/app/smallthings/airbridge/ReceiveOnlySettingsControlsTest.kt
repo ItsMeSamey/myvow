@@ -1,10 +1,42 @@
 package app.smallthings.airbridge
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReceiveOnlySettingsControlsTest {
+    @Test fun pendingCaptureIsSelectedAndCancelableWithoutBeingApplied() {
+        val pending = BridgeSnapshot(
+            phase = Phase.WAITING, plan = SessionPlan(null, receive = false),
+            captureOpeningSource = AudioSource.PLAYBACK, playbackOpening = true,
+        )
+        assertNull(pending.plan?.source)
+        assertEquals(AudioSource.PLAYBACK, pending.controlsPlan?.source)
+        assertTrue(pending.controlsPlan?.receive == true)
+        assertTrue(pending.canCancelOpeningCapture)
+        assertTrue(pending.canCancelOpeningPlayback)
+        assertFalse(pending.canStartApprovedCapture)
+        assertFalse(pending.copy(pendingRoutePlan = SessionPlan(null, receive = true)).canCancelOpeningCapture)
+        assertNull(pending.copy(captureOpeningSource = null).controlsPlan?.source)
+        assertFalse(pending.copy(captureOpeningSource = null).canCancelOpeningCapture)
+    }
+
+    @Test fun captureCompletionChangesAppliedSourceOnlyAfterStartup() {
+        val pending = BridgeSnapshot(
+            phase = Phase.CONNECTED, plan = SessionPlan(null, receive = true),
+            captureOpeningSource = AudioSource.MICROPHONE,
+        )
+        assertFalse(pending.canStartApprovedCapture)
+        val started = pending.copy(
+            captureOpeningSource = null, plan = SessionPlan(AudioSource.MICROPHONE, receive = true),
+        )
+        assertEquals(AudioSource.MICROPHONE, started.plan?.source)
+        assertEquals(started.plan, started.controlsPlan)
+        assertTrue(pending.copy(captureOpeningSource = null).canStartApprovedCapture)
+    }
+
     @Test fun pausedSendKeepsTheOffActionAndCodecSettingsAvailable() {
         val controls = SendControlAvailability(enabled = true, sending = true, capturePaused = true)
         assertTrue(controls.acceptsToggle(enable = false))
