@@ -576,7 +576,7 @@ class BridgeService : Service() {
         } catch (_: RuntimeException) {
             if (plan.source == null) {
                 discardReservation(request.reservation)
-                finishSession("Android could not start audio access. Check permissions and try again.")
+                finishSession("Android could not start audio access. Check permissions and try again.", reason = LinkEndReason.AUDIO_ACCESS)
                 return
             }
             preparationWarning = "Turn Send local audio on to restore capture."
@@ -720,11 +720,11 @@ class BridgeService : Service() {
         } catch (_: Exception) {
             discardReservation(request.reservation)
             diagnostics.event(DiagnosticEvent.SESSION_OPEN_FAILED, diagnosticSession)
-            main.post { finishSession("Could not open the audio link.", recover = true) }
+            main.post { finishSession("Could not open the audio link.", recover = true, reason = LinkEndReason.OPEN_FAILED) }
         } catch (_: LinkageError) {
             discardReservation(request.reservation)
             diagnostics.event(DiagnosticEvent.SESSION_NATIVE_UNAVAILABLE, diagnosticSession)
-            main.post { finishSession("The VOW native library could not load on this device.") }
+            main.post { finishSession("The VOW native library could not load on this device.", reason = LinkEndReason.NATIVE_FAILURE) }
         }
     }
 
@@ -890,7 +890,7 @@ class BridgeService : Service() {
                     applyQueuedRemoteRoutes()
                 }
             } catch (_: LinkageError) {
-                main.post { finishSession("The VOW native library could not change audio routing.") }
+                main.post { finishSession("The VOW native library could not change audio routing.", reason = LinkEndReason.NATIVE_FAILURE) }
             }
         }
     }
@@ -2401,10 +2401,10 @@ class BridgeService : Service() {
             syncMedia(stats.peer != null)
         } catch (_: Exception) {
             diagnostics.event(DiagnosticEvent.STATS_UNAVAILABLE, diagnosticSession)
-            postSessionFinish(handle, "The audio link stopped.", recover = true)
+            postSessionFinish(handle, "The audio link stopped.", LinkEndReason.STATUS_FAILURE, recover = true)
         } catch (_: LinkageError) {
             diagnostics.event(DiagnosticEvent.SESSION_NATIVE_UNAVAILABLE, diagnosticSession)
-            postSessionFinish(handle, "The VOW native library could not report session status.")
+            postSessionFinish(handle, "The VOW native library could not report session status.", LinkEndReason.NATIVE_FAILURE)
         }
     }
 
@@ -2432,7 +2432,10 @@ class BridgeService : Service() {
             when (action) {
                 SoftTimeoutAction.IGNORE -> Unit
                 SoftTimeoutAction.REMOTE_DISCONNECTED -> finishSession(disconnect = DisconnectOrigin.PEER)
-                SoftTimeoutAction.REPLACE -> finishSession("Could not read the audio link status.", recover = true)
+                SoftTimeoutAction.REPLACE -> finishSession(
+                    "Could not read the audio link status.", recover = true,
+                    reason = LinkEndReason.timeout(established),
+                )
                 SoftTimeoutAction.DEFER, SoftTimeoutAction.RESUME -> {
                     val delay = if (remaining > 0) minOf(retryDelay, remaining) else retryDelay
                     worker.postDelayed(poll, delay)
@@ -2526,8 +2529,8 @@ class BridgeService : Service() {
         }
     }
 
-    private fun postSessionFinish(handle: Long, message: String, recover: Boolean = false) {
-        main.post { if (isCurrentSession(handle)) finishSession(message, recover = recover) }
+    private fun postSessionFinish(handle: Long, message: String, reason: LinkEndReason, recover: Boolean = false) {
+        main.post { if (isCurrentSession(handle)) finishSession(message, recover = recover, reason = reason) }
     }
 
     private fun readSoftTimeout(handle: Long, retireIfExpired: Boolean): Int =
@@ -2546,10 +2549,10 @@ class BridgeService : Service() {
                     readSoftTimeout(handle, retireIfExpired = it)
                 }
             } catch (_: Exception) {
-                if (isCurrentSession(handle)) finishSession("The audio link stopped.", recover = true)
+                if (isCurrentSession(handle)) finishSession("The audio link stopped.", recover = true, reason = LinkEndReason.STATUS_FAILURE)
                 return@post
             } catch (_: LinkageError) {
-                if (isCurrentSession(handle)) finishSession("The VOW native library could not report session status.")
+                if (isCurrentSession(handle)) finishSession("The VOW native library could not report session status.", reason = LinkEndReason.NATIVE_FAILURE)
                 return@post
             }
             when (action) {
@@ -2561,6 +2564,7 @@ class BridgeService : Service() {
                 }
                 SoftTimeoutAction.REPLACE -> finishSession(
                     openingDeadline?.let { "Could not reach the other device." }, recover = true,
+                    reason = LinkEndReason.timeout(established = openingDeadline == null),
                 )
                 SoftTimeoutAction.REMOTE_DISCONNECTED -> finishSession(disconnect = DisconnectOrigin.PEER)
             }
@@ -2757,7 +2761,12 @@ class BridgeService : Service() {
         }
     }
 
-    private fun finishSession(error: String? = null, recover: Boolean = false, disconnect: DisconnectOrigin? = null) {
+    private fun finishSession(
+        error: String? = null,
+        recover: Boolean = false,
+        disconnect: DisconnectOrigin? = null,
+        reason: LinkEndReason = LinkEndReason.SERVICE_STOPPED,
+    ) {
         if (!active) return
         val closingGaps = diagnosticGaps
         val closingSession = closingGaps.session
@@ -2779,6 +2788,12 @@ class BridgeService : Service() {
         val now = SystemClock.elapsedRealtime()
         selected?.observeTransport(now, false)
         val desired = selected.takeIf { recover }
+        val endReason = when (disconnect) {
+            DisconnectOrigin.LOCAL -> LinkEndReason.LOCAL_DISCONNECT
+            DisconnectOrigin.PEER -> LinkEndReason.PEER_DISCONNECT
+            null -> reason
+        }
+        BridgeRuntime.linkEnds.record(endReason, now, retryRequested = desired != null)
         if (desired != null) desired.retiredAudioSession = closingSession
         // An initiator can spend its retry wait during cleanup. The recipient still waits after
         // cleanup, so slow simultaneous teardowns do not remove the requester/recipient stagger.
@@ -2971,6 +2986,7 @@ class BridgeService : Service() {
     override fun onDestroy() {
         val preferenceRetirement = if (sessionWorker.isInitialized()) preferenceWork.beginRetirement() else null
         destroyed = true
+        if (active) BridgeRuntime.linkEnds.record(LinkEndReason.SERVICE_ENDED, SystemClock.elapsedRealtime(), false)
         diagnostics.invalidateReceiveDiagnostic(diagnosticSession)
         diagnostics.artworkRoute(diagnosticSession, false)
         diagnostics.artworkSelection(diagnosticSession, null)

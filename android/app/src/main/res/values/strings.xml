@@ -115,4 +115,16 @@
     <string name="receive_timing_expired">The collection window ended. A new connection is needed to collect again.</string>
     <string name="receive_timing_saved">Timing report saved.</string>
     <string name="receive_timing_save_failed">Couldn’t save the timing report.</string>
+    <string name="link_end_summary">Last session ended %1$s ago. %2$s. Session ends since app start: %3$d.</string>
+    <string name="link_end_retry_summary">Last session ended %1$s ago. %2$s. Recovery was requested. Session ends since app start: %3$d.</string>
+    <string name="link_end_local_disconnect">Disconnected on this device</string>
+    <string name="link_end_peer_disconnect">Peer ended the session</string>
+    <string name="link_end_opening_timeout">Connection did not open before its deadline</string>
+    <string name="link_end_transport_expired">Established link expired</string>
+    <string name="link_end_open_failed">Could not open the link</string>
+    <string name="link_end_audio_access">Could not start audio access</string>
+    <string name="link_end_status_failure">Could not refresh the session state</string>
+    <string name="link_end_native_failure">Native audio service call failed</string>
+    <string name="link_end_service_stopped">Service stopped</string>
+    <string name="link_end_service_ended">Service ended while the session was active</string>
 </resources>

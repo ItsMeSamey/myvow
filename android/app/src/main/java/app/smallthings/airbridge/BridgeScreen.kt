@@ -528,9 +528,23 @@ internal class BridgeScreen(
         visibility = View.GONE
     }
     private val artworkButton = sheetButton(R.string.artwork_diagnostics, ::openArtworkDiagnostics)
+    private val linkEndStatus = widgets.text().apply { visibility = View.GONE }
+    private fun bindLinkEndStatus() {
+        val end = BridgeRuntime.linkEnds.latest
+        linkEndStatus.visibility = if (end == null) View.GONE else View.VISIBLE
+        if (end == null) return
+        val age = android.text.format.DateUtils.formatElapsedTime(end.ageSeconds(android.os.SystemClock.elapsedRealtime()))
+        val text = activity.getString(
+            if (end.retryRequested) R.string.link_end_retry_summary else R.string.link_end_summary,
+            age, activity.getString(end.reason.label), end.count,
+        )
+        if (linkEndStatus.text.toString() != text) linkEndStatus.text = text
+    }
+
     private val refreshDiagnostics = object : Runnable {
         override fun run() {
             if (!permissionDiagnostics.isAttachedToWindow) return
+            bindLinkEndStatus()
             bindReceiveTiming()
             if (artworkStatus.visibility == View.VISIBLE) bindArtworkStatus()
             permissionDiagnostics.postDelayed(this, 1_000)
@@ -538,11 +552,13 @@ internal class BridgeScreen(
     }
     private val permissionDiagnostics: LinearLayout = column().apply {
         addItem(section(activity.getString(R.string.permissions_diagnostics), TextRole.TITLE_MEDIUM), 0)
+        addItem(linkEndStatus, GAP)
         addItem(artworkButton, GAP)
         addItem(artworkStatus, GAP)
         addItem(timingPanel, GAP)
         addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) {
+                bindLinkEndStatus()
                 bindReceiveTiming()
                 view.post(refreshDiagnostics)
             }

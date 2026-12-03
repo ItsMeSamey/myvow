@@ -399,6 +399,7 @@ internal class ReceiveDiagnosticRoute(val peer: DesiredLink, val output: Any)
 
 /** In-process state, read and updated on the main thread. */
 internal object BridgeRuntime {
+    val linkEnds = LinkEndHistory()
     var listenerOwner: Any? = null
     // Holds only the live inbound offer for which the UI launched an Android capture prompt.
     var consentOfferId: String? = null
