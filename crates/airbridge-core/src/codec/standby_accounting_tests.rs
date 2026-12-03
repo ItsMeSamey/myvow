@@ -262,7 +262,6 @@ fn native_received_as_old_route_retires_does_not_earn_network_loss_or_extra_hold
 #[test]
 fn eligible_repeat_preserves_its_own_tag_and_does_not_launder_late_native_provenance() {
     let tag = Some(AudioTag {
-        commitment: Some(crate::latency::PresentationCommitment::for_test()),
         frame: 260,
         timing: crate::latency::CaptureTiming {
             time_ns: 15_000_000,

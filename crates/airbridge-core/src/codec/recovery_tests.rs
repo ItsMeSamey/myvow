@@ -165,7 +165,6 @@ fn lc3_history_matches_chronological_pcm_through_a_mono_stereo_switch() {
         assert_eq!(direct.ingest(&plain(1), start + FRAME_TIME), accepted);
         #[cfg(feature = "audio-latency")]
         let carrier_tag = Some(AudioTag {
-            commitment: Some(crate::latency::PresentationCommitment::for_test()),
             frame: 37,
             timing: crate::latency::CaptureTiming {
                 time_ns: 42_000,
@@ -896,8 +895,6 @@ fn retained_mode_allows_current_native_slack_to_return_earned_hold() {
                 let seq = capture_ms / 10;
                 assert_eq!(seq as usize, accepted);
                 let tag = AudioTag {
-                    commitment: shared.latency.presentation_admission(
-                        shared.audio_evidence.link_generation.load(Ordering::Acquire)),
                     frame: MARKER_FRAME,
                     timing: CaptureTiming {
                         time_ns: (capture_ms + 5) * 1_000_000,
@@ -1294,7 +1291,6 @@ fn empty_after_six_missing(start: Instant, source0: &[u8]) -> Playback {
 fn idle_tag(_frame: usize) -> Option<AudioTag> {
     #[cfg(feature = "audio-latency")]
     let tag = Some(AudioTag {
-        commitment: Some(crate::latency::PresentationCommitment::for_test()),
         frame: _frame,
         timing: crate::latency::CaptureTiming {
             time_ns: 42_000,

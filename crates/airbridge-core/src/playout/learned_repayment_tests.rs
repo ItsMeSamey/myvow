@@ -340,9 +340,6 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
     let route = t.playout.recovery_epoch();
     let plain_route = p.playout.recovery_epoch();
     let timing_epoch = t.latency.epoch.load(Ordering::Acquire);
-    let commitment = t.latency.presentation_admission(
-        t.audio_evidence.link_generation.load(Ordering::Acquire),
-    );
     let target = t.playout_target_frames();
     let mut seed = 31;
     let mut linked = |frames| {
@@ -485,7 +482,6 @@ fn session_timed_marker_tracks_fir_through_progressive_handoff() {
         let tag = codec::AudioTag {
             frame: MARK,
             timing: CaptureTiming { time_ns: 100_000_000 + tick * 4_000_000, uncertainty_ns: STAMP_UNCERTAINTY_NS },
-            commitment,
         };
         publish(t, route, &marked, 0, Some(tag));
         publish(p, plain_route, &base, 0, None);

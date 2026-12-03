@@ -405,7 +405,6 @@ mod tests {
     fn tag(i: usize) -> LocatedTag {
         LocatedTag {
             cursor: 100 + i * 1920,
-            commitment: Some(crate::latency::PresentationCommitment::for_test()),
             epoch: 5,
             route_epoch: 18,
             timing: CaptureTiming {

@@ -254,7 +254,10 @@ internal class BridgeScreen(
     private val mediaRows = mutableMapOf<Long, RemoteMediaRow>()
     private val recoveringRows = mutableListOf<RemoteMediaRow>()
     private var mediaSelectionId: String? = null
-    private var shownRecoveringMedia: RecoveringMediaPresentation? = null
+    private var shownRecoveringMedia: RecoveryMediaDisplay.Presentation? = null
+    private val retryMediaDisplay = RecoveryMediaDisplay()
+    private var recoveryRouteSelection: DesiredLink? = null
+    private var recoveryRoutePlan: SessionPlan? = null
     private val mediaSummary = text("", TextRole.BODY_SMALL, colors.muted).apply {
         setPaddingRelative(dp(14), dp(5), dp(14), 0)
     }
@@ -306,19 +309,12 @@ internal class BridgeScreen(
     private var settingsDevice: NearbyDevice? = null
     val deviceSettingsId get() = settingsDevice?.id
     private var sendControls = SendControlAvailability(enabled = false, sending = false, capturePaused = false)
-    private var openingRouteEnabled = false
-    private var openingSendOffEnabled = false
-    private val sourceControlEnabled: Boolean
-        get() = sendControls.sourceEnabled || (openingRouteEnabled && sendControls.sending && !sendControls.capturePaused)
-    private fun acceptsSendToggle(enable: Boolean): Boolean =
-        sendControls.acceptsToggle(enable) || (openingSendOffEnabled && sendControls.sending && !enable)
-
     private var receiveCodecEnabled = false
     private val sourceDropdowns = DropdownGroup(
         theme,
         overlayHost = { settingsSourceHost },
         inputAllowed = {
-            (sourceControlEnabled || sendControls.codecEnabled || receiveCodecEnabled) && settingsDialog?.contentContext?.canAcceptAction?.invoke() == true
+            (sendControls.codecEnabled || receiveCodecEnabled) && settingsDialog?.contentContext?.canAcceptAction?.invoke() == true
         },
         selectionPolicy = DropdownSelectionPolicy.EXPLICIT,
         dismissPolicy = DropdownDismissPolicy.CANCEL,
@@ -338,7 +334,7 @@ internal class BridgeScreen(
         inputRoot = { settingsDialog?.contentContext?.inputRoot },
         onSelected = { source ->
             deviceSettingsId?.let { id ->
-                pendingSourceSelection = SourceSelection(id, { sourceControlEnabled }) { actions.selectSource(id, source) }
+                pendingSourceSelection = SourceSelection(id, { sendControls.sourceEnabled }) { actions.selectSource(id, source) }
             }
         },
     )
@@ -428,7 +424,7 @@ internal class BridgeScreen(
     private val codecRows = listOf(codecField.view, bitrateField.view, channelField.view, signalField.view)
     private val receiveCodecRows = listOf(receiveCodecField.view, receiveBitrateField.view, receiveChannelField.view, receiveSignalField.view)
     private val sendToggle = ToggleRow(activity, sendState(DEFAULT_SEND), theme) { send ->
-        if (acceptsSendToggle(send)) deviceSettingsId?.let { actions.sendChanged(it, send) }
+        if (sendControls.acceptsToggle(send)) deviceSettingsId?.let { actions.sendChanged(it, send) }
     }
     private val receiveToggle = ToggleRow(activity, receiveState(DEFAULT_RECEIVE), theme) { receive ->
         deviceSettingsId?.let { actions.receiveChanged(it, receive) }
@@ -860,14 +856,12 @@ internal class BridgeScreen(
         device: NearbyDevice, preference: PeerAudioSettings, plan: SessionPlan?, enabled: Boolean,
         receiveEnabled: Boolean = enabled, codecStatus: String? = null,
         incomingCodecEnabled: Boolean = false, incomingCodecStatus: String? = null, incomingCodecHint: String? = null,
-        capturePaused: Boolean = false, captureOpening: Boolean = false,
-        openingRouteEnabled: Boolean = false, openingSendOffEnabled: Boolean = false,
+        capturePaused: Boolean = false,
     ) {
         if (settingsDialog != null) return
         bindSetup(
             preference, plan, enabled, receiveEnabled, codecStatus, incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,
-            capturePaused = capturePaused, captureOpening = captureOpening,
-            openingRouteEnabled = openingRouteEnabled, openingSendOffEnabled = openingSendOffEnabled,
+            capturePaused = capturePaused,
         )
         openSettingsSheet(device)
     }
@@ -1349,6 +1343,10 @@ internal class BridgeScreen(
 
     fun bindPermissions(notificationsAllowed: Boolean?, mediaAccessAllowed: Boolean?, backgroundUse: BackgroundUse) {
         this.mediaAccessAllowed = mediaAccessAllowed == true
+        if (!this.mediaAccessAllowed) {
+            retryMediaDisplay.retire()
+            if (shownRecoveringMedia != null) bindRemoteMedia()
+        }
         fun permission(kind: VowPermission, title: Int, allowed: Boolean?, granted: Int, missing: Int, review: Int): VowPermissionStatus {
             val detail = when (allowed) {
                 true -> granted
@@ -1395,18 +1393,14 @@ internal class BridgeScreen(
         preference: PeerAudioSettings, plan: SessionPlan?, enabled: Boolean, receiveEnabled: Boolean = enabled,
         codecStatus: String? = null, incomingCodecEnabled: Boolean = false,
         incomingCodecStatus: String? = null, incomingCodecHint: String? = null,
-        capturePaused: Boolean = false, captureOpening: Boolean = false,
-        openingRouteEnabled: Boolean = false, openingSendOffEnabled: Boolean = false,
+        capturePaused: Boolean = false,
     ) {
         val route = plan?.source
         val sending = plan?.let { route != null } ?: preference.send
         val receiving = plan?.receive ?: preference.receive
         val priorSendControls = sendControls
-        val sourceWasEnabled = sourceControlEnabled
-        this.openingRouteEnabled = openingRouteEnabled
-        this.openingSendOffEnabled = openingSendOffEnabled
         sendControls = SendControlAvailability(enabled, sending, capturePaused)
-        sendToggle.bind(sendState(sending).copy(enabled = acceptsSendToggle(!sending)), theme)
+        sendToggle.bind(sendState(sending).copy(enabled = sendControls.acceptsToggle(!sending)), theme)
         receiveToggle.bind(receiveState(receiving).copy(enabled = receiveEnabled), theme)
         savedPlaybackBoost = preference.playbackBoost
         playbackBoost.isEnabled = enabled
@@ -1415,7 +1409,7 @@ internal class BridgeScreen(
         if (!playbackBoost.isUserInteractionActive) restorePlaybackBoost()
         playbackPriority.bind(preference.protectionValue, enabled)
         val nextReceiveCodecEnabled = enabled && receiving && incomingCodecEnabled
-        if ((sourceWasEnabled && !sourceControlEnabled) ||
+        if ((priorSendControls.sourceEnabled && !sendControls.sourceEnabled) ||
             (priorSendControls.codecEnabled && !sendControls.codecEnabled) ||
             (receiveCodecEnabled && !nextReceiveCodecEnabled) ||
             savedSendCodec.codec != preference.sendCodec.codec || savedReceiveCodec?.codec != preference.receiveCodec?.codec
@@ -1425,7 +1419,7 @@ internal class BridgeScreen(
         }
         receiveCodecEnabled = nextReceiveCodecEnabled
         val sourceWasExpanded = sourceDropdowns.isExpanded
-        sourceField.bind(sourceChoices(route ?: preference.source, active = route != null && !captureOpening, sending = sending))
+        sourceField.bind(sourceChoices(route ?: preference.source, active = route != null, sending = sending))
         actualCodec.updateText(codecStatus.orEmpty())
         actualCodec.visibility = if (sending && codecStatus != null) View.VISIBLE else View.GONE
         actualReceiveCodec.updateText(incomingCodecStatus.orEmpty())
@@ -1462,7 +1456,7 @@ internal class BridgeScreen(
                 environment.sharedFontResolver,
             )
             dropdown.isEnabled = when {
-                row === sourceRow -> sourceControlEnabled
+                row === sourceRow -> sendControls.sourceEnabled
                 incoming -> receiveCodecEnabled && (row === receiveCodecField.view || savedReceiveCodec != null)
                 else -> sendControls.codecEnabled
             }
@@ -1590,13 +1584,44 @@ internal class BridgeScreen(
     }
 
     fun render(state: BridgeSnapshot, pending: Boolean) {
+        val selected = mediaSelection
+        if (recoveryRouteSelection !== selected) {
+            recoveryRouteSelection = selected
+            recoveryRoutePlan = null
+        }
+        // Pending UI route intent retires the old display before worker completion. Cleanup's
+        // absent plan is not a new grant and must not restore the former route fingerprint.
+        state.controlsPlan?.let { recoveryRoutePlan = it }
+        val now = SystemClock.elapsedRealtime()
+        val permitted = selected != null && selected.agreed && !selected.restartRetired && mediaAccessAllowed
+        val currentInventory = state.phase == Phase.CONNECTED && !state.recovering &&
+            state.remoteMediaOwner != null && state.remoteMediaOwner === BridgeRuntime.mediaLink && state.remoteMedia.supported
+        val recoveringOrLoading = (state.phase == Phase.STOPPING && state.recovering) ||
+            (state.phase == Phase.WAITING && state.recovering) ||
+            (state.phase == Phase.CONNECTED && !currentInventory)
+        val directLiveLoss = recoveringOrLoading &&
+            lastState.phase == Phase.CONNECTED && !lastState.recovering && !lastState.routePending && !state.routePending &&
+            lastState.remoteMediaOwner != null && lastState.remoteMedia.supported &&
+            mediaSelectionId == selected?.commandId &&
+            mediaRows.values.any { it.owner === lastState.remoteMediaOwner && it.selectionId == mediaSelectionId }
+        val retryPresentation = retryMediaDisplay.update(selected, selected?.commandId, permitted, recoveryMediaConsent(selected),
+            state.recoveringMedia ?: lastState.recoveringMedia, directLiveLoss,
+            explicitStop = state.phase == Phase.STOPPING && !state.recovering,
+            authoritativeInventory = currentInventory,
+            confirmedEmptyInventory = currentInventory && state.remoteMedia.players.isEmpty(),
+            freshLiveInventory = !state.routePending &&
+                (state.remoteMediaOwner !== lastState.remoteMediaOwner || state.remoteMedia !== lastState.remoteMedia),
+        ) {
+            lastState.remoteMedia.players.mapNotNull { player ->
+                mediaRows[player.id]?.takeIf { it.owner === lastState.remoteMediaOwner }?.recoveryPresentation(now)
+            }
+        }
         val phaseChanged = lastState.phase != state.phase
         val devicesChanged = phaseChanged || lastPending != pending || lastState.listener != state.listener ||
             lastState.recovering != state.recovering
-        val mediaChanged = phaseChanged || lastState.remoteMedia != state.remoteMedia ||
+        val mediaChanged = phaseChanged || shownRecoveringMedia !== retryPresentation || lastState.remoteMedia != state.remoteMedia ||
             lastState.remoteMediaOwner !== state.remoteMediaOwner || lastState.recovering != state.recovering ||
-            lastState.recoveringMedia != state.recoveringMedia || mediaSelectionId != mediaSelection?.commandId ||
-            shownRecoveringMedia?.let { SystemClock.elapsedRealtime() >= it.expiresAtMs } == true
+            lastState.recoveringMedia != state.recoveringMedia || mediaSelectionId != mediaSelection?.commandId
         if (lastState.remoteSendRequest !== state.remoteSendRequest) {
             approveRemoteSend.cancelInput()
             rejectRemoteSend.cancelInput()
@@ -1783,6 +1808,12 @@ internal class BridgeScreen(
     private val mediaSelection: DesiredLink?
         get() = BridgeRuntime.desiredLink?.takeIf { !it.restartRetired && it.device.id == discovery.selectedDevice?.id }
 
+    private fun recoveryMediaConsent(selected: DesiredLink?) = selected?.let { selection ->
+        val actual = recoveryRoutePlan.takeIf { recoveryRouteSelection === selection }
+        RecoveryMediaConsent(selection.plan.source, selection.plan.receive, selection.agreed, selection.restoredCapturePending,
+            selection.restartRetired, mediaAccessAllowed, actual?.source, actual?.receive)
+    }
+
     private fun canUseMedia(owner: RemoteMediaLink?): Boolean =
         lastState.phase == Phase.CONNECTED && !lastState.recovering && owner != null &&
             owner === lastState.remoteMediaOwner && owner === BridgeRuntime.mediaLink &&
@@ -1790,12 +1821,10 @@ internal class BridgeScreen(
 
     private fun bindRemoteMedia() {
         mediaSelectionId = mediaSelection?.commandId
-        val reconnecting = lastState.phase == Phase.WAITING && lastState.recovering && BridgeRuntime.mediaLink == null
         val refreshing = lastState.phase == Phase.CONNECTED && !lastState.recovering
-        val recovery = lastState.recoveringMedia?.takeIf {
-            (reconnecting || refreshing) && lastState.remoteMediaOwner == null && it.selectionId == mediaSelectionId &&
-                it.players.isNotEmpty() && SystemClock.elapsedRealtime() < it.expiresAtMs
-        }
+        val selected = mediaSelection
+        val permitted = selected != null && selected.agreed && !selected.restartRetired && mediaAccessAllowed
+        val recovery = retryMediaDisplay.current(selected, selected?.commandId, permitted, recoveryMediaConsent(selected))
         if (recovery != null) {
             val shown = shownRecoveringMedia
             if (shown == null || shown.selectionId != recovery.selectionId || shown.players !== recovery.players) {
@@ -1829,7 +1858,7 @@ internal class BridgeScreen(
         val rows = mediaRows.iterator()
         while (rows.hasNext()) {
             val (id, row) = rows.next()
-            if (id !in present || row.owner !== owner) {
+            if (id !in present || row.owner !== owner || row.selectionId != mediaSelectionId) {
                 row.close()
                 mediaPlayerRows.removeView(row.view)
                 rows.remove()
@@ -1837,7 +1866,7 @@ internal class BridgeScreen(
         }
         for (player in players) {
             mediaRows.getOrPut(player.id) {
-                RemoteMediaRow(player.id, owner).also { mediaPlayerRows.addItem(it.view, 0) }
+                RemoteMediaRow(player.id, owner, mediaSelectionId).also { mediaPlayerRows.addItem(it.view, 0) }
             }.bind(player)
         }
         if (players.indices.any { mediaPlayerRows.getChildAt(it) !== mediaRows.getValue(players[it].id).view }) {
@@ -1904,7 +1933,13 @@ internal class BridgeScreen(
         }
     }
 
-    private inner class RemoteMediaRow(private val id: Long?, val owner: RemoteMediaLink?) : AutoCloseable {
+    private inner class RemoteMediaRow(private val id: Long?, val owner: RemoteMediaLink?, val selectionId: String? = null) : AutoCloseable {
+        private val layoutMemory = MediaControlLayoutMemory(owner, selectionId, id)
+        private var controlLayout = MediaControlLayout()
+        private var playbackKnown = false
+        private var displayedName = ""
+        private var displayedTitle: String? = null
+        private var validatedPresentationIdentity: Pair<String, String?>? = null
         private var closed = false
         private val playIcon = iconDrawable(ReverbIcon.Play)
         private val pauseIcon = iconDrawable(ReverbIcon.Pause)
@@ -1940,14 +1975,14 @@ internal class BridgeScreen(
                 isFocusable = false
                 isFocusableInTouchMode = false
                 isClickable = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 return@apply
             }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (fromUser) timeline?.let { showTime(it.toPosition(progress), it.durationMs) }
+                    if (fromUser && canUseControls()) timeline?.let { showTime(it.toPosition(progress), it.durationMs) }
                 }
             })
             onInteractionFinished = { _, _ ->
@@ -1976,6 +2011,7 @@ internal class BridgeScreen(
             activity, listOf(previous, rewind, back), playback, listOf(forward, fastForward, next),
             theme = environment.theme,
             canUseControls = if (id == null) null else ::canUseControls,
+            readOnlyPresentation = id == null,
         )
         val view = object : LinearLayout(activity) {
             override fun onVisibilityAggregated(isVisible: Boolean) {
@@ -2020,13 +2056,15 @@ internal class BridgeScreen(
             action: (Long) -> Unit,
         ) = VowTransportButton(activity, environment.theme, role, id?.let { playerId ->
             { if (canUseControls()) action(playerId) }
-        }).apply {
+        }, readOnlyPresentation = id == null).apply {
             setTransportIcon(icon.mutate())
             if (isEnabled) describe(label)
             filterTouchesWhenObscured = true
         }
 
-        private fun canUseControls() = !closed && id != null && mediaRows[id] === this && canUseMedia(owner) &&
+        private fun canUseControls() = !closed && playbackKnown && id != null && mediaRows[id] === this &&
+            layoutMemory.accepts(lastState.remoteMediaOwner, mediaSelection?.commandId,
+                lastState.remoteMedia.players.firstOrNull { it.id == id }) && canUseMedia(owner) &&
             canUseHomePanel(mediaSection)
 
         private fun mediaAction(icon: Int, label: String, command: RemoteMediaCommand): VowTransportButton {
@@ -2038,6 +2076,8 @@ internal class BridgeScreen(
         }
 
         private inline fun bindPresentation(name: String, title: String?, supports: (RemoteMediaCommand) -> Boolean) {
+            displayedName = name
+            displayedTitle = title
             header.bind(name, title)
             transport.setPlayerLabel(name)
             val command = when {
@@ -2060,11 +2100,22 @@ internal class BridgeScreen(
             transport.visibility = if (buttons.all { it.visibility == View.GONE }) View.GONE else View.VISIBLE
         }
 
+        fun recoveryPresentation(nowMs: Long): RecoveringMediaPlayer? {
+            // Unknown may carry a newer track label. Never attach the former track's faces to it.
+            if (!playbackKnown && validatedPresentationIdentity?.let {
+                    it != (displayedName to displayedTitle)
+                } == true) return RecoveringMediaPlayer(displayedName, displayedTitle, emptyList())
+            return RecoveringMediaPlayer(displayedName, displayedTitle, controlLayout.controls,
+                if (playbackKnown) positionClock.positionAt(nowMs) else controlLayout.positionMs,
+                controlLayout.durationMs, controlLayout.wasSeekable)
+        }
+
         fun bind(player: RecoveringMediaPlayer) {
             bindPresentation(player.label.ifBlank { "Media player" }, player.title, player.controls::contains)
             val duration = player.durationMs
             val position = player.positionMs
             if (duration != null && position != null && player.wasSeekable) {
+                seek.contentDescription = activity.getString(R.string.media_seek_control, player.label.ifBlank { "Media player" })
                 seek.max = MediaTimeline.steps(duration)
                 seek.progress = MediaTimeline.stepAt(position, duration)
                 seek.visibility = View.VISIBLE
@@ -2077,7 +2128,34 @@ internal class BridgeScreen(
 
         fun bind(player: RemoteMediaPlayer) {
             val name = player.label.ifBlank { "Media player" }
-            bindPresentation(name, player.title, player::showsControl)
+            if (player.playbackKnown) validatedPresentationIdentity = name to player.title
+            val now = SystemClock.elapsedRealtime()
+            controlLayout = layoutMemory.bind(owner, selectionId, player, positionClock.positionAt(now))
+            playbackKnown = player.playbackKnown
+            transport.setControlsAvailable(playbackKnown)
+            if (!playbackKnown) {
+                seek.cancelUserInteraction()
+                clearSeekPreview()
+                timeline = null
+                // Retire the old forecast so a fresh known sample can establish playback again.
+                positionClock.observe(MediaPositionSample(null, null, controlLayout.durationMs,
+                    controlLayout.positionMs, false), now)
+                view.removeCallbacks(timelineFrame)
+            }
+            seek.isEnabled = playbackKnown
+            seek.isFocusable = playbackKnown
+            seek.isFocusableInTouchMode = playbackKnown
+            seek.isClickable = playbackKnown
+            seek.importantForAccessibility = if (playbackKnown) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            if (!playbackKnown) seek.clearFocus()
+            bindPresentation(name, player.title, controlLayout.controls::contains)
+            if (!playbackKnown) {
+                seek.visibility = if (controlLayout.wasSeekable) View.VISIBLE else View.GONE
+                track.visibility = if (!controlLayout.wasSeekable && controlLayout.durationMs != null) View.VISIBLE else View.GONE
+                renderTimeline(now)
+                return
+            }
             val duration = player.displayedDurationMs
             val position = player.displayedPositionMs
             val next = if (position != null && duration != null) {
@@ -2097,7 +2175,6 @@ internal class BridgeScreen(
                 val description = activity.getString(R.string.media_seek_control, name)
                 if (seek.contentDescription != description) seek.contentDescription = description
             }
-            val now = SystemClock.elapsedRealtime()
             val pending = seekPreview
             val seekConfirmed = pending?.confirms(position, now, positionClock.reportedPositionMs) == true
             if (seekConfirmed || pending?.expired(now) == true) clearSeekPreview()
@@ -2114,6 +2191,16 @@ internal class BridgeScreen(
         private fun renderTimeline(now: Long = SystemClock.elapsedRealtime(), cancelPending: Boolean = true) {
             if (closed || id == null) return
             if (cancelPending) view.removeCallbacks(timelineFrame)
+            if (!playbackKnown) {
+                val position = controlLayout.positionMs
+                val duration = controlLayout.durationMs
+                if (controlLayout.wasSeekable && duration != null && position != null) {
+                    seek.max = MediaTimeline.steps(duration)
+                    seek.progress = MediaTimeline.stepAt(position, duration)
+                } else if (duration != null) track.bind(((position ?: 0L).toDouble() / duration).toFloat())
+                showTime(position, duration)
+                return
+            }
             if (seek.isUserInteractionActive) return
             val position = seekPreview?.positionMs ?: positionClock.positionAt(now)
             val duration = positionClock.durationMs
@@ -2141,7 +2228,7 @@ internal class BridgeScreen(
         private fun showTime(position: Long?, duration: Long?) {
             val elapsedSeconds = position?.div(1_000) ?: -1L
             val durationSeconds = duration?.div(1_000) ?: -1L
-            val seekable = timeline != null
+            val seekable = timeline != null || (id == null && seek.visibility == View.VISIBLE)
             if (elapsedSeconds == shownElapsedSeconds && durationSeconds == shownDurationSeconds &&
                 seekable == shownSeekable
             ) return
@@ -2188,6 +2275,8 @@ internal class BridgeScreen(
         override fun close() {
             if (closed) return
             closed = true
+            layoutMemory.close()
+            controlLayout = MediaControlLayout()
             transport.close()
             seek.cancelUserInteraction()
             clearSeekPreview()
@@ -2202,7 +2291,7 @@ internal class BridgeScreen(
             cancelTransportInput()
             visibility = next
         }
-        if (isEnabled) describe(label)
+        describe(label)
     }
 
     private fun NativeMaterialButtonView.describe(label: String) {
@@ -2226,6 +2315,7 @@ internal class BridgeScreen(
         if (closed) return
         closed = true
         pageMotion.close()
+        retryMediaDisplay.clear()
         permissionHandoff = null
         root.removeCallbacks(resumePermissionHandoff)
         root.removeCallbacks(expireMetricLegends)

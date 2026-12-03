@@ -1,4 +1,4 @@
-use airbridge_core::{CaptureProvenance, CaptureTiming, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{CaptureTiming, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
 use std::collections::{HashMap, VecDeque};
 
 // Match the maximum graph burst accepted by ordinary Pulse recording.
@@ -18,7 +18,6 @@ struct Fragment {
     cursor: u64,
     end: u64,
     timing: Option<CaptureTiming>,
-    provenance: CaptureProvenance,
     positioned: bool,
 }
 
@@ -264,7 +263,6 @@ impl Mixer {
         samples: &[i16],
         timing: Option<CaptureTiming>,
         now: u64,
-        provenance: &CaptureProvenance,
     ) {
         let Some(input) = self.inputs.get(&id) else {
             return;
@@ -349,13 +347,12 @@ impl Mixer {
             cursor: start.max(oldest),
             end,
             timing,
-            provenance: provenance.clone(),
             positioned: position_expires.is_some(),
         });
     }
     #[cfg(test)]
     pub(super) fn drain(&mut self, now: u64, out: &mut [i16]) -> (usize, Option<CaptureTiming>) {
-        let (len, stamp, _, _) = self.drain_positioned(now, out);
+        let (len, stamp, _) = self.drain_positioned(now, out);
         (len, stamp)
     }
 
@@ -363,7 +360,7 @@ impl Mixer {
         &mut self,
         now: u64,
         out: &mut [i16],
-    ) -> (usize, Option<CaptureTiming>, Option<u64>, CaptureProvenance) {
+    ) -> (usize, Option<CaptureTiming>, Option<u64>) {
         let Some(mut frame) = self
             .inputs
             .values()
@@ -371,7 +368,7 @@ impl Mixer {
             .filter_map(Input::first)
             .min()
         else {
-            return (0, None, None, CaptureProvenance::mix(0, Vec::new()));
+            return (0, None, None);
         };
         // Never wait for a tap which hasn't started or has gone idle. A late
         // live tap gets at most one capture packet to catch up with its peers.
@@ -399,35 +396,10 @@ impl Mixer {
                 .values()
                 .any(|i| !i.suspended && i.covers(frame, packet_end))
         {
-            return (0, None, None, CaptureProvenance::mix(0, Vec::new()));
+            return (0, None, None);
         }
         let ready_until = tap_frontier.min(wall);
         let start = frame;
-        let possible_end = start
-            .saturating_add((out.len() / CHANNELS) as u64)
-            .min(ready_until);
-        // Keep one dependency per contributing fragment. Prefix trimming and
-        // deferred publication never replace the original acquisition, and a
-        // zero-valued contribution still retains its original authority.
-        let mut dependencies = Vec::new();
-        for input in self.inputs.values().filter(|input| !input.suspended) {
-            for fragment in input
-                .fragments
-                .iter()
-                .take_while(|fragment| fragment.cursor < possible_end)
-            {
-                let first = fragment.cursor.max(start);
-                let end = fragment.end.min(possible_end);
-                if first < end {
-                    dependencies.push((
-                        (first - start) as usize,
-                        (first - fragment.start) as usize,
-                        (end - first) as usize,
-                        fragment.provenance.clone(),
-                    ));
-                }
-            }
-        }
         let mut timing = BlockTiming::default();
         let mut positioned = true;
         let mut count = 0;
@@ -475,58 +447,12 @@ impl Mixer {
             self.handoff_discontinuity |= self.emitted.is_some_and(|end| start > end);
             self.emitted = Some(frame);
         }
-        let produced_frames = count / CHANNELS;
-        let dependencies = dependencies
-            .into_iter()
-            .filter_map(|(offset, source_offset, frames, provenance)| {
-                let frames = frames.min(produced_frames.saturating_sub(offset));
-                (frames != 0).then(|| {
-                    let provenance = provenance
-                        .slice_frames(source_offset, frames)
-                        .unwrap_or_else(|| provenance.unqualified_frames(frames));
-                    (offset, provenance)
-                })
-            })
-            .collect();
-        let provenance = CaptureProvenance::mix(produced_frames, dependencies);
-        (
-            count,
-            timing.finish(),
-            (count > 0 && positioned).then_some(start),
-            provenance,
-        )
+        (count, timing.finish(), (count > 0 && positioned).then_some(start))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // These DSP fixtures never publish to a Session. Their metadata deliberately
-    // contains no send grant, while exercising the same provenance-bearing path.
-    fn push_ungranted(
-        mixer: &mut Mixer,
-        id: u32,
-        samples: &[i16],
-        timing: Option<CaptureTiming>,
-        now: u64,
-    ) {
-        let provenance = CaptureProvenance::mix(samples.len() / CHANNELS, Vec::new());
-        mixer.push(id, samples, timing, now, &provenance);
-    }
-
-    fn positioned(
-        mixer: &mut Mixer,
-        now: u64,
-        out: &mut [i16],
-    ) -> (usize, Option<CaptureTiming>, Option<u64>) {
-        let (len, timing, position, provenance) = mixer.drain_positioned(now, out);
-        let frames = len / CHANNELS;
-        if frames != 0 {
-            assert!(provenance.slice_frames(0, frames).is_some());
-        }
-        assert!(provenance.slice_frames(frames, 1).is_none());
-        (len, timing, position)
-    }
 
     fn at(frame: usize) -> u64 {
         (frame as u64 * 1_000_000_000).div_ceil(u64::from(SAMPLE_RATE))
@@ -550,9 +476,9 @@ mod tests {
                 for (offset, uncertainty_ns) in [(0, 5_100_000), (24, 13_000_000)] {
                     let frame = start + offset;
                     let timing = Some(CaptureTiming { time_ns: at(frame), uncertainty_ns });
-                    push_ungranted(&mut mixer, id, &pcm, timing, at(frame + 24));
+                    mixer.push(id, &pcm, timing, at(frame + 24));
                     assert_eq!(
-                        positioned(&mut mixer, at(frame + 24), &mut out),
+                        mixer.drain_positioned(at(frame + 24), &mut out),
                         (pcm.len(), timing, Some(frame as u64)),
                     );
                     assert_eq!(out, pcm);
@@ -571,13 +497,13 @@ mod tests {
             mixer.add(1);
             mixer.add(2);
             let now = at(10_024);
-            push_ungranted(&mut mixer, 1, &pcm, stamp(at(10_000)), now);
+            mixer.push(1, &pcm, stamp(at(10_000)), now);
             let other = (source > 0).then_some(CaptureTiming {
                 time_ns: at(source),
                 uncertainty_ns: uncertainty,
             });
-            push_ungranted(&mut mixer, 2, &pcm, other, now);
-            let (len, _, position) = positioned(&mut mixer, now, &mut out);
+            mixer.push(2, &pcm, other, now);
+            let (len, _, position) = mixer.drain_positioned(now, &mut out);
             assert_eq!((len, position), (pcm.len(), None));
             assert_eq!(out, [34; 24 * CHANNELS]);
         }
@@ -604,9 +530,9 @@ mod tests {
                 uncertainty_ns,
             });
             let now = at(start + 24);
-            push_ungranted(&mut mixer, 7, &pcm, stamp, now);
+            mixer.push(7, &pcm, stamp, now);
             assert_eq!(
-                positioned(&mut mixer, now, &mut out),
+                mixer.drain_positioned(now, &mut out),
                 (pcm.len(), stamp, positioned.then_some(start as u64)),
             );
         }
@@ -617,12 +543,12 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.set_gain([0.0, 0.5]);
         mixer.add(10);
-        push_ungranted(&mut mixer, 10, &[500, 800], stamp(at(8)), at(9));
+        mixer.push(10, &[500, 800], stamp(at(8)), at(9));
         mixer.clear_inputs();
         let mut out = [0; CHANNELS];
         assert_eq!(mixer.drain(at(12), &mut out).0, 0);
         mixer.add(10);
-        push_ungranted(&mut mixer, 10, &[600, 400], stamp(at(12)), at(13));
+        mixer.push(10, &[600, 400], stamp(at(12)), at(13));
         assert_eq!(mixer.drain(at(14), &mut out).0, CHANNELS);
         assert_eq!(out, [0, 200]);
     }
@@ -633,12 +559,12 @@ mod tests {
         mixer.add(1);
         let pcm = [7; 4 * CHANNELS];
         let mut out = pcm;
-        push_ungranted(&mut mixer, 1, &pcm, stamp(at(0)), at(8));
-        push_ungranted(&mut mixer, 1, &pcm, stamp(at(4)), at(8));
+        mixer.push(1, &pcm, stamp(at(0)), at(8));
+        mixer.push(1, &pcm, stamp(at(4)), at(8));
         assert!(!mixer.take_handoff_discontinuity());
         assert_eq!(mixer.drain(at(8), &mut out).0, out.len());
         assert!(!mixer.take_handoff_discontinuity());
-        push_ungranted(&mut mixer, 1, &pcm, stamp(at(2400)), at(2404));
+        mixer.push(1, &pcm, stamp(at(2400)), at(2404));
         assert!(mixer.take_handoff_discontinuity());
         // One old fragment is still queued. Its normal drain is contiguous.
         assert_eq!(mixer.drain(at(2404), &mut out).0, out.len());
@@ -653,14 +579,14 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1);
         let big = vec![9; (MAX_FRAMES + 1) * CHANNELS];
-        push_ungranted(&mut mixer, 1, &big, None, at(MAX_FRAMES + 1));
+        mixer.push(1, &big, None, at(MAX_FRAMES + 1));
         assert!(mixer.take_handoff_discontinuity());
         let pcm = [7; 4 * CHANNELS];
-        push_ungranted(&mut mixer, 1, &pcm, None, at(MAX_FRAMES + 5));
+        mixer.push(1, &pcm, None, at(MAX_FRAMES + 5));
         assert!(mixer.take_handoff_discontinuity());
         mixer.discard_staged();
         assert_eq!(mixer.drain(at(MAX_FRAMES + 5), &mut [0; 8]).0, 0);
-        push_ungranted(&mut mixer, 1, &pcm, None, at(MAX_FRAMES + 9));
+        mixer.push(1, &pcm, None, at(MAX_FRAMES + 9));
         assert_eq!(mixer.drain(at(MAX_FRAMES + 9), &mut [0; 8]).0, pcm.len());
         assert!(!mixer.take_handoff_discontinuity());
     }
@@ -672,7 +598,7 @@ mod tests {
             for id in ids {
                 mixer.add(id);
                 let value = if id == 3 { -30_000 } else { 30_000 };
-                push_ungranted(&mut mixer, id, &[value, -value, value, -value], stamp(at(3)), at(5));
+                mixer.push(id, &[value, -value, value, -value], stamp(at(3)), at(5));
             }
             let mut out = [0; 4];
             let (n, observed) = mixer.drain(at(5), &mut out);
@@ -688,7 +614,7 @@ mod tests {
         let mut mixer = Mixer::default();
         for id in [1, 2] {
             mixer.add(id);
-            push_ungranted(&mut mixer, id, &[24_000, -24_000, -24_000, 24_000], stamp(at(3)), at(5));
+            mixer.push(id, &[24_000, -24_000, -24_000, 24_000], stamp(at(3)), at(5));
         }
         mixer.set_gain([0.125, 0.25]);
         let mut out = [0; 4];
@@ -700,7 +626,7 @@ mod tests {
     fn changing_output_gain_preserves_queued_frames_and_capture_time() {
         let mut mixer = Mixer::default();
         mixer.add(1);
-        push_ungranted(&mut mixer,
+        mixer.push(
             1,
             &[7, -7, 17, -17, -24000, 24000, 5, -5],
             stamp(at(9)),
@@ -730,7 +656,7 @@ mod tests {
         mixer.add(1);
         for (i, gain) in [f64::INFINITY, f64::NAN, -1.0].into_iter().enumerate() {
             let now = at(120 + i);
-            push_ungranted(&mut mixer, 1, &[19, -19], None, now);
+            mixer.push(1, &[19, -19], None, now);
             mixer.set_gain([gain, 1.0]);
             let mut out = [0; 2];
             assert_eq!(mixer.drain(now, &mut out), (2, None));
@@ -743,13 +669,13 @@ mod tests {
         let mut mixer = Mixer::default();
         for (id, samples) in [(1, [9, -7]), (2, [11, 13])] {
             mixer.add(id);
-            push_ungranted(&mut mixer, id, &samples, stamp(at(9)), at(10));
+            mixer.push(id, &samples, stamp(at(9)), at(10));
         }
         mixer.suspend(2);
         mixer.silence_pending([true, false]);
         mixer.resume(2);
         for (id, samples) in [(1, [5, 7]), (2, [11, -4])] {
-            push_ungranted(&mut mixer, id, &samples, stamp(at(10)), at(11));
+            mixer.push(id, &samples, stamp(at(10)), at(11));
         }
         let mut out = [0; 2];
         assert_eq!(mixer.drain(at(11), &mut out), (2, stamp(at(9))));
@@ -763,7 +689,7 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1);
         mixer.add(2);
-        push_ungranted(&mut mixer, 1, &[19, -11], None, at(120));
+        mixer.push(1, &[19, -11], None, at(120));
         let mut out = [0; 2];
         assert_eq!(mixer.drain(at(120), &mut out), (2, None));
         assert_eq!(out, [19, -11]);
@@ -774,8 +700,8 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1);
         mixer.add(2);
-        push_ungranted(&mut mixer, 1, &[3, 3, 3, 3, 3, 3], stamp(at(80)), at(90));
-        push_ungranted(&mut mixer, 2, &[7, 7, 7, 7], None, at(83));
+        mixer.push(1, &[3, 3, 3, 3, 3, 3], stamp(at(80)), at(90));
+        mixer.push(2, &[7, 7, 7, 7], None, at(83));
         let mut out = [0; 2];
         assert_eq!(mixer.drain(at(90), &mut out), (2, stamp(at(80))));
         assert_eq!(out, [3; 2]);
@@ -788,22 +714,22 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(10);
         mixer.add(11);
-        push_ungranted(&mut mixer, 10, &[1; 4], stamp(at(48)), at(52));
-        push_ungranted(&mut mixer, 11, &[2; 4], stamp(at(48)), at(52));
+        mixer.push(10, &[1; 4], stamp(at(48)), at(52));
+        mixer.push(11, &[2; 4], stamp(at(48)), at(52));
         let mut out = [0; 4];
         assert_eq!(mixer.drain(at(52), &mut out).0, 4);
-        push_ungranted(&mut mixer, 10, &[1; 4], stamp(at(50)), at(54));
+        mixer.push(10, &[1; 4], stamp(at(50)), at(54));
         assert_eq!(mixer.drain(at(54), &mut out).0, 0);
-        push_ungranted(&mut mixer, 11, &[2; 4], stamp(at(50)), at(55));
+        mixer.push(11, &[2; 4], stamp(at(50)), at(55));
         assert_eq!(mixer.drain(at(55), &mut out).0, 4);
         assert_eq!(out, [3; 4]);
-        push_ungranted(&mut mixer, 10, &[4; 4], stamp(at(52)), at(56));
+        mixer.push(10, &[4; 4], stamp(at(52)), at(56));
         assert_eq!(mixer.drain(at(56), &mut out).0, 0);
         assert_eq!(mixer.drain(at(58) + GRACE_NS, &mut out).0, 4);
         assert_eq!(out, [4; 4]);
         // Unregistering a moved tap revokes even its already-recorded samples.
         mixer.remove(11);
-        push_ungranted(&mut mixer, 10, &[5; 2], None, at(57) + GRACE_NS);
+        mixer.push(10, &[5; 2], None, at(57) + GRACE_NS);
         mixer.remove(10);
         assert_eq!(mixer.drain(at(57) + GRACE_NS, &mut out).0, 0);
     }
@@ -817,8 +743,8 @@ mod tests {
             time_ns: at(100),
             uncertainty_ns: 100_000_000,
         });
-        push_ungranted(&mut mixer, 1, &[7, 8], uncertain, at(5000));
-        push_ungranted(&mut mixer, 1, &[9, 10, 11, 12], uncertain, at(5010));
+        mixer.push(1, &[7, 8], uncertain, at(5000));
+        mixer.push(1, &[9, 10, 11, 12], uncertain, at(5010));
         assert_eq!(mixer.drain(at(5010), &mut out).0, 6);
         assert_eq!(out, [7, 8, 9, 10, 11, 12]);
     }
@@ -828,8 +754,8 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1);
         mixer.add(2);
-        push_ungranted(&mut mixer, 1, &[5; 8], stamp(at(10)), at(14));
-        push_ungranted(&mut mixer, 2, &[9; 8], stamp(at(10)), at(14));
+        mixer.push(1, &[5; 8], stamp(at(10)), at(14));
+        mixer.push(2, &[9; 8], stamp(at(10)), at(14));
         let mut first = [0; 2];
         assert_eq!(mixer.drain(at(14), &mut first).0, 2);
         assert_eq!(first, [14; 2]);
@@ -837,7 +763,7 @@ mod tests {
         let mut rest = [0; 6];
         assert_eq!(mixer.drain(at(14), &mut rest).0, 6);
         assert_eq!(rest, [5; 6]);
-        push_ungranted(&mut mixer, 2, &[9; 8], stamp(at(14)), at(18));
+        mixer.push(2, &[9; 8], stamp(at(14)), at(18));
         assert_eq!(mixer.drain(at(18), &mut rest).0, 0);
     }
 
@@ -845,17 +771,17 @@ mod tests {
     fn a_late_joining_tap_discards_only_its_already_mixed_prefix() {
         let mut mixer = Mixer::default();
         mixer.add(1);
-        push_ungranted(&mut mixer, 1, &[1; 20], stamp(at(400)), at(410));
+        mixer.push(1, &[1; 20], stamp(at(400)), at(410));
         let mut out = [0; 20];
         assert_eq!(mixer.drain(at(410), &mut out).0, 20);
         // The new tap offers two old frames and two that overlap current audio.
         mixer.add(2);
-        push_ungranted(&mut mixer, 1, &[3; 4], stamp(at(410)), at(412));
-        push_ungranted(&mut mixer, 2, &[90, 90, 91, 91, 6, 6, 7, 7], stamp(at(408)), at(412));
+        mixer.push(1, &[3; 4], stamp(at(410)), at(412));
+        mixer.push(2, &[90, 90, 91, 91, 6, 6, 7, 7], stamp(at(408)), at(412));
         assert_eq!(mixer.drain(at(412), &mut out).0, 4);
         assert_eq!(out[..4], [9, 9, 10, 10]);
-        push_ungranted(&mut mixer, 1, &[3; 2], stamp(at(412)), at(413));
-        push_ungranted(&mut mixer, 2, &[8, 8], stamp(at(412)), at(413));
+        mixer.push(1, &[3; 2], stamp(at(412)), at(413));
+        mixer.push(2, &[8, 8], stamp(at(412)), at(413));
         assert_eq!(mixer.drain(at(413), &mut out).0, 2);
         assert_eq!(out[..2], [11, 11]);
     }
@@ -868,13 +794,13 @@ mod tests {
         let now = SAMPLE_RATE as usize;
         let input = vec![19; n * CHANNELS];
         let mut out = vec![0; input.len()];
-        push_ungranted(&mut mixer, 1, &input, stamp(at(now - n)), at(now));
+        mixer.push(1, &input, stamp(at(now - n)), at(now));
         assert_eq!(mixer.drain(at(now), &mut out).0, input.len());
         mixer.remove(1);
         mixer.add(1);
         mixer.begin_batch(1, n, at(now + n));
         let stale = at(now - (SAMPLE_RATE as usize / 4));
-        push_ungranted(&mut mixer, 1, &input, stamp(stale), at(now + n));
+        mixer.push(1, &input, stamp(stale), at(now + n));
         let (count, observed) = mixer.drain(at(now + n), &mut out);
         assert_eq!(count, input.len());
         assert_eq!(out, input);
@@ -885,13 +811,13 @@ mod tests {
     fn a_drained_tap_rejoins_the_current_sink_clock_after_a_pause() {
         let mut mixer = Mixer::default();
         mixer.add(1);
-        push_ungranted(&mut mixer, 1, &[1, 1], stamp(at(1000)), at(1001));
+        mixer.push(1, &[1, 1], stamp(at(1000)), at(1001));
         let mut out = [0; 2];
         assert_eq!(mixer.drain(at(1001), &mut out).0, 2);
         mixer.add(2);
         for n in 49000..49003 {
-            push_ungranted(&mut mixer, 1, &[3, 3], stamp(at(n)), at(n + 1));
-            push_ungranted(&mut mixer, 2, &[5, 5], stamp(at(n)), at(n + 1));
+            mixer.push(1, &[3, 3], stamp(at(n)), at(n + 1));
+            mixer.push(2, &[5, 5], stamp(at(n)), at(n + 1));
             assert_eq!(mixer.drain(at(n + 1), &mut out), (2, stamp(at(n))));
             assert_eq!(out, [8, 8]);
         }
@@ -905,12 +831,12 @@ mod tests {
             mixer.add(2);
             // A starts at frame 10. B joins it one source frame later and
             // carries broad timestamp uncertainty, assigned by arrival time.
-            push_ungranted(&mut mixer, 1, &[3; 6], stamp(at(10)), at(13));
+            mixer.push(1, &[3; 6], stamp(at(10)), at(13));
             let second = known.then_some(CaptureTiming {
                 time_ns: at(11),
                 uncertainty_ns: 4_000_000,
             });
-            push_ungranted(&mut mixer, 2, &[5; 4], second, at(13));
+            mixer.push(2, &[5; 4], second, at(13));
             let mut out = [0; 6];
             let (count, timing) = mixer.drain(at(13), &mut out);
             assert_eq!(count, 6);
@@ -948,7 +874,7 @@ mod tests {
                     }
                     for start in (0..period).step_by(PACKET_FRAMES) {
                         let n = (period - start).min(PACKET_FRAMES);
-                        push_ungranted(&mut mixer, id, &generated[..n * CHANNELS], None, now);
+                        mixer.push(id, &generated[..n * CHANNELS], None, now);
                     }
                 }
                 loop {
@@ -985,14 +911,14 @@ mod tests {
         let start = 1000;
         let packet = vec![7; PACKET_FRAMES * CHANNELS];
         let mut out = vec![0; packet.len()];
-        push_ungranted(&mut mixer, 1, &packet, stamp(at(start)), at(start + 1));
+        mixer.push(1, &packet, stamp(at(start)), at(start + 1));
         for offset in 1..PACKET_FRAMES {
             assert_eq!(mixer.drain(at(start + offset), &mut out).0, 0);
         }
         let end = start + PACKET_FRAMES;
         assert_eq!(mixer.drain(at(end), &mut out).0, packet.len());
         assert_eq!(out, packet);
-        push_ungranted(&mut mixer, 1, &[1; 6], stamp(at(end)), at(end + 3));
+        mixer.push(1, &[1; 6], stamp(at(end)), at(end + 3));
         assert_eq!(mixer.drain(at(end + 3), &mut out).0, 6);
         assert_eq!(out[..6], [1; 6]);
     }
@@ -1017,9 +943,9 @@ mod tests {
             mixer.add(1);
             let packet = [99; 240 * CHANNELS];
             let mut out = [0; 240 * CHANNELS];
-            push_ungranted(&mut mixer, 1, &packet, stamp(0), now);
+            mixer.push(1, &packet, stamp(0), now);
             assert_eq!(mixer.drain(now, &mut out).0, packet.len());
-            push_ungranted(&mut mixer, 1, &packet, stamp(source_gap), now + wall_gap);
+            mixer.push(1, &packet, stamp(source_gap), now + wall_gap);
             assert_eq!(
                 mixer.inputs[&1].first(),
                 Some(frame_at(now) + frame_at(skipped_ns))
@@ -1034,13 +960,13 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.add(1);
         mixer.add(2);
-        push_ungranted(&mut mixer, 1, &[4; 8], stamp(at(8)), at(12));
-        push_ungranted(&mut mixer, 2, &[5; 8], stamp(at(8)), at(12));
+        mixer.push(1, &[4; 8], stamp(at(8)), at(12));
+        mixer.push(2, &[5; 8], stamp(at(8)), at(12));
         mixer.suspend(2);
         let mut first = [0; 4];
         assert_eq!(mixer.drain(at(12), &mut first).0, 4);
         assert_eq!(first, [4; 4]);
-        push_ungranted(&mut mixer, 2, &[100; 4], stamp(at(12)), at(14));
+        mixer.push(2, &[100; 4], stamp(at(12)), at(14));
         assert!(!mixer.take_handoff_discontinuity());
         mixer.resume(2);
         assert!(mixer.take_handoff_discontinuity());
@@ -1055,11 +981,11 @@ mod tests {
             let mut m = Mixer::default();
             m.add(1);
             let mut block = [2; 240 * CHANNELS];
-            push_ungranted(&mut m, 1, &block, stamp(0), at(240));
+            m.push(1, &block, stamp(0), at(240));
             assert_eq!(m.drain(at(240), &mut block).0, block.len());
             m.begin_batch(1, 5040 - first, at(5040));
             for offset in (first..5040).step_by(PACKET_FRAMES) {
-                push_ungranted(&mut m,
+                m.push(
                     1,
                     &block[..PACKET_FRAMES * CHANNELS],
                     stamp(at(offset)),
@@ -1074,15 +1000,15 @@ mod tests {
     fn undrained_tail_and_new_epoch_mix_at_their_original_positions() {
         let mut m = Mixer::default();
         m.add(1);
-        push_ungranted(&mut m, 1, &[1; 240 * CHANNELS], stamp(0), at(240));
+        m.push(1, &[1; 240 * CHANNELS], stamp(0), at(240));
         let mut initial = [0; 120 * CHANNELS];
         assert_eq!(m.drain(at(240), &mut initial).0, initial.len());
-        push_ungranted(&mut m, 1, &[7; 240 * CHANNELS], stamp(at(4800)), at(5040));
+        m.push(1, &[7; 240 * CHANNELS], stamp(at(4800)), at(5040));
         assert_eq!(m.inputs[&1].pcm.len(), 360);
         assert!(m.inputs[&1].pcm.capacity() < 960);
         m.add(2);
         let mut out = vec![3; (5040 - 120) * CHANNELS];
-        push_ungranted(&mut m, 2, &out, stamp(at(120)), at(5040));
+        m.push(2, &out, stamp(at(120)), at(5040));
         let mut n = 0;
         while n < out.len() {
             let produced = m.drain(at(8000), &mut out[n..]).0;
@@ -1131,8 +1057,8 @@ mod tests {
         m.add(1);
         let samples = [9; PACKET_FRAMES * CHANNELS];
         m.begin_batch(1, 2 * PACKET_FRAMES, at(4800));
-        push_ungranted(&mut m, 1, &samples, stamp(0), at(4800));
-        push_ungranted(&mut m, 1, &samples, stamp(at(2400)), at(4800));
+        m.push(1, &samples, stamp(0), at(4800));
+        m.push(1, &samples, stamp(at(2400)), at(4800));
         let mut out = [0; 2 * PACKET_FRAMES * CHANNELS];
         assert_eq!(m.drain(at(4800), &mut out).0, samples.len());
         assert_eq!(m.inputs[&1].first(), Some(2400));
@@ -1147,9 +1073,9 @@ mod tests {
             time_ns: 0,
             uncertainty_ns: 3_000_000,
         });
-        push_ungranted(&mut m, 1, &[4; CHANNELS], broad, at(501));
+        m.push(1, &[4; CHANNELS], broad, at(501));
         let mut out = [9; PACKET_FRAMES * CHANNELS];
-        push_ungranted(&mut m, 1, &out, stamp(at(600)), at(610));
+        m.push(1, &out, stamp(at(600)), at(610));
         assert_eq!(m.drain(at(610), &mut out).0, CHANNELS);
         assert_eq!(out[..CHANNELS], [4; CHANNELS]);
         assert_eq!(m.inputs[&1].first(), Some(600));
@@ -1161,14 +1087,14 @@ mod tests {
         m.add(1);
         m.add(2);
         let small = [4; 240 * CHANNELS];
-        push_ungranted(&mut m, 1, &small, stamp(0), at(240));
-        push_ungranted(&mut m, 2, &small, stamp(0), at(240));
+        m.push(1, &small, stamp(0), at(240));
+        m.push(2, &small, stamp(0), at(240));
         let mut out = vec![0; 4560 * CHANNELS];
         assert_eq!(m.drain(at(240), &mut out).0, small.len());
-        push_ungranted(&mut m, 1, &out, stamp(at(240)), at(4800));
+        m.push(1, &out, stamp(at(240)), at(4800));
         assert_eq!(m.drain(at(4800), &mut out).0, out.len());
-        push_ungranted(&mut m, 1, &small, stamp(at(4800)), at(5040));
-        push_ungranted(&mut m, 2, &small, stamp(at(240)), at(5040));
+        m.push(1, &small, stamp(at(4800)), at(5040));
+        m.push(2, &small, stamp(at(240)), at(5040));
         assert_eq!(m.drain(at(5040), &mut out).0, small.len());
         assert_eq!(out[..small.len()], small);
     }
@@ -1179,15 +1105,15 @@ mod tests {
         mixer.add(1);
         mixer.add(2);
         let mut initial = vec![2; 3840 * CHANNELS];
-        push_ungranted(&mut mixer, 1, &initial, None, at(3840));
-        push_ungranted(&mut mixer, 2, &initial, None, at(3840));
+        mixer.push(1, &initial, None, at(3840));
+        mixer.push(2, &initial, None, at(3840));
         assert_eq!(mixer.drain(at(3840), &mut initial).0, initial.len());
         let mut advanced = vec![3; (8400 - 3840) * CHANNELS];
-        push_ungranted(&mut mixer, 1, &advanced, None, at(8400));
+        mixer.push(1, &advanced, None, at(8400));
         assert_eq!(mixer.drain(at(8400), &mut advanced).0, advanced.len());
         let mut block = [2; 240 * CHANNELS];
-        push_ungranted(&mut mixer, 1, &block, None, at(8640));
-        push_ungranted(&mut mixer, 2, &block, None, at(8640));
+        mixer.push(1, &block, None, at(8640));
+        mixer.push(2, &block, None, at(8640));
         assert_eq!(mixer.drain(at(8640), &mut block).0, block.len());
         assert_eq!(block, [4; 240 * CHANNELS]);
     }
@@ -1198,14 +1124,14 @@ mod tests {
         mixer.add(1);
         let mut big = vec![0; (MAX_FRAMES + 10) * CHANNELS];
         big[20] = 22;
-        push_ungranted(&mut mixer, 1, &big, None, at(50000));
+        mixer.push(1, &big, None, at(50000));
         assert_eq!(mixer.inputs[&1].pcm.len(), MAX_FRAMES);
         let mut out = [0; 2];
         assert_eq!(mixer.drain(at(50000), &mut out).0, 2);
         assert_eq!(out, [22, 0]);
         mixer.remove(1);
         mixer.add(2);
-        push_ungranted(&mut mixer, 2, &[1, 2], None, at(500000));
+        mixer.push(2, &[1, 2], None, at(500000));
         assert_eq!(mixer.inputs[&2].pcm.len(), 1);
         assert_eq!(mixer.drain(at(500000), &mut out).0, 2);
         assert_eq!(out, [1, 2]);

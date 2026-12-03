@@ -1,6 +1,8 @@
 mod artwork_diagnostics;
 pub(crate) mod desktop_bus;
 pub(crate) mod remote;
+pub(crate) mod remote_artwork;
+pub(crate) mod remote_helper;
 mod signals;
 
 use artwork_diagnostics::{Acquisition, Decode};
@@ -127,15 +129,12 @@ fn scan(
             .discover(stopped, cache, list_players, player_properties)
             .is_err()
         {
-            players.expire(Instant::now());
-            for player in &mut players.active {
-                player.confirmed = false;
-            }
+            players.list_failed(Instant::now());
         }
         if !stopped.load(Ordering::Acquire) {
             if let Some(link) = session.upgrade() {
                 if link.stats().peer.is_some() {
-                    cache.lock().unwrap().clone_from(&players.active);
+                    players.refresh_action_cache(cache, Instant::now());
                     players.publish(&link, stopped);
                 }
             }
@@ -289,6 +288,8 @@ struct Players {
     resume_at: usize,
     list_retry: QueryRetry,
     owner_retries: HashMap<String, QueryRetry>,
+    #[cfg(test)]
+    root_properties: Option<Box<dyn FnMut(&str, Instant) -> Option<Value> + Send>>,
     active: Vec<RegisteredPlayer>,
 }
 
@@ -492,10 +493,42 @@ impl Players {
             .collect()
     }
 
-    fn expire(&mut self, now: Instant) {
-        self.active
-            .retain(|player| now.duration_since(player.observed_at) < OBSERVATION_GRACE);
+    fn list_failed(&mut self, now: Instant) {
         for player in &mut self.active {
+            player.confirmed = false;
+        }
+        self.expire(now);
+    }
+
+    fn refresh_action_cache(&self, cache: &Mutex<Vec<RegisteredPlayer>>, now: Instant) {
+        // Presentation may outlive a failed provider read. Command ownership may not.
+        let mut cache = cache.lock().unwrap();
+        cache.clear();
+        cache.extend(self.active.iter().filter(|player| {
+            now.duration_since(player.observed_at) < OBSERVATION_GRACE
+        }).cloned());
+    }
+
+    fn expire(&mut self, now: Instant) {
+        // Only successful absence may remove a displayed identity. Failed reads
+        // retain at most MAX_MEDIA_PLAYERS existing rows, without extending their
+        // observation timestamps, command leases or playing/seek presentation.
+        for player in &mut self.active {
+            if now.duration_since(player.observed_at) >= OBSERVATION_GRACE {
+                player.confirmed = false;
+                player.state.playback = MediaPlayback::Unknown;
+                player.state.can_play = false;
+                player.state.can_pause = false;
+                player.state.can_next = false;
+                player.state.can_previous = false;
+                player.state.can_seek_backward = false;
+                player.state.can_seek_forward = false;
+                player.state.can_rewind = false;
+                player.state.can_fast_forward = false;
+                player.state.position_ms = None;
+                player.state.seek_token = None;
+                player.seekable_track = None;
+            }
             if now.duration_since(player.position_observed_at) >= OBSERVATION_GRACE {
                 player.state.position_ms = None;
                 player.state.seek_token = None;
@@ -620,7 +653,13 @@ impl Players {
             }
             if root_checked_at.is_none_or(|at| at.elapsed() >= ARTWORK_RETRY) {
                 root_checked_at = Some(started);
-                let root = busctl(
+                #[allow(unused_labels)]
+                let root = 'query_root: {
+                    #[cfg(test)]
+                    if let Some(read) = self.root_properties.as_mut() {
+                        break 'query_root read(owner, deadline);
+                    }
+                    busctl(
                     &[
                         "call",
                         owner,
@@ -633,7 +672,8 @@ impl Players {
                     deadline,
                 )
                 .ok()
-                .and_then(|reply| serde_json::from_slice::<Value>(&reply).ok());
+                .and_then(|reply| serde_json::from_slice::<Value>(&reply).ok())
+                };
                 let root = root.as_ref().map(|reply| &reply["data"][0]);
                 if let Some(root) = root {
                     has_track_list = capability(root, "HasTrackList") == Some(true);
@@ -729,12 +769,15 @@ impl Players {
         confirmed: &[RegisteredPlayer],
         now: Instant,
     ) {
-        // Keep a recent observation only if its owner was listed and GetAll was inconclusive.
+        // A listed owner with an inconclusive GetAll retains its bounded display
+        // row. expire() makes an old row inert; it never renews command ownership.
         self.active.retain(|player| {
             listed.contains_key(player.owner.as_str())
                 && !checked.contains(player.owner.as_str())
-                && now.duration_since(player.observed_at) < OBSERVATION_GRACE
         });
+        // Inert rows must never displace a still-recent command owner when a
+        // newly confirmed player needs a slot. Restore visual order below.
+        self.active.sort_by_key(|player| now.duration_since(player.observed_at) >= OBSERVATION_GRACE);
         self.active.truncate(MAX_MEDIA_PLAYERS - confirmed.len());
         for retained in &mut self.active {
             retained.confirmed = false;
@@ -820,6 +863,11 @@ impl RegisteredPlayer {
         if (action == MediaAction::SeekTo) != absolute.is_some() {
             return unavailable;
         }
+        // A cached confirmed clone can age out between scans too. Apply the
+        // same lease before the fast path, not only before provider revalidation.
+        if self.observed_at.elapsed() >= OBSERVATION_GRACE {
+            return unavailable;
+        }
         let relative = matches!(action, MediaAction::SeekForward | MediaAction::SeekBackward);
         let track_bound = action == MediaAction::SeekTo || (relative && self.track.is_some());
         if self.confirmed && !track_bound {
@@ -837,9 +885,6 @@ impl RegisteredPlayer {
             }
             return transport_method(&self.state, action)
                 .map_or(unavailable, |method| invoke(&[method]));
-        }
-        if self.observed_at.elapsed() >= OBSERVATION_GRACE {
-            return unavailable;
         }
         let mut read = || {
             let reply = properties(&self.owner, Instant::now() + BUS_TIMEOUT)?;
@@ -1974,8 +2019,176 @@ mod tests {
         );
     }
 
+    fn assert_inert_presentation(display: &MediaPlayer, original: &MediaPlayer) {
+        assert_eq!((display.id, &display.name, &display.title, &display.artist, display.duration_ms),
+            (original.id, &original.name, &original.title, &original.artist, original.duration_ms));
+        assert_eq!(display.playback, MediaPlayback::Unknown);
+        assert_eq!(display.position_ms, None);
+        assert_eq!(display.seek_token, None);
+        for action in [MediaAction::Play, MediaAction::Pause, MediaAction::PlayPause,
+            MediaAction::Next, MediaAction::Previous, MediaAction::SeekForward,
+            MediaAction::SeekBackward, MediaAction::Rewind, MediaAction::FastForward,
+            MediaAction::SeekTo] {
+            assert!(!display.supports(action), "inert row supports {action:?}");
+        }
+    }
+
     #[test]
-    fn incomplete_scans_keep_only_recent_listed_players_and_apply_confirmed_updates() {
+    fn failed_provider_list_keeps_inert_display_without_extending_action_cache() {
+        let mut old = registration(&seekable_reply(), 7);
+        old.observed_at -= OBSERVATION_GRACE;
+        old.position_observed_at = old.observed_at;
+        let original = old.state.clone();
+        let in_flight = old.clone();
+        let mut players = Players { active: vec![old], ..Players::default() };
+        let cache = Mutex::new(players.active.clone());
+        let stopped = AtomicBool::new(false);
+        assert!(players.discover(&stopped, &cache,
+            |_| Err(io::ErrorKind::TimedOut.into()),
+            |_, _| panic!("failed list queried owners"),
+        ).is_err());
+        let now = Instant::now();
+        for elapsed in [Duration::ZERO, Duration::from_secs(30), Duration::from_secs(600)] {
+            players.list_failed(now + elapsed);
+            players.refresh_action_cache(&cache, now + elapsed);
+            assert_eq!(players.active.len(), 1);
+            assert!(cache.lock().unwrap().is_empty());
+            assert_inert_presentation(&players.snapshot()[0], &original);
+        }
+        assert_eq!(in_flight.control(MediaAction::Pause, None,
+            |_, _| panic!("expired cache queried"),
+            |_, _, _| panic!("expired cache resolved"),
+            |_, _| !cache.lock().unwrap().is_empty(),
+            |_| panic!("expired cache dispatched")), MediaControlResult::Unavailable);
+    }
+
+    #[test]
+    fn failed_getall_retains_identity_until_valid_observation_restores_actions() {
+        let reply = seekable_reply();
+        let mut old = registration(&reply, 7);
+        old.observed_at -= OBSERVATION_GRACE;
+        old.position_observed_at = old.observed_at;
+        // Exercise the formerly ambient root GetAll path without waiting on wall time.
+        old.root_checked_at -= ARTWORK_RETRY;
+        let original = old.state.clone();
+        let service = old.service.clone();
+        let owner = old.owner.clone();
+        let list = || vec![BusEntry { name: service.clone(), connection: Some(owner.clone()) }];
+        let mut players = Players { active: vec![old], last_id: original.id,
+            last_seek_token: 7, ..Players::default() };
+        let root_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_reads = root_reads.clone();
+        let root_identity = original.name.clone();
+        players.root_properties = Some(Box::new(move |queried_owner, _| {
+            assert_eq!(queried_owner, ":1.1");
+            counted_reads.fetch_add(1, Ordering::Relaxed);
+            Some(json!({ "data": [{
+                "Identity": { "type": "s", "data": root_identity },
+                "HasTrackList": { "type": "b", "data": false }
+            }]}))
+        }));
+        let cache = Mutex::new(players.active.clone());
+        let stopped = AtomicBool::new(false);
+        players.discover(&stopped, &cache, |_| Ok(list()),
+            |_, _| Err(io::ErrorKind::TimedOut.into())).unwrap();
+        players.refresh_action_cache(&cache, Instant::now());
+        assert!(cache.lock().unwrap().is_empty());
+        assert_inert_presentation(&players.snapshot()[0], &original);
+        assert_eq!(players.active[0].control(MediaAction::Pause, None,
+            |_, _| panic!("expired row queried"),
+            |_, _, _| panic!("expired row resolved"),
+            |_, _| panic!("expired row validated"),
+            |_| panic!("expired row dispatched")), MediaControlResult::Unavailable);
+        assert_eq!(root_reads.load(Ordering::Relaxed), 0);
+        players.owner_retries.clear();
+        players.discover(&stopped, &cache, |_| Ok(list()), |_, _| Ok(reply.clone())).unwrap();
+        players.refresh_action_cache(&cache, Instant::now());
+        assert_eq!(root_reads.load(Ordering::Relaxed), 1);
+        let restored = &players.active[0];
+        assert_eq!(restored.state.id, original.id);
+        assert_eq!(restored.state.name, original.name);
+        assert_eq!(restored.state.title, original.title);
+        assert!(restored.confirmed && restored.state.can_pause);
+        assert!(restored.state.position_ms.is_some());
+        assert_ne!(restored.state.seek_token, Some(7));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn inert_provider_rows_retire_on_confirmed_absence_or_owner_replacement() {
+        let stopped = AtomicBool::new(false);
+        for mode in 0..3 {
+            let mut old = registration(&seekable_reply(), 7);
+            old.observed_at -= OBSERVATION_GRACE;
+            let service = old.service.clone();
+            let owner = old.owner.clone();
+            let mut players = Players { active: vec![old], ..Players::default() };
+            let cache = Mutex::new(players.active.clone());
+            players.list_failed(Instant::now());
+            let list = match mode {
+                0 => Vec::new(),
+                1 => vec![BusEntry { name: service, connection: Some(owner) }],
+                _ => vec![BusEntry { name: service, connection: Some(":1.99".into()) }],
+            };
+            let mut withdrawn = seekable_reply();
+            withdrawn["data"][0]["PlaybackStatus"]["data"] = json!("Stopped");
+            withdrawn["data"][0]["CanPlay"]["data"] = json!(false);
+            players.discover(&stopped, &cache, |_| Ok(list.iter().map(|e| BusEntry {
+                name: e.name.clone(), connection: e.connection.clone(),
+            }).collect()), |_, _| if mode == 1 { Ok(withdrawn.clone()) }
+                else { Err(io::ErrorKind::TimedOut.into()) }).unwrap();
+            players.refresh_action_cache(&cache, Instant::now());
+            assert!(players.snapshot().is_empty(), "mode {mode}");
+            assert!(cache.lock().unwrap().is_empty(), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn stale_confirmed_command_is_denied_before_any_provider_or_action_call() {
+        let mut old = registration(&seekable_reply(), 7);
+        old.observed_at -= OBSERVATION_GRACE;
+        assert!(old.confirmed && old.state.can_pause);
+        // No scan/cache refresh: an already captured clone enforces its own lease.
+        assert_eq!(old.control(MediaAction::Pause, None,
+            |_, _| panic!("expired confirmed clone queried"),
+            |_, _, _| panic!("expired confirmed clone resolved"),
+            |_, _| true,
+            |_| panic!("expired confirmed clone dispatched")), MediaControlResult::Unavailable);
+    }
+
+    #[test]
+    fn inert_capacity_never_displaces_a_recent_unchecked_command_owner() {
+        let now = Instant::now();
+        let make = |id: u32, at| {
+            let mut p = registration(&seekable_reply(), id);
+            p.state.id = id;
+            p.owner = format!(":1.{id}");
+            p.observed_at = at;
+            p
+        };
+        let recent = MAX_MEDIA_PLAYERS as u32;
+        let new_id = recent + 1;
+        let mut players = Players {
+            active: (1..=recent).map(|id| make(id,
+                if id == recent { now } else { now - OBSERVATION_GRACE })).collect(),
+            ..Players::default()
+        };
+        // Existing visual order puts every stale row before the recent one.
+        let names: Vec<_> = (1..=new_id).map(|id| format!(":1.{id}")).collect();
+        let listed = names.iter().enumerate().map(|(index, name)| (name.as_str(), index)).collect();
+        let checked = HashSet::from([names.last().unwrap().as_str()]);
+        players.reconcile(&listed, &checked, &[make(new_id, now)], now);
+        assert_eq!(players.active.len(), MAX_MEDIA_PLAYERS);
+        let cache = Mutex::new(Vec::new());
+        players.refresh_action_cache(&cache, now);
+        let ids: Vec<_> = cache.lock().unwrap().iter().map(|p| p.state.id).collect();
+        assert_eq!(ids, [recent, new_id]);
+        assert!(players.active.iter().filter(|p| p.state.id < recent)
+            .all(|p| p.state.playback == MediaPlayback::Unknown));
+    }
+
+    #[test]
+    fn incomplete_scans_keep_listed_display_rows_but_expire_actions_and_apply_confirmed_updates() {
         let start = Instant::now();
         let make_player = |id: u32| {
             let mut player = registration(&seekable_reply(), id);
@@ -2007,7 +2220,12 @@ mod tests {
             assert_eq!(players.active[1].observed_at, start);
         }
         players.expire(start + OBSERVATION_GRACE);
-        assert_eq!(players.snapshot(), vec![confirmed[0].state.clone()]);
+        assert_eq!(players.active.len(), 2);
+        assert_eq!(players.active[0].state, confirmed[0].state);
+        assert_inert_presentation(&players.active[1].state, &make_player(1).state);
+        let cache = Mutex::new(Vec::new());
+        players.refresh_action_cache(&cache, start + OBSERVATION_GRACE);
+        assert_eq!(cache.lock().unwrap().iter().map(|p| p.state.id).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

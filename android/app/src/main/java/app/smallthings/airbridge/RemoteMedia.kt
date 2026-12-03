@@ -105,6 +105,7 @@ internal data class RemoteMediaPlayer(
     val seekToken: Long?,
     val artist: String? = null,
     val artwork: Bitmap? = null,
+    val playbackKnown: Boolean = true,
 ) {
     val displayedDurationMs: Long? get() = durationMs?.takeIf { it > 0 }
     val displayedPositionMs: Long?
@@ -155,6 +156,10 @@ internal class RecoveringMediaPresentation private constructor(
         private val transportOrder = listOf(RemoteMediaCommand.PREVIOUS, RemoteMediaCommand.REWIND,
             RemoteMediaCommand.SEEK_BACKWARD, RemoteMediaCommand.PLAY, RemoteMediaCommand.PAUSE,
             RemoteMediaCommand.SEEK_FORWARD, RemoteMediaCommand.FAST_FORWARD, RemoteMediaCommand.NEXT)
+
+        /** Already rendered, token-free rows; never converted back into command-capable players. */
+        fun fromDisplayed(selectionId: String, players: List<RecoveringMediaPlayer>, expiresAtMs: Long): RecoveringMediaPresentation? =
+            players.take(16).takeIf { it.isNotEmpty() }?.let { RecoveringMediaPresentation(selectionId, it, expiresAtMs) }
 
         fun from(selectionId: String, media: RemoteMediaState, expiresAtMs: Long): RecoveringMediaPresentation? {
             if (!media.supported || media.players.isEmpty()) return null
@@ -1184,60 +1189,38 @@ internal class RemoteMediaLink(
         bitmap
     })
 
-    private fun decodeRemoteCover(bytes: ByteArray): Bitmap? {
-        if (bytes.size !in 5..24 * 1024 ||
-            bytes[0] != 0xff.toByte() || bytes[1] != 0xd8.toByte() || bytes[2] != 0xff.toByte() ||
-            bytes[bytes.lastIndex - 1] != 0xff.toByte() || bytes.last() != 0xd9.toByte()
-        ) return null
-        return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth !in 1..192 || bounds.outHeight !in 1..192) return null
-            if (bounds.outMimeType == null) {
-                // Some decoders report valid byte-array bounds without identifying the format.
-                val streamBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeStream(bytes.inputStream(), null, streamBounds)
-                if (streamBounds.outMimeType != "image/jpeg" ||
-                    streamBounds.outWidth != bounds.outWidth || streamBounds.outHeight != bounds.outHeight
-                ) return null
-            } else if (bounds.outMimeType != "image/jpeg") return null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.takeIf {
-                it.width == bounds.outWidth && it.height == bounds.outHeight
-            }
-        } catch (_: RuntimeException) {
-            null
-        }
-    }
-
-    private fun publishRemote(): Boolean {
-        val generation = BridgeRuntime.mediaPresentationGeneration
-        val rows = NativeMedia.remote(handle)
+    // Keep native field validation shared with the offline native-read boundary fixture.
+    internal fun parseRemoteRows(
+        rows: Array<String>,
+        artwork: (RemoteArtworkKey) -> Bitmap? = ::remoteArtwork,
+    ): Pair<Boolean, List<RemoteMediaPlayer>>? {
         val supported = when (rows.firstOrNull()) {
             "1" -> true
-            "0" -> if (rows.size == 1) false else return false
-            else -> return false
+            "0" -> if (rows.size == 1) false else return null
+            else -> return null
         }
         val length = rows.size - 1
-        if (length % PLAYER_FIELDS != 0 || length / PLAYER_FIELDS > MAX_PLAYERS) return false
+        if (length % PLAYER_FIELDS != 0 || length / PLAYER_FIELDS > MAX_PLAYERS) return null
         val ids = mutableSetOf<Long>()
         val parsed = rows.drop(1).chunked(PLAYER_FIELDS).map { fields ->
-            val id = fields[0].toLongOrNull()?.takeIf { it in 1L..MAX_TRACK_TOKEN && ids.add(it) } ?: return false
-            val caps = fields[4].toIntOrNull()?.takeIf { it in 0..255 } ?: return false
-            if (fields[3] != "0" && fields[3] != "1" && fields[3] != "2") return false
+            val id = fields[0].toLongOrNull()?.takeIf { it in 1L..MAX_TRACK_TOKEN && ids.add(it) } ?: return null
+            val caps = fields[4].toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+            val playback = fields[3]
+            if (playback != "0" && playback != "1" && playback != "2" && playback != "3") return null
             val position = fields[5].toLongOrNull()?.takeIf { it in 0L..MAX_PROGRESS_MS }
             val duration = fields[6].toLongOrNull()?.takeIf { it in 1L..MAX_PROGRESS_MS }
             val token = fields[7].toLongOrNull()?.takeIf { it in 1L..MAX_TRACK_TOKEN }
             if (fields[5].isNotEmpty() && position == null || fields[6].isNotEmpty() && duration == null ||
                 fields[7].isNotEmpty() && token == null
-            ) return false
+            ) return null
             val title = fields[2].takeIf { it.isNotBlank() }
             val artist = fields[8].takeIf { it.isNotBlank() }
-            val artGeneration = fields[9].toLongOrNull()?.takeIf { it >= 0 } ?: return false
+            val artGeneration = fields[9].toLongOrNull()?.takeIf { it >= 0 } ?: return null
             RemoteMediaPlayer(
                 id = id,
                 label = fields[1],
                 title = title,
-                playing = fields[3] == "1",
+                playing = playback == "1",
                 canPlay = caps and CAN_PLAY != 0,
                 canPause = caps and CAN_PAUSE != 0,
                 canNext = caps and CAN_NEXT != 0,
@@ -1248,12 +1231,20 @@ internal class RemoteMediaLink(
                 canFastForward = caps and CAN_FAST_FORWARD != 0,
                 positionMs = position,
                 durationMs = duration,
-                artwork = remoteArtwork(RemoteArtworkKey(id, title, artist, token, artGeneration)),
+                artwork = artwork(RemoteArtworkKey(id, title, artist, token, artGeneration)),
                 seekToken = token,
                 artist = artist,
+                playbackKnown = playback != "3",
             )
         }
-        artworkCache.retain(ids)
+        return supported to parsed
+    }
+
+    private fun publishRemote(): Boolean {
+        val generation = BridgeRuntime.mediaPresentationGeneration
+        val rows = NativeMedia.remote(handle)
+        val (supported, parsed) = parseRemoteRows(rows) ?: return false
+        artworkCache.retain(parsed.mapTo(mutableSetOf()) { it.id })
         val status = try {
             actionStatus()
         } catch (_: Exception) {
@@ -1496,4 +1487,30 @@ internal object NativeMedia {
     @JvmStatic external fun takeActionsExcept(handle: Long, excludedPlayerIds: LongArray): LongArray
     @JvmStatic external fun completeAction(handle: Long, requestId: Long, result: Int)
     @JvmStatic external fun actionStatus(handle: Long): Int
+}
+
+// Shared unchanged decoder for received JPEGs and the offline cross-layer fixture.
+internal fun decodeRemoteCover(bytes: ByteArray): Bitmap? {
+    if (bytes.size !in 5..24 * 1024 ||
+        bytes[0] != 0xff.toByte() || bytes[1] != 0xd8.toByte() || bytes[2] != 0xff.toByte() ||
+        bytes[bytes.lastIndex - 1] != 0xff.toByte() || bytes.last() != 0xd9.toByte()
+    ) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth !in 1..192 || bounds.outHeight !in 1..192) return null
+        if (bounds.outMimeType == null) {
+            // Some decoders report valid byte-array bounds without identifying the format.
+            val streamBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(bytes.inputStream(), null, streamBounds)
+            if (streamBounds.outMimeType != "image/jpeg" ||
+                streamBounds.outWidth != bounds.outWidth || streamBounds.outHeight != bounds.outHeight
+            ) return null
+        } else if (bounds.outMimeType != "image/jpeg") return null
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.takeIf {
+            it.width == bounds.outWidth && it.height == bounds.outHeight
+        }
+    } catch (_: RuntimeException) {
+        null
+    }
 }

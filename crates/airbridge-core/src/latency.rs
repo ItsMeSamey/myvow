@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use crate::feedback_wire::{Timing, RECEIPT_BYTES};
 
@@ -214,53 +214,12 @@ impl AudioTag {
     }
 }
 
-/// Local authority of the binding that originally admitted a source mark.
-/// Clock conflict and reconvergence do not replace it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PresentationCommitment(NonZeroU64);
-
-impl PresentationCommitment {
-    fn from_generation(generation: u64) -> Option<Self> {
-        Some(Self(NonZeroU64::new(generation.checked_add(1)?)?))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self(NonZeroU64::new(1).unwrap())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_for_test(self) -> Self {
-        Self(NonZeroU64::new(self.0.get().checked_add(1).unwrap()).unwrap())
-    }
-}
-
-/// Raw source metadata stays present when it cannot support a timing reading.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReceivedAudioTag {
-    pub(crate) frame: usize,
-    pub(crate) timing: CaptureTiming,
-    pub(crate) commitment: Option<PresentationCommitment>,
-}
-
-impl ReceivedAudioTag {
-    pub(crate) fn new(audio: AudioTag, commitment: Option<PresentationCommitment>) -> Self {
-        Self { frame: audio.frame, timing: audio.timing, commitment }
-    }
-
-    pub(crate) fn same_audio(self, other: Self) -> bool {
-        self.frame == other.frame && self.timing == other.timing
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocatedTag {
     pub(crate) cursor: usize,
     pub(crate) timing: CaptureTiming,
     pub(crate) epoch: u64,
     pub(crate) route_epoch: u64,
-    // Sender capture also uses TagSlot; only receive marks carry this authority.
-    pub(crate) commitment: Option<PresentationCommitment>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,7 +293,6 @@ pub(crate) struct TagSlot {
     uncertainty: AtomicU64,
     epoch: AtomicU64,
     route_epoch: AtomicU64,
-    commitment: AtomicU64,
 }
 
 impl TagSlot {
@@ -346,7 +304,6 @@ impl TagSlot {
         self.uncertainty.store(tag.timing.uncertainty_ns, Relaxed);
         self.epoch.store(tag.epoch, Relaxed);
         self.route_epoch.store(tag.route_epoch, Relaxed);
-        self.commitment.store(tag.commitment.map_or(0, |token| token.0.get()), Relaxed);
         self.sequence.fetch_add(1, Release);
     }
 
@@ -363,7 +320,6 @@ impl TagSlot {
             },
             epoch: self.epoch.load(Relaxed),
             route_epoch: self.route_epoch.load(Relaxed),
-            commitment: NonZeroU64::new(self.commitment.load(Relaxed)).map(PresentationCommitment),
         };
         fence(Acquire);
         (self.sequence.load(Relaxed) == sequence).then_some(tag)
@@ -402,18 +358,16 @@ impl PlaybackTags {
         cursor: usize,
         written: usize,
         block_samples: usize,
-        tag: Option<ReceivedAudioTag>,
+        tag: Option<AudioTag>,
         epoch: u64,
         route_epoch: u64,
     ) -> Option<LocatedTag> {
         let tag = tag.filter(|tag| tag.frame < written / crate::CHANNELS)?;
-        let commitment = tag.commitment?;
         let located = LocatedTag {
             cursor: cursor.wrapping_add(tag.frame * crate::CHANNELS),
             timing: tag.timing,
             epoch,
             route_epoch,
-            commitment: Some(commitment),
         };
         (self.store(located) && written == block_samples).then_some(located)
     }
@@ -573,7 +527,6 @@ impl CaptureSlot {
             timing,
             epoch: mark.epoch,
             route_epoch: route,
-            commitment: None,
         });
     }
 
@@ -619,6 +572,7 @@ impl CaptureSlot {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct Exchange {
     local_send: u64,
     local_receive: u64,
@@ -660,6 +614,7 @@ fn drift_allowance(age: u64) -> i128 {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct OffsetHistory {
     // Avoid projecting backward across the start of this continuous chain.
     since: u64,
@@ -729,7 +684,6 @@ impl OffsetHistory {
 
 #[derive(Clone, Copy)]
 struct Presented {
-    commitment: PresentationCommitment,
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<QualifiedStage>,
     route: u64,
@@ -758,7 +712,6 @@ impl Presented {
 
 #[derive(Clone, Copy)]
 struct ObservedPresentation {
-    commitment: PresentationCommitment,
     #[cfg(feature = "receive-burst-diagnostics")]
     stage: Option<(u64, u64, LocatedTag)>,
     route: u64,
@@ -804,7 +757,6 @@ struct ClockBoundary {
 
 #[derive(Default)]
 struct Clock {
-    presentation_generation: u64,
     epoch: u64,
     evidence_epoch: u64,
     latest_probe_send: u64,
@@ -816,6 +768,8 @@ struct Clock {
     playback_route: Option<u64>,
     // Explicit changes to the identity of output presentation evidence on this stream.
     output_scope_revision: u64,
+    applied_output_change: u64,
+    applied_output_moves: u64,
     invalidated_at: Option<u64>,
     // Post-conflict evidence must belong to the new segment on both clocks.
     clock_boundary: Option<ClockBoundary>,
@@ -896,11 +850,6 @@ impl Clock {
     }
 
     fn qualify(&mut self, frame: &mut ObservedPresentation, now: u64) -> Qualification {
-        if PresentationCommitment::from_generation(self.presentation_generation)
-            != Some(frame.commitment)
-        {
-            return Qualification::Rejected;
-        }
         let device = frame.device;
         if self.clock_boundary.as_ref().is_some_and(|cut| {
             device.time_ns.saturating_sub(device.uncertainty_ns) <= cut.local
@@ -964,7 +913,6 @@ impl Clock {
             }
         }
         self.latest = Some(Presented {
-            commitment: frame.commitment,
             #[cfg(feature = "receive-burst-diagnostics")]
             stage: frame
                 .stage
@@ -1043,9 +991,24 @@ impl Clock {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputTimingToken {
+    generation: u64,
+    output_change: u64,
+}
+
+impl OutputTimingToken {
+    #[cfg(feature = "receive-burst-diagnostics")]
+    fn diagnostic_generation(self) -> u64 {
+        // Each stable component advances the existing scalar identity.
+        self.generation.wrapping_add(self.output_change)
+    }
+}
+
 #[derive(Default)]
 struct PresentationHandoff {
     generation: AtomicU64,
+    deferred_output: DeferredOutputChange,
     available: AtomicBool,
     clock_conflict: AtomicBool,
     slots: [Mutex<Option<HeldPresentation>>; PENDING_PRESENTATIONS],
@@ -1053,17 +1016,30 @@ struct PresentationHandoff {
 
 #[derive(Clone, Copy)]
 struct HeldPresentation {
-    generation: u64,
+    token: OutputTimingToken,
     epoch: u64,
     frame: ObservedPresentation,
 }
 
 impl PresentationHandoff {
+    fn token(&self) -> OutputTimingToken {
+        OutputTimingToken {
+            generation: self.generation.load(Acquire),
+            output_change: self.deferred_output.serial.load(Acquire),
+        }
+    }
+
+    fn is_current(&self, token: OutputTimingToken) -> bool {
+        self.generation.load(Acquire) == token.generation
+            && self.deferred_output.serial.load(Acquire) == token.output_change
+            && self.deferred_output.started.load(Acquire) == token.output_change
+    }
+
     fn retire(&self) {
         self.generation.fetch_add(1, AcqRel);
     }
 
-    fn store(&self, held: HeldPresentation, presentation_generation: &AtomicU64) {
+    fn store(&self, held: HeldPresentation) {
         if self.clock_conflict.load(Acquire) {
             return;
         }
@@ -1071,14 +1047,11 @@ impl PresentationHandoff {
             let Ok(mut slot) = slot.try_lock() else {
                 continue;
             };
-            if self.generation.load(Acquire) != held.generation
-                || PresentationCommitment::from_generation(presentation_generation.load(Acquire))
-                    != Some(held.frame.commitment)
-            {
+            if !self.is_current(held.token) {
                 break;
             }
             if slot.is_some_and(|old| {
-                old.generation == held.generation
+                old.token == held.token
                     && old.epoch == held.epoch
                     && old.frame.route == held.frame.route
                     && old.frame.device.time_ns == held.frame.device.time_ns
@@ -1086,7 +1059,7 @@ impl PresentationHandoff {
                 return;
             }
             if slot.is_none_or(|old| {
-                old.generation != held.generation
+                old.token != held.token
                     || held
                         .frame
                         .observed_at
@@ -1100,11 +1073,10 @@ impl PresentationHandoff {
         }
     }
 
-    fn drain(&self, clock: &mut Clock, route: u64, now: u64) {
+    fn drain(&self, clock: &mut Clock, route: u64, now: u64, token: OutputTimingToken) {
         if !self.available.swap(false, AcqRel) {
             return;
         }
-        let generation = self.generation.load(Acquire);
         for slot in &self.slots {
             let Ok(mut slot) = slot.try_lock() else {
                 self.available.store(true, Release);
@@ -1113,10 +1085,14 @@ impl PresentationHandoff {
             let Some(held) = *slot else {
                 continue;
             };
-            if held.generation != generation
+            if !self.is_current(token) {
+                // A newer token may already hold a post-change marker.
+                // Leave it for a reader that has applied its boundary.
+                self.available.store(true, Release);
+                break;
+            }
+            if held.token != token
                 || held.epoch != clock.epoch
-                || PresentationCommitment::from_generation(clock.presentation_generation)
-                    != Some(held.frame.commitment)
                 || clock
                     .playback_route
                     .is_some_and(|current| current != held.frame.route)
@@ -1137,9 +1113,32 @@ impl PresentationHandoff {
 }
 
 #[derive(Default)]
+struct DeferredOutputChange {
+    started: AtomicU64,
+    serial: AtomicU64,
+    cutoff: AtomicU64,
+    moves: AtomicU64,
+}
+
+impl DeferredOutputChange {
+    fn begin(&self) {
+        self.started.fetch_add(1, AcqRel);
+    }
+
+    fn record(&self, cutoff: u64, moved: bool) {
+        self.cutoff.fetch_max(cutoff, Release);
+        if moved {
+            self.moves.fetch_add(1, Release);
+        }
+    }
+
+    fn finish(&self) {
+        self.serial.fetch_add(1, AcqRel);
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Measurement {
-    presentation_generation: AtomicU64,
-    presentation_binding: AtomicU64,
     pub(crate) epoch: AtomicU64,
     pub(crate) peer_support: AtomicBool,
     pub(crate) capture: CaptureSlot,
@@ -1153,34 +1152,6 @@ pub(crate) struct Measurement {
 }
 
 impl Measurement {
-    // Called once at original authenticated admission, even when no mark is
-    // attached. A later tagged duplicate must retain that original scope.
-    pub(crate) fn presentation_admission(&self, binding: u64) -> Option<PresentationCommitment> {
-        self.presentation_admission_with(binding, || {})
-    }
-
-    fn presentation_admission_with(
-        &self,
-        binding: u64,
-        mut between_reads: impl FnMut(),
-    ) -> Option<PresentationCommitment> {
-        let generation = self.presentation_generation.load(Acquire);
-        let token = PresentationCommitment::from_generation(generation)?;
-        between_reads();
-        let observed_binding = self.presentation_binding.load(Acquire);
-        between_reads();
-        (observed_binding == binding
-            && self.presentation_generation.load(Acquire) == generation)
-            .then_some(token)
-    }
-
-    pub(crate) fn presentation_current(&self, token: Option<PresentationCommitment>) -> bool {
-        token.is_some()
-            && token == PresentationCommitment::from_generation(
-                self.presentation_generation.load(Acquire),
-            )
-    }
-
     #[cfg(test)]
     pub(crate) fn rebind(&self) {
         self.bind_feedback_link(0, 0, true);
@@ -1188,29 +1159,24 @@ impl Measurement {
 
     pub(crate) fn bind_feedback_link(&self, binding: u64, cutoff: u64, different_peer: bool) {
         let mut clock = self.clock.lock().unwrap();
-        // Disable admission before replacing the binding/token pair. The token
-        // never repeats, so a stable double-read cannot combine two bindings.
-        self.presentation_generation.store(u64::MAX, Release);
+        let _ = self.reconcile_output(&mut clock);
         self.handoff.retire();
-        // Saturation permanently withholds timing authority; never reuse a token.
-        let presentation_generation = clock.presentation_generation.saturating_add(1);
         if different_peer {
             self.handoff.clock_conflict.store(false, Release);
             self.peer_support.store(false, Release);
             self.last_rendered.store(0, Relaxed);
             *clock = Clock {
-                presentation_generation,
                 epoch: self.epoch.fetch_add(1, AcqRel).wrapping_add(1),
                 evidence_epoch: clock.evidence_epoch.wrapping_add(1),
                 peer_evidence_epoch: clock.peer_evidence_epoch,
                 output_witness: clock.output_witness,
+                applied_output_change: clock.applied_output_change,
+                // A move already declared belongs to the prior peer even
+                // if an overlapping notification still withholds timing.
+                applied_output_moves: self.handoff.deferred_output.moves.load(Acquire),
                 ..Clock::default()
             };
         }
-        clock.presentation_generation = presentation_generation;
-        clock.latest = None;
-        clock.pending.fill(None);
-        clock.output_scope_revision = clock.output_scope_revision.wrapping_add(1);
         clock.feedback_link = binding;
         clock.reauthenticated_at = (!different_peer).then_some(cutoff);
         clock.feedback_route_ready = false;
@@ -1218,12 +1184,13 @@ impl Measurement {
         clock.peer_witness = 0;
         clock.peer_witness_withdrawn = false;
         clock.retire_peer_receipt();
-        self.presentation_binding.store(binding, Release);
-        self.presentation_generation.store(presentation_generation, Release);
     }
 
     pub(crate) fn begin_exchange(&self, epoch: u64, at: u64) -> bool {
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = match self.clock.try_lock() {
+            Err(TryLockError::WouldBlock) => return false,
+            result => result.unwrap(),
+        };
         if clock.epoch != epoch {
             return false;
         }
@@ -1234,7 +1201,10 @@ impl Measurement {
     // One missed reply restores independent clock and liveness probes on the
     // next heartbeat. Cold links also prove support through the normal exchange.
     pub(crate) fn begin_quiet_exchange(&self, epoch: u64, at: u64) -> bool {
-        let mut clock = self.clock.lock().unwrap();
+        let mut clock = match self.clock.try_lock() {
+            Err(TryLockError::WouldBlock) => return false,
+            result => result.unwrap(),
+        };
         if clock.epoch != epoch
             || clock.sent.is_some()
             || !self.peer_support.load(Acquire)
@@ -1344,10 +1314,14 @@ impl Measurement {
                     self.handoff.retire();
                     self.handoff.clock_conflict.store(false, Release);
                 }
-                if let Some(route) = clock.playback_route {
-                    self.handoff.drain(&mut clock, route, local_receive);
+                if let Some(token) = self.reconcile_output(&mut clock) {
+                    if let Some(route) = clock.playback_route {
+                        self.handoff.drain(&mut clock, route, local_receive, token);
+                    }
+                    if self.handoff.is_current(token) {
+                        clock.qualify_pending(local_receive);
+                    }
                 }
-                clock.qualify_pending(local_receive);
             }
         }
     }
@@ -1376,21 +1350,16 @@ impl Measurement {
         now: u64,
         #[cfg(feature = "receive-burst-diagnostics")] consent_generation: Option<u64>,
     ) -> Option<LatencyBounds> {
-        let commitment = tag.commitment?;
-        if !self.presentation_current(Some(commitment)) {
-            return None;
-        }
         if now
             .checked_sub(device.time_ns)
             .is_none_or(|age| age >= MAX_ANCHOR_AGE_NS)
         {
             return None;
         }
-        let generation = self.handoff.generation.load(Acquire);
+        let token = self.handoff.token();
         let frame = ObservedPresentation {
-            commitment,
             #[cfg(feature = "receive-burst-diagnostics")]
-            stage: consent_generation.map(|grant| (grant, generation, tag)),
+            stage: consent_generation.map(|grant| (grant, token.diagnostic_generation(), tag)),
             route: tag.route_epoch,
             source: tag.timing,
             device,
@@ -1399,42 +1368,42 @@ impl Measurement {
         };
         let Ok(mut clock) = self.clock.try_lock() else {
             let error = i128::from(tag.timing.uncertainty_ns) + i128::from(device.uncertainty_ns);
-            if self.epoch.load(Acquire) != tag.epoch || 2 * error > MAX_INTERVAL_NS
-                || !self.presentation_current(Some(commitment))
-            {
+            if self.epoch.load(Acquire) != tag.epoch || 2 * error > MAX_INTERVAL_NS {
                 return None;
             }
             self.handoff.store(HeldPresentation {
-                generation,
+                token,
                 epoch: tag.epoch,
                 frame,
-            }, &self.presentation_generation);
+            });
             return None;
         };
-        if self.handoff.clock_conflict.load(Relaxed)
+        if !self.apply_deferred_output_change(&mut clock, token)
+            || self.handoff.clock_conflict.load(Relaxed)
             || clock.epoch != tag.epoch
-            || PresentationCommitment::from_generation(clock.presentation_generation)
-                != Some(commitment)
             || clock
                 .playback_route
                 .is_some_and(|route| route != tag.route_epoch)
-            || self.handoff.generation.load(Acquire) != generation
+            || !self.handoff.is_current(token)
         {
             return None;
         }
-        clock.submit(frame, now)
+        let bounds = clock.submit(frame, now);
+        bounds.filter(|_| self.handoff.is_current(token))
     }
 
     #[cfg(feature = "receive-burst-diagnostics")]
-    pub(crate) fn output_timing_generation(&self) -> u64 {
-        self.handoff.generation.load(Acquire)
+    pub(crate) fn output_timing_generation(&self) -> Option<u64> {
+        let token = self.handoff.token();
+        self.handoff.is_current(token).then(|| token.diagnostic_generation())
     }
 
     #[cfg(feature = "receive-burst-diagnostics")]
     pub(crate) fn stage_scope_if_available(&self) -> Option<(u64, u64)> {
-        let clock = self.clock.try_lock().ok()?;
-        (!self.handoff.clock_conflict.load(Acquire))
-            .then(|| (clock.evidence_epoch, self.output_timing_generation()))
+        let mut clock = self.clock.try_lock().ok()?;
+        let token = self.reconcile_output(&mut clock)?;
+        (!self.handoff.clock_conflict.load(Acquire) && self.handoff.is_current(token))
+            .then_some((clock.evidence_epoch, token.diagnostic_generation()))
     }
 
     #[cfg(feature = "receive-burst-diagnostics")]
@@ -1444,16 +1413,17 @@ impl Measurement {
         route: u64,
         now: u64,
     ) -> Option<QualifiedStage> {
-        let clock = self.clock.try_lock().ok()?;
+        let mut clock = self.clock.try_lock().ok()?;
+        let output = self.reconcile_output(&mut clock)?;
         let stage = clock.latest?.stage?;
         (stage.generation == generation
-            && self.presentation_current(stage.tag.commitment)
             && stage.evidence_epoch == clock.evidence_epoch
-            && stage.handoff_generation == self.output_timing_generation()
+            && stage.handoff_generation == output.diagnostic_generation()
             && !self.handoff.clock_conflict.load(Acquire)
             && stage.tag.epoch == clock.epoch
             && stage.tag.route_epoch == route
-            && now.checked_sub(stage.device.time_ns)? < MAX_ANCHOR_AGE_NS)
+            && now.checked_sub(stage.device.time_ns)? < MAX_ANCHOR_AGE_NS
+            && self.handoff.is_current(output))
             .then_some(stage)
     }
 
@@ -1465,6 +1435,7 @@ impl Measurement {
         timing_origin: u64,
     ) -> LatencySnapshot {
         let mut clock = self.clock.lock().unwrap();
+        let token = self.reconcile_output(&mut clock);
         let route = route_epoch();
         let mut scope = LatencyScope {
             session,
@@ -1473,13 +1444,13 @@ impl Measurement {
             // Either kind of output change advances the public identity.
             route: route.wrapping_add(clock.output_scope_revision),
         };
+        let Some(token) = token else {
+            return LatencySnapshot { scope, observation: None };
+        };
         let now = now();
-        self.handoff.drain(&mut clock, route, now);
+        self.handoff.drain(&mut clock, route, now, token);
         let observation = clock.latest.and_then(|frame| {
-            if PresentationCommitment::from_generation(clock.presentation_generation)
-                != Some(frame.commitment)
-                || frame.route != route || now.checked_sub(frame.local_time)? >= MAX_ANCHOR_AGE_NS
-            {
+            if frame.route != route || now.checked_sub(frame.local_time)? >= MAX_ANCHOR_AGE_NS {
                 return None;
             }
             let origin = timing_origin.checked_add(frame.local_time)?;
@@ -1498,11 +1469,18 @@ impl Measurement {
                 },
             })
         });
+        if !self.handoff.is_current(token) {
+            let _ = self.reconcile_output(&mut clock);
+            scope.epoch = clock.evidence_epoch;
+            scope.route = route.wrapping_add(clock.output_scope_revision);
+            return LatencySnapshot { scope, observation: None };
+        }
         LatencySnapshot { scope, observation }
     }
 
     pub(crate) fn reset_playback_route(&self, route: u64) {
         let mut clock = self.clock.lock().unwrap();
+        let _ = self.reconcile_output(&mut clock);
         self.handoff.retire();
         clock.playback_route = Some(route);
         clock.feedback_route_ready = true;
@@ -1517,21 +1495,72 @@ impl Measurement {
 
     pub(crate) fn invalidate_at(&self, session_now: impl FnOnce() -> u64) {
         let mut clock = self.clock.lock().unwrap();
-        self.withdraw_output(&mut clock, session_now);
+        let _ = self.reconcile_output(&mut clock);
+        self.handoff.retire();
+        Self::withdraw_output(&mut clock, session_now());
     }
 
     pub(crate) fn output_moved_at(&self, session_now: impl FnOnce() -> u64) {
         let mut clock = self.clock.lock().unwrap();
+        let _ = self.reconcile_output(&mut clock);
         clock.output_scope_revision = clock.output_scope_revision.wrapping_add(1);
-        self.withdraw_output(&mut clock, session_now);
+        self.handoff.retire();
+        Self::withdraw_output(&mut clock, session_now());
     }
 
-    fn withdraw_output(&self, clock: &mut Clock, session_now: impl FnOnce() -> u64) {
-        self.handoff.retire();
+    /// Publish a local output withdrawal without waiting on the clock.
+    pub(crate) fn defer_output_change(&self, cutoff: u64, moved: bool) {
+        let pending = &self.handoff.deferred_output;
+        pending.begin();
+        pending.record(cutoff, moved);
+        pending.finish();
+    }
+
+    pub(crate) fn output_change_serial(&self) -> u64 {
+        self.handoff.deferred_output.started.load(Acquire)
+    }
+
+    fn apply_deferred_output_change(&self, clock: &mut Clock, token: OutputTimingToken) -> bool {
+        self.apply_output_change_with(clock, token, || {})
+    }
+
+    fn apply_output_change_with(
+        &self,
+        clock: &mut Clock,
+        token: OutputTimingToken,
+        before_payload: impl FnOnce(),
+    ) -> bool {
+        if !self.handoff.is_current(token) {
+            return false;
+        }
+        if clock.applied_output_change == token.output_change {
+            return true;
+        }
+        before_payload();
+        let pending = &self.handoff.deferred_output;
+        let moves = pending.moves.load(Acquire);
+        let cutoff = pending.cutoff.load(Acquire);
+        // A read of a newer payload synchronizes with that publisher's begin.
+        // Recheck after both reads so a partial batch cannot affect this Clock.
+        if !self.handoff.is_current(token) {
+            return false;
+        }
+        clock.output_scope_revision = clock.output_scope_revision
+            .wrapping_add(moves.wrapping_sub(clock.applied_output_moves));
+        clock.applied_output_change = token.output_change;
+        clock.applied_output_moves = moves;
+        Self::withdraw_output(clock, cutoff);
+        true
+    }
+
+    fn reconcile_output(&self, clock: &mut Clock) -> Option<OutputTimingToken> {
+        let token = self.handoff.token();
+        self.apply_deferred_output_change(clock, token).then_some(token)
+    }
+
+    fn withdraw_output(clock: &mut Clock, cutoff: u64) {
         clock.output_witness_live = false;
-        // Sample in the same session-relative domain as device.time_ns while
-        // retiring the route's observations, including a busy handoff slot.
-        clock.invalidated_at = Some(session_now());
+        clock.invalidated_at = Some(clock.invalidated_at.map_or(cutoff, |old| old.max(cutoff)));
         clock.latest = None;
         // A duplicate callback for a withdrawn event cannot re-admit it.
         if let Some(last) = clock
@@ -1553,9 +1582,11 @@ impl Measurement {
         binding: u64,
         route: u64,
         now: impl FnOnce() -> u64,
-    ) -> (Timing, u64) {
+    ) -> (Timing, OutputTimingToken) {
         let mut clock = self.clock.lock().unwrap();
-        let token = self.handoff.generation.load(Acquire);
+        let Some(token) = self.reconcile_output(&mut clock) else {
+            return (Timing::Unavailable, self.handoff.token());
+        };
         if clock.feedback_link != binding
             || !clock.feedback_route_ready
             || clock.playback_route != Some(route)
@@ -1563,7 +1594,7 @@ impl Measurement {
             return (Timing::Unavailable, token);
         }
         let now = now();
-        self.handoff.drain(&mut clock, route, now);
+        self.handoff.drain(&mut clock, route, now, token);
         let generation = clock.output_witness;
         let timing = if generation == 0 {
             Timing::Unavailable
@@ -1571,25 +1602,29 @@ impl Measurement {
             Timing::Withdraw(generation)
         } else {
             clock.latest
-                .filter(|p| PresentationCommitment::from_generation(clock.presentation_generation)
-                    == Some(p.commitment))
                 .filter(|p| p.output_witness == Some(generation))
                 .and_then(|p| p.receipt(route, now))
                 .map_or(Timing::Keep(generation), |receipt| Timing::Sample(generation, receipt))
         };
+        if !self.feedback_token_is_current(token) {
+            return (Timing::Unavailable, token);
+        }
         (timing, token)
     }
 
-    pub(crate) fn feedback_token_is_current(&self, token: u64) -> bool {
-        self.handoff.generation.load(Acquire) == token
+    pub(crate) fn feedback_token_is_current(&self, token: OutputTimingToken) -> bool {
+        self.handoff.is_current(token)
     }
 
     #[cfg(test)]
     fn receipt(&self, route: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
         let mut clock = self.clock.lock().unwrap();
-        self.handoff.drain(&mut clock, route, now);
-        clock.latest.filter(|p| PresentationCommitment::from_generation(clock.presentation_generation)
-            == Some(p.commitment))?.receipt(route, now)
+        let token = self.reconcile_output(&mut clock)?;
+        self.handoff.drain(&mut clock, route, now, token);
+        if !self.handoff.is_current(token) {
+            return None;
+        }
+        clock.latest?.receipt(route, now)
     }
 
     pub(crate) fn record_feedback_timing(&self, binding: u64, timing: Timing, now: u64) {
@@ -1795,7 +1830,6 @@ mod tests {
 
     fn playback_tag(cursor: usize) -> LocatedTag {
         LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor,
             timing: CaptureTiming {
                 time_ns: 100 * MS,
@@ -1809,10 +1843,10 @@ mod tests {
     #[test]
     fn enqueue_receipt_requires_a_full_block_and_an_accepted_playback_marker() {
         let tags = PlaybackTags::default();
-        let tag = Some(ReceivedAudioTag::new(AudioTag {
+        let tag = Some(AudioTag {
             frame: 1,
             timing: source(),
-        }, Some(PresentationCommitment::for_test())));
+        });
         let start = usize::MAX - 1;
         let located = tags.store_decoded(start, 4, 4, tag, 7, 12).unwrap();
         assert_eq!(
@@ -1985,7 +2019,6 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 84,
             epoch: 0,
             route_epoch: 4,
@@ -2053,7 +2086,6 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2101,7 +2133,6 @@ mod tests {
         let observe = |at| {
             clock.present(
                 LocatedTag {
-                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     epoch: 0,
                     route_epoch: route,
@@ -2156,7 +2187,6 @@ mod tests {
         clock.reset_playback_route(4);
         trip(&clock, [1100, 1103, 1104, 1107]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             route_epoch: 4,
             epoch: 0,
@@ -2231,7 +2261,6 @@ mod tests {
             clock.reset_playback_route(4);
             trip(&clock, [1100, 1103, 1104, 1107]);
             let tag = LocatedTag {
-                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 epoch: 0,
                 route_epoch: 4,
@@ -2286,7 +2315,6 @@ mod tests {
             };
             let submit = |capture, radius, device_time, now| {
                 let tag = LocatedTag {
-                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     epoch: 0,
                     route_epoch: 4,
@@ -2356,7 +2384,6 @@ mod tests {
         trip(&m, [1120, 1120, 1121, 1123]);
         let observe = |at| {
             let tag = LocatedTag {
-                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 epoch: 0,
                 route_epoch: 4,
@@ -2382,7 +2409,6 @@ mod tests {
 
     fn clock_frame(m: &Measurement, capture: u64, at: u64) -> Option<LatencyBounds> {
         let tag = LocatedTag {
-            commitment: PresentationCommitment::from_generation(m.presentation_generation.load(Acquire)),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2399,6 +2425,245 @@ mod tests {
         m.present(tag, device, (at + 2) * MS)
     }
 
+    fn output_change_fixture() -> Measurement {
+        let m = Measurement::default();
+        m.bind_feedback_link(1, 0, false);
+        m.reset_playback_route(4);
+        trip(&m, [1100, 1103, 1104, 1107]);
+        let tag = LocatedTag {
+            cursor: 0,
+            epoch: 0,
+            route_epoch: 4,
+            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
+        };
+        let device = DeviceFrameTime {
+            frame_offset: 0,
+            time_ns: 1170 * MS,
+            uncertainty_ns: 2 * MS,
+        };
+        assert!(m.present_for_diagnostic(
+            tag, device, 1172 * MS,
+            #[cfg(feature = "receive-burst-diagnostics")]
+            Some(9),
+        ).is_some());
+        m
+    }
+
+    #[test]
+    fn output_withdrawal_does_not_wait_to_submit_ready_pcm() {
+        let m = output_change_fixture();
+        let (Timing::Sample(old_witness, _), old_token) =
+            m.feedback_timing(1, 4, || 1172 * MS)
+        else { panic!("fixture did not prepare a report"); };
+        let handoff_before = m.handoff.token();
+        let stereo_frame = [321i16, -123i16];
+        std::thread::scope(|scope| {
+            let held = m.clock.lock().unwrap();
+            let (submitted, ready) = std::sync::mpsc::sync_channel(1);
+            let measurement = &m;
+            scope.spawn(move || {
+                measurement.defer_output_change(1180 * MS, false);
+                // Synthetic backend records the ready write after the real
+                // withdrawal entry point used by the Pulse worker.
+                submitted.send(stereo_frame).unwrap();
+            });
+            let written = ready.recv_timeout(std::time::Duration::from_secs(2));
+            let token_current_at_submit = m.feedback_token_is_current(old_token);
+            drop(held);
+            assert_eq!(written.unwrap(), stereo_frame);
+            assert!(!token_current_at_submit);
+        });
+        let after = m.handoff.token();
+        assert_eq!(after.output_change, handoff_before.output_change + 1);
+        assert_eq!(after.generation, handoff_before.generation);
+        assert!(m.latest(4, 1181 * MS).is_none());
+        assert_eq!(
+            m.feedback_timing(1, 4, || 1181 * MS).0,
+            Timing::Withdraw(old_witness)
+        );
+        assert!(m.handoff.is_current(after));
+        assert!(clock_frame(&m, 1100, 1179).is_none());
+        assert!(clock_frame(&m, 1100, 1181).is_none(), "device interval straddles the cut");
+    }
+
+    #[test]
+    fn overlapping_output_changes_fence_feedback_and_stage_before_coalesced_apply() {
+        let m = output_change_fixture();
+        let (Timing::Sample(witness, _), old) = m.feedback_timing(1, 4, || 1172 * MS)
+        else { panic!("fixture did not prepare a sample"); };
+        #[cfg(feature = "receive-burst-diagnostics")]
+        let old_stage = {
+            assert!(m.qualified_stage(9, 4, 1172 * MS).is_some());
+            m.stage_scope_if_available().unwrap()
+        };
+
+        let pending = &m.handoff.deferred_output;
+        // A starts, then B publishes and finishes before A. Both withdrawals
+        // are live, but Clock cannot apply a partially published batch.
+        pending.begin();
+        pending.begin();
+        pending.record(1200 * MS, true);
+        pending.finish();
+        assert!(!m.feedback_token_is_current(old));
+        assert_eq!(m.feedback_timing(1, 4, || 1201 * MS).0, Timing::Unavailable);
+        let unavailable = m.presentation_snapshot(|| 4, || 1201 * MS, 7, 0);
+        assert!(unavailable.observation.is_none());
+        assert_eq!(unavailable.scope.route, 4);
+        #[cfg(feature = "receive-burst-diagnostics")]
+        {
+            assert!(m.stage_scope_if_available().is_none());
+            assert!(m.output_timing_generation().is_none());
+            assert!(m.qualified_stage(9, 4, 1201 * MS).is_none());
+        }
+        {
+            let clock = m.clock.lock().unwrap();
+            assert_eq!(clock.applied_output_change, 0);
+            assert_eq!(clock.invalidated_at, None);
+            assert_eq!(clock.latest.unwrap().local_time, 1170 * MS);
+        }
+
+        pending.record(1180 * MS, true);
+        pending.finish();
+        let closed = m.presentation_snapshot(|| 4, || 1202 * MS, 7, 0);
+        assert_eq!(closed.scope.route, 6);
+        assert!(closed.observation.is_none());
+        assert_eq!(m.clock.lock().unwrap().invalidated_at, Some(1200 * MS));
+        assert_eq!(m.feedback_timing(1, 4, || 1202 * MS).0, Timing::Withdraw(witness));
+        #[cfg(feature = "receive-burst-diagnostics")]
+        {
+            let successor = old_stage.1 + 2;
+            assert_eq!(m.stage_scope_if_available(), Some((old_stage.0, successor)));
+            assert_eq!(m.output_timing_generation(), Some(successor));
+            assert!(m.qualified_stage(9, 4, 1202 * MS).is_none());
+        }
+        assert!(clock_frame(&m, 1100, 1190).is_none());
+        assert!(clock_frame(&m, 1100, 1210).is_some());
+        assert_eq!(m.presentation_snapshot(|| 4, || 1212 * MS, 7, 0).scope, closed.scope);
+        assert_eq!(m.handoff.generation.load(Acquire), old.generation);
+    }
+
+    #[test]
+    fn output_reconcile_rechecks_after_concurrent_payload_write() {
+        let m = output_change_fixture();
+        m.defer_output_change(1180 * MS, true);
+        let mut clock = m.clock.lock().unwrap();
+        let token = m.handoff.token();
+        let pending = &m.handoff.deferred_output;
+        assert!(!m.apply_output_change_with(&mut clock, token, || {
+            pending.begin();
+            pending.record(1200 * MS, true);
+        }));
+        assert_eq!(clock.applied_output_change, 0);
+        assert_eq!(clock.output_scope_revision, 0);
+        assert_eq!(clock.invalidated_at, None);
+        assert_eq!(clock.latest.unwrap().local_time, 1170 * MS);
+        pending.finish();
+        assert!(m.reconcile_output(&mut clock).is_some());
+        assert_eq!(clock.applied_output_change, 2);
+        assert_eq!(clock.output_scope_revision, 2);
+        assert_eq!(clock.invalidated_at, Some(1200 * MS));
+    }
+
+    #[test]
+    fn output_withdrawal_during_feedback_offer_cannot_advertise_the_old_sample() {
+        let m = output_change_fixture();
+        let (timing, token) = m.feedback_timing(1, 4, || {
+            m.defer_output_change(1180 * MS, false);
+            1180 * MS
+        });
+        assert_eq!(timing, Timing::Unavailable);
+        assert!(!m.feedback_token_is_current(token));
+        assert!(m.latest(4, 1181 * MS).is_none());
+    }
+
+    #[test]
+    fn stale_output_drain_leaves_new_generation_marker_for_its_cutoff() {
+        let m = output_change_fixture();
+        let mut held = m.clock.lock().unwrap();
+        let prior = m.reconcile_output(&mut held).unwrap();
+        assert!(clock_frame(&m, 1100, 1178).is_none());
+        m.defer_output_change(1180 * MS, true);
+        m.defer_output_change(1180 * MS, true);
+        assert!(clock_frame(&m, 1100, 1190).is_none());
+        m.handoff.drain(&mut held, 4, 1200 * MS, prior);
+        assert_eq!(held.latest.unwrap().local_time, 1170 * MS);
+        assert!(m.handoff.available.load(Acquire));
+        assert!(m.handoff.slots.iter().any(|slot| slot.lock().unwrap()
+            .is_some_and(|held| held.frame.device.time_ns == 1190 * MS)));
+        drop(held);
+
+        // Application time is deliberately later than this valid event.
+        let snapshot = m.presentation_snapshot(|| 4, || 1200 * MS, 7, 0);
+        assert_eq!(snapshot.scope.route, 6);
+        let reading = snapshot.observation.unwrap();
+        assert_eq!(reading.event.id, 1190 * MS);
+        assert_eq!(reading.reading.expires_at_ns, 1190 * MS + MAX_ANCHOR_AGE_NS);
+        assert!(clock_frame(&m, 1100, 1181).is_none());
+        let (Timing::Sample(_, receipt), _) = m.feedback_timing(1, 4, || 1201 * MS)
+        else { panic!("new generation marker was lost"); };
+        assert_eq!(u64::from_le_bytes(receipt[..8].try_into().unwrap()), 1190 * MS);
+    }
+
+    #[test]
+    fn completed_output_move_cannot_follow_a_plain_overlapping_change_to_new_peer() {
+        let m = output_change_fixture();
+        m.defer_output_change(1180 * MS, true);
+        let pending = &m.handoff.deferred_output;
+        pending.begin();
+        m.bind_feedback_link(2, 1190 * MS, true);
+        m.reset_playback_route(5);
+        assert!(m.presentation_snapshot(|| 5, || 1190 * MS, 7, 0).observation.is_none());
+        {
+            let clock = m.clock.lock().unwrap();
+            assert_eq!(clock.applied_output_change, 0);
+            assert_eq!(clock.applied_output_moves, 1);
+            assert_eq!(clock.invalidated_at, None);
+        }
+        pending.record(1200 * MS, false);
+        pending.finish();
+        let snapshot = m.presentation_snapshot(|| 5, || 1201 * MS, 7, 0);
+        assert_eq!(snapshot.scope.route, 5);
+        assert!(snapshot.observation.is_none());
+        assert_eq!(m.clock.lock().unwrap().invalidated_at, Some(1200 * MS));
+
+        m.defer_output_change(1210 * MS, true);
+        let moved = m.presentation_snapshot(|| 5, || 1211 * MS, 7, 0);
+        assert_eq!(moved.scope.route, 6);
+        assert_eq!(m.presentation_snapshot(|| 5, || 1212 * MS, 7, 0).scope, moved.scope);
+    }
+
+    #[test]
+    fn equal_time_output_change_after_route_reset_is_new_and_old_moves_do_not_replay() {
+        let m = output_change_fixture();
+        let cutoff = 1180 * MS;
+        m.defer_output_change(cutoff, true);
+        m.reset_playback_route(5);
+        assert_eq!(m.clock.lock().unwrap().invalidated_at, None);
+        assert!(m.present(
+            LocatedTag {
+                cursor: 0, epoch: 0, route_epoch: 5,
+                timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
+            },
+            DeviceFrameTime { frame_offset: 0, time_ns: cutoff, uncertainty_ns: 2 * MS },
+            1182 * MS,
+        ).is_some(), "existing structural reset permits the same hardware stamp");
+        m.defer_output_change(cutoff, true);
+        let snapshot = m.presentation_snapshot(|| 5, || 1182 * MS, 7, 0);
+        assert_eq!(snapshot.scope.route, 7);
+        assert!(snapshot.observation.is_none());
+        assert_eq!(m.clock.lock().unwrap().invalidated_at, Some(cutoff));
+
+        // A different peer reconstructs Clock. The cumulative request is
+        // already accounted for and cannot reapply to the new evidence scope.
+        m.defer_output_change(cutoff, true);
+        m.bind_feedback_link(2, cutoff, true);
+        m.reset_playback_route(6);
+        let rebind = m.presentation_snapshot(|| 6, || 1183 * MS, 7, 0);
+        assert_eq!(rebind.scope.route, 6);
+        assert!(rebind.observation.is_none());
+        assert_eq!(m.clock.lock().unwrap().invalidated_at, None);
+    }
+
     #[test]
     fn scoped_feedback_fences_historical_clock_evidence_and_reopens_with_a_new_witness() {
         let m = Measurement::default();
@@ -2411,7 +2676,6 @@ mod tests {
         };
         probe([1_000_000, 1_039_000, 1_040_000, 1_041_000]);
         let tag = LocatedTag {
-            commitment: m.presentation_admission(1),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2484,7 +2748,6 @@ mod tests {
     #[test]
     fn retained_local_history_keeps_its_pre_break_scope_until_original_expiry() {
         let m = Measurement::default();
-        let commitment = m.presentation_admission(0);
         m.reset_playback_route(4);
         trip(&m, [1000, 1001, 1002, 1003]);
         assert!(clock_frame(&m, 1000, 1050).is_some());
@@ -2494,151 +2757,12 @@ mod tests {
 
         trip(&m, [1100, 1101, 1102, 1103]);
         trip(&m, [1200, 1301, 1302, 1203]);
-        assert_eq!(m.presentation_admission(0), commitment);
         assert_eq!(snap(1210), original);
         assert_eq!(snap(2549), original);
         let expired = snap(2550);
         assert_eq!(expired.observation, None);
         assert_eq!(expired.scope.route, original.scope.route);
         assert_ne!(expired.scope.epoch, original.scope.epoch);
-    }
-
-    #[test]
-    fn binding_commitment_rejects_delayed_marks_with_unchanged_epoch_and_route() {
-        let m = Measurement::default();
-        m.bind_feedback_link(1, 0, false);
-        m.reset_playback_route(4);
-        trip(&m, [1000, 1001, 1002, 1003]);
-        let old = LocatedTag {
-            commitment: m.presentation_admission(1),
-            cursor: 0, epoch: 0, route_epoch: 4,
-            timing: CaptureTiming { time_ns: 1000 * MS, uncertainty_ns: MS },
-        };
-        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1050 * MS, uncertainty_ns: MS };
-        assert!(m.present(old, device, 1051 * MS).is_some());
-        let previous = m.presentation_snapshot(|| 4, || 1051 * MS, 0, 0);
-        m.bind_feedback_link(2, 1080 * MS, false);
-        assert_eq!(m.epoch.load(Acquire), 0);
-        assert_eq!(m.clock.lock().unwrap().playback_route, Some(4));
-        assert_eq!(m.presentation_admission(1), None);
-        assert!(!m.presentation_current(old.commitment));
-        assert_ne!(previous.scope, m.presentation_snapshot(|| 4, || 1081 * MS, 0, 0).scope);
-        let later = DeviceFrameTime { time_ns: 1170 * MS, ..device };
-        assert!(m.present(old, later, 1171 * MS).is_none());
-        assert!(m.latest(4, 1171 * MS).is_none());
-        let current = LocatedTag {
-            commitment: m.presentation_admission(2),
-            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
-            ..old
-        };
-        let bounds = m.present(current, later, 1171 * MS).unwrap();
-        assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(70 * MS)));
-    }
-
-    #[test]
-    fn binding_commitment_fences_contended_reports_before_and_after_rebind() {
-        let m = Measurement::default();
-        m.bind_feedback_link(1, 0, false);
-        m.reset_playback_route(4);
-        trip(&m, [1100, 1101, 1102, 1103]);
-        let old = LocatedTag {
-            commitment: m.presentation_admission(1),
-            cursor: 0, epoch: 0, route_epoch: 4,
-            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
-        };
-        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1170 * MS, uncertainty_ns: MS };
-        let busy = m.clock.lock().unwrap();
-        assert!(m.present(old, device, 1171 * MS).is_none());
-        assert!(m.handoff.available.load(Acquire));
-        drop(busy);
-        m.bind_feedback_link(2, 1172 * MS, false);
-        assert!(m.latest(4, 1173 * MS).is_none());
-        assert!(!m.handoff.available.load(Acquire));
-        let busy = m.clock.lock().unwrap();
-        assert!(m.present(old, device, 1174 * MS).is_none());
-        assert!(!m.handoff.available.load(Acquire));
-        drop(busy);
-        assert!(m.latest(4, 1174 * MS).is_none());
-    }
-
-    #[test]
-    fn binding_commitment_rejects_old_pending_calibration_without_retiring_clock() {
-        let m = Measurement::default();
-        m.bind_feedback_link(1, 0, false);
-        m.reset_playback_route(4);
-        trip(&m, [1000, 1045, 1046, 1091]);
-        let old = LocatedTag {
-            commitment: m.presentation_admission(1),
-            cursor: 0, epoch: 0, route_epoch: 4,
-            timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: 8 * MS },
-        };
-        let device = DeviceFrameTime { frame_offset: 0, time_ns: 1170 * MS, uncertainty_ns: 2 * MS };
-        assert!(m.present(old, device, 1171 * MS).is_none());
-        let pending = m.clock.lock().unwrap().pending[0].unwrap();
-        m.bind_feedback_link(2, 1172 * MS, false);
-        {
-            let mut clock = m.clock.lock().unwrap();
-            assert!(clock.pending.iter().all(Option::is_none));
-            // The final qualification guard also refuses a deferred old record.
-            clock.pending[0] = Some(pending);
-        }
-        trip(&m, [1180, 1183, 1184, 1187]);
-        assert!(m.clock.lock().unwrap().pending.iter().all(Option::is_none));
-        assert!(m.latest(4, 1200 * MS).is_none());
-        assert!(clock_frame(&m, 1200, 1270).is_some());
-    }
-
-    #[test]
-    fn binding_admission_is_disabled_during_publication_and_never_wraps() {
-        let m = Measurement::default();
-        let initial = m.presentation_admission(0).unwrap();
-        m.presentation_generation.store(u64::MAX, Release);
-        m.presentation_binding.store(1, Release);
-        assert_eq!(m.presentation_admission(0), None);
-        assert_eq!(m.presentation_admission(1), None);
-        assert!(!m.presentation_current(Some(initial)));
-        m.presentation_generation.store(1, Release);
-        assert_eq!(m.presentation_admission(0), None);
-        assert_eq!(m.presentation_admission(1), Some(initial.next_for_test()));
-
-        {
-            let mut clock = m.clock.lock().unwrap();
-            clock.presentation_generation = u64::MAX - 1;
-        }
-        m.presentation_generation.store(u64::MAX - 1, Release);
-        let last = m.presentation_admission(1).unwrap();
-        m.bind_feedback_link(2, 0, false);
-        assert_eq!(m.presentation_admission(2), None);
-        assert!(!m.presentation_current(Some(last)));
-        m.bind_feedback_link(3, 0, false);
-        assert_eq!(m.presentation_admission(3), None);
-        assert_eq!(m.presentation_generation.load(Acquire), u64::MAX);
-    }
-
-    #[test]
-    fn binding_cutover_between_admission_reads_only_withholds_timing() {
-        for cutover_read in [0, 1] {
-            let m = Measurement::default();
-            m.bind_feedback_link(1, 0, false);
-            let original = m.presentation_admission(1).unwrap();
-            let raw = AudioTag { frame: 3, timing: source() };
-            let mut read = 0;
-            let token = m.presentation_admission_with(1, || {
-                if read == cutover_read {
-                    // Even a renewed binding with the same external identifier
-                    // cannot combine the old token with successor admission.
-                    m.bind_feedback_link(1, 1000 * MS, false);
-                }
-                read += 1;
-            });
-            assert_eq!(token, None);
-            let received = ReceivedAudioTag::new(raw, token);
-            assert_eq!((received.frame, received.timing), (raw.frame, raw.timing));
-            assert_eq!(received.commitment, None);
-            let current = m.presentation_admission(1).unwrap();
-            assert_ne!(current, original);
-            assert!(m.presentation_current(Some(current)));
-        }
     }
 
     #[test]
@@ -2743,7 +2867,6 @@ mod tests {
         trip(&m, [1000, 1089, 1090, 1060]); // actual old offset +70 ms
         trip(&m, [1200, 1250, 1251, 1262]); // new actual offset 0, overlaps old bounds
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             epoch: 0,
             route_epoch: 4,
@@ -2811,7 +2934,6 @@ mod tests {
         trip(&clock, [1000, 1181, 1182, 1003]);
         let old = scopes(1003 * MS).0.scope.epoch;
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: CaptureTiming {
                 time_ns: 2300 * MS,
@@ -2846,7 +2968,6 @@ mod tests {
         let receiver = Measurement::default();
         trip(&receiver, [1_000, 1_051, 1_052, 1_015]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3091,7 +3212,6 @@ mod tests {
         let clock = Measurement::default();
         trip(&clock, [1_000, 1_051, 1_052, 1_015]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3228,7 +3348,6 @@ mod tests {
         let bounds = receiver
             .present(
                 LocatedTag {
-                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming {
                         time_ns: capture_time,
@@ -3304,7 +3423,6 @@ mod tests {
         let clock = Measurement::default();
         trip(&clock, [1_000, 1_045, 1_046, 1_091]);
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: CaptureTiming {
                 time_ns: 1_100 * MS,
@@ -3340,7 +3458,6 @@ mod tests {
     fn replacing_output_retires_pending_frames_and_accepts_an_equal_new_stamp() {
         let clock = Measurement::default();
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3398,7 +3515,6 @@ mod tests {
     fn pending_frames_are_bounded_and_a_withdrawn_frame_cannot_reenter() {
         let clock = Measurement::default();
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3438,7 +3554,6 @@ mod tests {
     fn asymmetric_stamps_bound_known_delay_and_expire() {
         let clock = Measurement::default();
         let tag = LocatedTag {
-            commitment: Some(PresentationCommitment::for_test()),
             cursor: 0,
             timing: source(),
             epoch: 0,
@@ -3504,7 +3619,6 @@ mod tests {
                 let presented = received + 5 * MS;
                 let captured = presented - 80 * MS;
                 let tag = LocatedTag {
-                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming {
                         time_ns: remote(captured),
@@ -3569,6 +3683,88 @@ mod tests {
             clock.rebind();
             assert!(offset_at(30_076).is_none());
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ClockProbeState {
+        epoch: u64,
+        sent: Option<u64>,
+        latest_probe_send: u64,
+        cursor: usize,
+        exchanges: [Option<OffsetHistory>; EXCHANGES],
+        peer_support: bool,
+    }
+
+    impl ClockProbeState {
+        fn sample(measurement: &Measurement, clock: &Clock) -> Self {
+            Self {
+                epoch: clock.epoch,
+                sent: clock.sent,
+                latest_probe_send: clock.latest_probe_send,
+                cursor: clock.cursor,
+                exchanges: clock.exchanges,
+                peer_support: measurement.peer_support.load(Acquire),
+            }
+        }
+    }
+
+    fn assert_reservation_skips_held_clock(
+        measurement: &Measurement,
+        reserve: impl FnOnce(&Measurement) -> bool + Send,
+    ) {
+        std::thread::scope(|scope| {
+            let held = measurement.clock.lock().unwrap();
+            let before = ClockProbeState::sample(measurement, &held);
+            let (done, result) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                let _ = done.send(reserve(measurement));
+            });
+            // The deadline guards a regression to a blocking reservation.
+            // Release the clock even if the worker has not returned.
+            let reserved = result.recv_timeout(std::time::Duration::from_secs(2));
+            let after = ClockProbeState::sample(measurement, &held);
+            drop(held);
+            assert_eq!(reserved, Ok(false));
+            assert_eq!(after, before);
+        });
+    }
+
+    #[test]
+    fn busy_standalone_clock_reservation_preserves_outstanding_exchange() {
+        let measurement = Measurement::default();
+        trip(&measurement, [100, 101, 102, 103]);
+        assert!(measurement.begin_exchange(0, 450 * MS));
+        let before = ClockProbeState::sample(&measurement, &measurement.clock.lock().unwrap());
+        assert_reservation_skips_held_clock(&measurement, |m| m.begin_exchange(0, 451 * MS));
+        measurement.record_exchange([451, 452, 453, 454].map(|t| t * MS));
+        assert_eq!(
+            ClockProbeState::sample(&measurement, &measurement.clock.lock().unwrap()),
+            before,
+        );
+        measurement.record_exchange([450, 451, 452, 455].map(|t| t * MS));
+        {
+            let clock = measurement.clock.lock().unwrap();
+            assert_eq!(clock.sent, None);
+            assert_eq!(clock.latest_probe_send, 450 * MS);
+            assert_eq!(clock.cursor, before.cursor + 1);
+            assert_eq!(clock.exchanges[before.cursor].unwrap().probe.local_send, 450 * MS);
+        }
+        assert!(measurement.begin_exchange(0, 460 * MS));
+        assert_eq!(measurement.clock.lock().unwrap().sent, Some(460 * MS));
+    }
+
+    #[test]
+    fn busy_quiet_clock_reservation_preserves_eligible_checkpoint() {
+        let measurement = Measurement::default();
+        trip(&measurement, [100, 101, 102, 103]);
+        assert!(measurement.peer_support.load(Acquire));
+        assert!(measurement.clock.lock().unwrap().sent.is_none());
+        assert_reservation_skips_held_clock(&measurement, |m| m.begin_quiet_exchange(0, 450 * MS));
+        assert!(measurement.begin_quiet_exchange(0, 450 * MS));
+        assert!(!measurement.begin_quiet_exchange(0, 451 * MS));
+        measurement.record_exchange([450, 451, 452, 453].map(|t| t * MS));
+        assert!(measurement.begin_quiet_exchange(0, 460 * MS));
+        assert_eq!(measurement.clock.lock().unwrap().sent, Some(460 * MS));
     }
 
     #[test]
@@ -3672,7 +3868,6 @@ mod tests {
 
                 let presented = returned + 5 * MS;
                 let tag = LocatedTag {
-                    commitment: Some(PresentationCommitment::for_test()),
                     cursor: 0,
                     timing: CaptureTiming { time_ns: remote(presented - 80 * MS), uncertainty_ns: MS },
                     epoch: 0,
@@ -3745,7 +3940,6 @@ mod tests {
             trip(&clock, [sent, remote, remote, sent + outbound + 10]);
             let at = (sent + outbound + 15) * MS;
             let tag = LocatedTag {
-                commitment: Some(PresentationCommitment::for_test()),
                 cursor: 0,
                 timing: CaptureTiming { time_ns: at - 30 * MS, uncertainty_ns: 8 * MS },
                 epoch: 0,
@@ -3760,18 +3954,15 @@ mod tests {
     #[test]
     fn broad_exchange_between_post_step_short_probes_allows_recovery() {
         let clock = Measurement::default();
-        let commitment = clock.presentation_admission(0);
         clock.reset_playback_route(4);
         trip(&clock, [1_000, 1_051, 1_051, 1_002]);
         assert!(clock_frame(&clock, 1_000, 1_030).is_some());
         // The new +150 ms clock contradicts the original +50 ms anchor.
         trip(&clock, [1_350, 1_501, 1_501, 1_352]);
-        assert_eq!(clock.presentation_admission(0), commitment);
         assert!(clock.latest(4, 1_353 * MS).is_none());
         trip(&clock, [1_700, 1_960, 1_960, 1_820]);
         assert!(clock.latest(4, 1_821 * MS).is_none());
         trip(&clock, [2_050, 2_201, 2_201, 2_052]);
-        assert_eq!(clock.presentation_admission(0), commitment);
         assert!(clock_frame(&clock, 1_000, 1_030).is_none());
         let bounds = clock_frame(&clock, 2_320, 2_250).expect("two post-step short anchors recover");
         assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(80 * MS)));

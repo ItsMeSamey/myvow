@@ -29,34 +29,20 @@ fn warm_program(mix: &mut ProgramMix, mainloop: &Mainloop, id: u32, now: Instant
     );
 }
 
-fn committed_capture_grant(session: &Session) -> airbridge_core::SendGrant {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(grant) = session.capture_activation_grant() {
-            return grant;
-        }
-        assert!(Instant::now() < deadline, "capture source authority was not committed");
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-
-fn paired_sessions() -> (Session, Session, airbridge_core::SendGrant) {
+#[test]
+fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
     use airbridge_core::{Config, Mode, PairingKey};
 
     let bind = "127.0.0.1:0".parse().unwrap();
     let key = PairingKey::generate().unwrap();
     let sender = Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap();
-    let peer = Session::start(Config { bind, mode: Mode::Join(sender.local_addr()), key }).unwrap();
-    // Connection publication precedes source-authority publication. These
-    // fixtures need the committed grant, without sending a playback probe.
-    let grant = committed_capture_grant(&sender);
-    committed_capture_grant(&peer);
-    (sender, peer, grant)
-}
+    let _peer = Session::start(Config { bind, mode: Mode::Join(sender.local_addr()), key }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !sender.has_authenticated_peer() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
 
-#[test]
-fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
-    let (sender, _peer, grant) = paired_sessions();
     let mut mix = selected_mix();
     let now = Instant::now();
     let now_ns = airbridge_core::monotonic_ns();
@@ -71,13 +57,10 @@ fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
     mix.refresh = now + REFRESH;
 
     let stamp = |age| Some(CaptureTiming { time_ns: now_ns - age, uncertainty_ns: 0 });
-    let producer = airbridge_core::CaptureProducer::new();
     let mut history = capture_handoff::CaptureHandoff::default();
-    let sent = sender.begin_capture_with_grant(&producer, grant).finish(1);
-    history.record_sent(&[3; CHANNELS], stamp(10_000_000), &sent);
-    let isolated = sender.begin_capture_with_grant(&producer, grant).finish(24);
-    history.record_isolated(&[7; 24 * CHANNELS], stamp(5_000_000), &isolated);
-    assert!(history.timed_suffix(now_ns, |_, _, _| 0));
+    history.record_sent(&[3; CHANNELS], stamp(10_000_000));
+    history.record_isolated(&[7; 24 * CHANNELS], stamp(5_000_000));
+    assert!(history.timed_suffix(now_ns, |_, _| 0));
     mix.adopt(history);
     mix.release(&sender, &signals, None, false, now, now_ns);
     assert!(mix.pending.is_none(), "the prior cohort's suffix was accepted");
@@ -85,161 +68,10 @@ fn adopted_handoff_audio_cannot_arm_an_interval_for_the_current_program() {
     assert!(mix.mix_clock.is_none());
 
     mix.mixer.add(id);
-    let mixed = sender.begin_capture_with_grant(&producer, grant).finish(24);
-    mix.mixer.push(id, &[9; 24 * CHANNELS], stamp(1_000_000), now_ns, &mixed);
+    mix.mixer.push(id, &[9; 24 * CHANNELS], stamp(1_000_000), now_ns);
     mix.release(&sender, &signals, None, false, now, now_ns);
     assert!(mix.interval.armed());
     assert!(mix.mix_clock.is_some());
-}
-
-#[test]
-fn mixed_capture_retains_silent_revoked_contributors_only_in_their_output_spans() {
-    let (sender, _peer, old_grant) = paired_sessions();
-    let old_producer = airbridge_core::CaptureProducer::new();
-    let old = sender.begin_capture_with_grant(&old_producer, old_grant).finish(2);
-    let old_summary = old.grant_summary();
-    sender.retire_capture_source();
-    let current_grant = committed_capture_grant(&sender);
-    assert_ne!(current_grant, old_grant);
-    let current_producer = airbridge_core::CaptureProducer::new();
-    let current = sender.begin_capture_with_grant(&current_producer, current_grant).finish(8);
-    let current_summary = current.grant_summary();
-    assert_ne!(old_summary, current_summary);
-    let at = |frame: u64| (frame * 1_000_000_000).div_ceil(u64::from(SAMPLE_RATE));
-    let observed = |frame| Some(CaptureTiming { time_ns: at(frame), uncertainty_ns: 0 });
-    let mut mixer = pcm::Mixer::default();
-    for id in [1, 2, 3] {
-        mixer.add(id);
-    }
-    mixer.push(1, &[0; 2 * CHANNELS], observed(1000), at(1008), &old);
-    mixer.push(2, &[7; 8 * CHANNELS], observed(1000), at(1008), &current);
-    mixer.push(
-        3,
-        &[0; CHANNELS],
-        observed(1005),
-        at(1008),
-        &old.slice_frames(0, 1).unwrap(),
-    );
-    // At this synthetic dispatch time no exhausted input holds the frontier.
-    // The second and fourth windows contain only the current source, despite
-    // a retired dependency before or after each narrow slice.
-    for allowed in [false, true, false, true] {
-        let mut output = [0; 2 * CHANNELS];
-        let (len, _, _, provenance) = mixer.drain_positioned(at(1500), &mut output);
-        assert_eq!(len, output.len());
-        assert_eq!(output, [7; 2 * CHANNELS]);
-        assert!(provenance.slice_frames(0, 2).is_some());
-        assert!(provenance.slice_frames(2, 1).is_none());
-        if allowed {
-            assert_eq!(provenance.grant_summary(), current_summary);
-            assert_eq!(sender.push_capture_with_provenance(&output, &provenance), output.len());
-        } else {
-            assert_ne!(provenance.grant_summary(), current_summary);
-            assert_ne!(provenance.grant_summary(), old_summary);
-            assert_ne!(provenance.grant_summary(), airbridge_core::CaptureGrantSummary::default());
-        }
-    }
-}
-
-#[test]
-fn pinned_capture_keeps_original_grants_across_smaller_and_growing_peeks() {
-    let (sender, _peer, old_grant) = paired_sessions();
-    let producer = airbridge_core::CaptureProducer::new();
-    let mut pending = None;
-    PinnedCapture::observe(&mut pending, 8, sender.begin_capture_with_grant(&producer, old_grant));
-    let old_summary = pending.as_ref().unwrap().provenance.grant_summary();
-    sender.retire_capture_source();
-    let current_grant = committed_capture_grant(&sender);
-    assert_ne!(current_grant, old_grant);
-    let current_summary = sender
-        .begin_capture_with_grant(&producer, current_grant)
-        .finish(1)
-        .grant_summary();
-    for frames in [8, 4] {
-        PinnedCapture::observe(&mut pending, frames, sender.begin_capture_with_grant(&producer, current_grant));
-        let pinned = pending.as_ref().unwrap();
-        assert_eq!(pinned.frames, 8);
-        let prefix = pinned.provenance.slice_frames(0, 4).unwrap();
-        assert_eq!(prefix.grant_summary(), old_summary);
-    }
-    PinnedCapture::observe(&mut pending, 12, sender.begin_capture_with_grant(&producer, current_grant));
-    let pinned = pending.as_ref().unwrap();
-    assert_eq!(pinned.frames, 12);
-    let prefix = pinned.provenance.slice_frames(0, 8).unwrap();
-    assert_eq!(prefix.grant_summary(), old_summary);
-    let suffix = pinned.provenance.slice_frames(8, 4).unwrap();
-    assert_eq!(suffix.grant_summary(), current_summary);
-    assert_ne!(current_summary, old_summary);
-    assert_eq!(sender.push_capture_with_provenance(&[9; 4 * CHANNELS], &suffix), 4 * CHANNELS);
-    PinnedCapture::discarded(&mut pending, 8);
-    let remainder = pending.as_ref().unwrap();
-    assert_eq!(remainder.frames, 4);
-    assert_eq!(remainder.provenance.grant_summary(), current_summary);
-    assert_eq!(
-        sender.push_capture_with_provenance(&[11; 4 * CHANNELS], &remainder.provenance),
-        4 * CHANNELS,
-    );
-    PinnedCapture::discarded(&mut pending, 4);
-    assert!(pending.is_none());
-
-    // A provider cursor/epoch interruption loses positional precision without
-    // discarding the original grant or adopting the next peek's acquisition.
-    let mut interrupted = None;
-    PinnedCapture::observe(&mut interrupted, 8, sender.begin_capture_with_grant(&producer, current_grant));
-    let original = interrupted.as_ref().unwrap().provenance.clone();
-    let unqualified = original.unqualified_frames(8);
-    assert_ne!(original, unqualified);
-    PinnedCapture::invalidate_position(&mut interrupted);
-    assert_eq!(interrupted.as_ref().unwrap().provenance, unqualified);
-    for frames in [8, 4] {
-        PinnedCapture::observe(&mut interrupted, frames, sender.begin_capture_with_grant(&producer, current_grant));
-        let pinned = interrupted.as_ref().unwrap();
-        assert_eq!(pinned.frames, 8);
-        assert_eq!(pinned.provenance, unqualified);
-    }
-    sender.retire_capture_source();
-    let replacement_grant = committed_capture_grant(&sender);
-    let replacement = sender.begin_capture_with_grant(&producer, replacement_grant).finish(8);
-    assert_eq!(interrupted.as_ref().unwrap().provenance.grant_summary(), current_summary);
-    assert_ne!(interrupted.as_ref().unwrap().provenance.grant_summary(), replacement.grant_summary());
-}
-
-#[test]
-fn pinned_capture_shrink_and_growth_keep_grant_summary_after_detail_overflow() {
-    let (sender, _peer, original_grant) = paired_sessions();
-    let producer = airbridge_core::CaptureProducer::new();
-    let mut pending = None;
-    PinnedCapture::observe(&mut pending, 2, sender.begin_capture_with_grant(&producer, original_grant));
-    let original_summary = pending.as_ref().unwrap().provenance.grant_summary();
-    for _ in 0..32 {
-        PinnedCapture::invalidate_position(&mut pending);
-        PinnedCapture::discarded(&mut pending, 1);
-        PinnedCapture::observe(&mut pending, 2, sender.begin_capture_with_grant(&producer, original_grant));
-        let pinned = pending.as_ref().unwrap();
-        assert_eq!(pinned.frames, 2);
-        assert_eq!(pinned.provenance.grant_summary(), original_summary);
-        assert!(pinned.provenance.snapshot_single_detail().is_none());
-    }
-    let original = pending.as_ref().unwrap().provenance.clone();
-    let mut incompatible_summary = None;
-    for _ in 0..3 {
-        sender.retire_capture_source();
-        let replacement_grant = committed_capture_grant(&sender);
-        let replacement = sender.begin_capture_with_grant(&producer, replacement_grant).finish(2);
-        assert_ne!(replacement.grant_summary(), original_summary);
-        PinnedCapture::invalidate_position(&mut pending);
-        PinnedCapture::discarded(&mut pending, 1);
-        PinnedCapture::observe(&mut pending, 2, sender.begin_capture_with_grant(&producer, replacement_grant));
-        let pinned = pending.as_ref().unwrap();
-        assert_eq!(pinned.frames, 2);
-        assert!(pinned.provenance.snapshot_single_detail().is_none());
-        let summary = pinned.provenance.grant_summary();
-        assert_ne!(summary, replacement.grant_summary());
-        assert_ne!(summary, original_summary);
-        assert_ne!(summary, airbridge_core::CaptureGrantSummary::default());
-        assert_eq!(summary, *incompatible_summary.get_or_insert(summary));
-        assert_eq!(original.grant_summary(), original_summary);
-    }
 }
 
 #[test]
@@ -258,8 +90,7 @@ fn graph_loss_during_a_warm_transfer_sets_a_cut_for_the_recovered_program() {
     let mut programs = Some(mix);
     let mut raw = ActiveCapture::default();
     let already_sent = [700, -700, 900, -900];
-    let provenance = airbridge_core::CaptureProvenance::mix(already_sent.len() / CHANNELS, Vec::new());
-    raw.observe(&already_sent, already_sent.len(), None, &provenance, false, now);
+    raw.observe(&already_sent, already_sent.len(), None, false, now);
     let transfer = raw.transfer(&mut programs).expect("warmed handoff");
     assert_eq!(transfer.history.history_lengths().0, 2);
 
@@ -480,7 +311,27 @@ fn an_off_primary_partial_render_link_blocks_the_cut_without_admitting_a_tap() {
 
 #[test]
 fn an_opening_program_on_the_same_verified_monitor_preserves_291_admitted_frames() {
-    let (sender, receiver, grant) = paired_sessions();
+    use airbridge_core::{Config, Mode, PairingKey};
+
+    let key = PairingKey::generate().unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let sender = Session::start(Config {
+        bind,
+        mode: Mode::Host,
+        key: key.clone(),
+    })
+    .unwrap();
+    let receiver = Session::start(Config {
+        bind,
+        mode: Mode::Join(sender.local_addr()),
+        key,
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !sender.has_authenticated_peer() || !receiver.has_authenticated_peer() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
 
     let mainloop = Mainloop::new().unwrap();
     let mut mix = selected_mix();
@@ -501,13 +352,10 @@ fn an_opening_program_on_the_same_verified_monitor_preserves_291_admitted_frames
     mix.taps.get_mut(&4).unwrap().received_pcm = false;
     assert!(!mix.continuing_program_capture(Some(source.source)));
 
-    let producer = airbridge_core::CaptureProducer::new();
+    let pcm = [2500; 291 * CHANNELS];
     for (round, sealed) in [false, true].into_iter().enumerate() {
-        let acquisition = sender.begin_capture_with_grant(&producer, grant);
-        let pcm = [2500; 291 * CHANNELS];
-        let provenance = acquisition.finish(291);
         let now = Instant::now();
-        let (accepted, receipt) = sender.push_capture_interval_with_provenance(&pcm, None, &provenance);
+        let (accepted, receipt) = sender.push_capture_interval(&pcm, None);
         assert_eq!(accepted, pcm.len());
         mix.interval
             .admitted(receipt.unwrap(), now, &earlier_inputs, &programs);
@@ -550,10 +398,8 @@ fn an_opening_program_on_the_same_verified_monitor_preserves_291_admitted_frames
             sender.retire_capture_source();
         }
         if !sealed {
-            let acquisition = sender.begin_capture_with_grant(&producer, grant);
             let rest = [0; (480 - 291) * CHANNELS];
-            let provenance = acquisition.finish(480 - 291);
-            assert_eq!(sender.push_capture_with_provenance(&rest, &provenance), rest.len());
+            assert_eq!(sender.push_capture(&rest), rest.len());
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         while receiver.stats().received_signal_packets < round as u64 + 1 {

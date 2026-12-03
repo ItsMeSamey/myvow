@@ -194,7 +194,6 @@ fn verified_tail(sent: &History, tap: &History, from: usize, end: usize, lag: i6
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture_provenance as proof;
     use super::super::{frame_ns, CaptureHandoff, CaptureTiming};
     use super::*;
     const BASE: u64 = 10_000_000_000;
@@ -219,21 +218,13 @@ mod tests {
         for lag in [0, 123, 953] {
             let mut h = CaptureHandoff::default();
             for i in (0..8000).step_by(100) {
-                h.record_sent(
-                    &src[i * 2..(i + 100) * 2],
-                    mark(i, 5_000_000),
-                    &proof(&src[i * 2..(i + 100) * 2]),
-                );
+                h.record_sent(&src[i * 2..(i + 100) * 2], mark(i, 5_000_000));
             }
             for i in (lag..8120).step_by(120) {
-                h.record_isolated(
-                    &src[i * 2..(i + 120).min(8120) * 2],
-                    mark(i, 6_000_000),
-                    &proof(&src[i * 2..(i + 120).min(8120) * 2]),
-                );
+                h.record_isolated(&src[i * 2..(i + 120).min(8120) * 2], mark(i, 6_000_000));
             }
             let mut out = Vec::new();
-            assert!(h.take_suffix(BASE + frame_ns(8200), |p, _, _| {
+            assert!(h.take_suffix(BASE + frame_ns(8200), |p, _| {
                 out.extend_from_slice(p);
                 p.len()
             }));
@@ -245,21 +236,16 @@ mod tests {
         let src = signal(6800);
         for missing in [1, 119, 120, 121, 241] {
             let mut h = CaptureHandoff::default();
-            h.record_sent(&src[..12800], mark(0, 5_000_000), &proof(&src[..12800]));
-            h.record_isolated(
-                &src[240..(6400 - missing) * 2],
-                mark(120, 5_000_000),
-                &proof(&src[240..(6400 - missing) * 2]),
-            );
-            assert!(!h.take_suffix(BASE + frame_ns(6400), |_, _, _| panic!("premature output")));
+            h.record_sent(&src[..12800], mark(0, 5_000_000));
+            h.record_isolated(&src[240..(6400 - missing) * 2], mark(120, 5_000_000));
+            assert!(!h.take_suffix(BASE + frame_ns(6400), |_, _| panic!("premature output")));
             assert_eq!(h.pending_direct_frames(), Some(missing));
             h.record_isolated(
                 &src[(6400 - missing) * 2..13040],
                 mark(6400 - missing, 5_000_000),
-                &proof(&src[(6400 - missing) * 2..13040]),
             );
             let mut novel = Vec::new();
-            assert!(h.take_suffix(BASE + frame_ns(6600), |p, _, _| {
+            assert!(h.take_suffix(BASE + frame_ns(6600), |p, _| {
                 novel.extend_from_slice(p);
                 p.len()
             }));
@@ -274,9 +260,9 @@ mod tests {
             *sample = 0;
         }
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..12800], mark(0, 5_000_000), &proof(&src[..12800]));
-        h.record_isolated(&direct, mark(0, 5_000_000), &proof(&direct));
-        assert!(!h.take_suffix(BASE + frame_ns(6600), |_, _, _| panic!("divergent PCM")));
+        h.record_sent(&src[..12800], mark(0, 5_000_000));
+        h.record_isolated(&direct, mark(0, 5_000_000));
+        assert!(!h.take_suffix(BASE + frame_ns(6600), |_, _| panic!("divergent PCM")));
         assert_eq!(h.pending_direct_frames(), None);
     }
     #[test]
@@ -288,22 +274,22 @@ mod tests {
             src[2 * i + 1] = s;
         }
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..7200], mark(0, 15_000_000), &proof(&src[..7200]));
-        h.record_isolated(&src[..5300], mark(0, 15_000_000), &proof(&src[..5300]));
-        h.record_isolated(&src[6100..8000], mark(3050, 15_000_000), &proof(&src[6100..8000]));
-        assert!(!h.take_suffix(BASE + frame_ns(4100), |_, _, _| panic!("lost cycle")));
+        h.record_sent(&src[..7200], mark(0, 15_000_000));
+        h.record_isolated(&src[..5300], mark(0, 15_000_000));
+        h.record_isolated(&src[6100..8000], mark(3050, 15_000_000));
+        assert!(!h.take_suffix(BASE + frame_ns(4100), |_, _| panic!("lost cycle")));
         assert_eq!(h.pending_direct_frames(), None);
     }
     #[test]
     fn clockless_preroll_before_both_witnesses_is_never_used_as_clock_evidence() {
         let src = signal(6600);
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..480], None, &proof(&src[..480]));
-        h.record_sent(&src[480..12800], mark(240, 5_000_000), &proof(&src[480..12800]));
-        h.record_isolated(&src[..960], None, &proof(&src[..960]));
-        h.record_isolated(&src[960..13040], mark(480, 5_000_000), &proof(&src[960..13040]));
+        h.record_sent(&src[..480], None);
+        h.record_sent(&src[480..12800], mark(240, 5_000_000));
+        h.record_isolated(&src[..960], None);
+        h.record_isolated(&src[960..13040], mark(480, 5_000_000));
         let mut out = Vec::new();
-        assert!(h.take_suffix(BASE + frame_ns(6600), |p, _, _| {
+        assert!(h.take_suffix(BASE + frame_ns(6600), |p, _| {
             out.extend_from_slice(p);
             p.len()
         }));
@@ -314,17 +300,13 @@ mod tests {
         let mut src = signal(2600);
         src[3260..].fill(0);
         let mut h = CaptureHandoff::default();
-        h.record_sent(&src[..4056], mark(0, 5_000_000), &proof(&src[..4056]));
-        h.record_isolated(&src[..3260], mark(0, 5_000_000), &proof(&src[..3260]));
+        h.record_sent(&src[..4056], mark(0, 5_000_000));
+        h.record_isolated(&src[..3260], mark(0, 5_000_000));
         for i in 0..40 {
             let start = 1630 + i * 11 + 1;
-            h.record_isolated(
-                &src[start * 2..(start + 10) * 2],
-                mark(start, 5_000_000),
-                &proof(&src[start * 2..(start + 10) * 2]),
-            );
+            h.record_isolated(&src[start * 2..(start + 10) * 2], mark(start, 5_000_000));
         }
-        assert!(!h.take_suffix(BASE + frame_ns(2090), |_, _, _| panic!(
+        assert!(!h.take_suffix(BASE + frame_ns(2090), |_, _| panic!(
             "accumulated frame drift"
         )));
         assert_eq!(h.pending_direct_frames(), None);
@@ -334,8 +316,8 @@ mod tests {
         let src = signal(8192);
         let mut raw = History::default();
         let mut tap = History::default();
-        raw.push(&src[..7680 * 2], mark(0, 5_000_000), &proof(&src[..7680 * 2]));
-        tap.push(&src[256 * 2..7936 * 2], mark(256, 5_000_000), &proof(&src[256 * 2..7936 * 2]));
+        raw.push(&src[..7680 * 2], mark(0, 5_000_000));
+        tap.push(&src[256 * 2..7936 * 2], mark(256, 5_000_000));
         // The most recent source clock updates leave 480 and 960 frames.
         // Even the shortest wrong hypotheses have 108 witnessed frames.
         let Some(Boundary::Covered(cut)) = per_lag(&raw, &tap, 7200, 6720, -598, 372) else {
@@ -350,18 +332,18 @@ mod tests {
     fn a_quiet_alternative_and_a_half_sample_shift_do_not_establish_a_cut() {
         let src = signal(8193);
         let mut raw = History::default();
-        raw.push(&src[..7680 * 2], mark(0, 5_000_000), &proof(&src[..7680 * 2]));
+        raw.push(&src[..7680 * 2], mark(0, 5_000_000));
         let smeared: Vec<_> = src[..7680 * 2]
             .iter()
             .zip(&src[2..])
             .map(|(&a, &b)| ((i32::from(a) + i32::from(b)) / 2) as i16)
             .collect();
         let mut tap = History::default();
-        tap.push(&smeared, mark(0, 5_000_000), &proof(&smeared));
+        tap.push(&smeared, mark(0, 5_000_000));
         assert!(per_lag(&raw, &tap, 7200, 6720, -360, 360).is_none());
         let silent = vec![0; 7680 * 2];
         let mut quiet = History::default();
-        quiet.push(&silent, mark(0, 5_000_000), &proof(&silent));
+        quiet.push(&silent, mark(0, 5_000_000));
         assert!(per_lag(&quiet, &quiet, 7200, 6720, -360, 360).is_none());
     }
 }

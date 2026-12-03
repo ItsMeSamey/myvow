@@ -11,6 +11,7 @@ mod decode_wake;
 mod diagnostics;
 mod feedback_receipt;
 mod feedback_wire;
+mod heartbeat_retry;
 mod evidence_time;
 mod return_probe;
 mod playback_owner;
@@ -56,11 +57,6 @@ pub use render_probe::{
     PollObservation, PollScalars, RenderEvidence, RenderObservation, RenderScalars, SourceClaim,
 };
 mod ring;
-mod capture_grant;
-pub use capture_grant::{
-    CaptureAcquisition, CaptureDetailSnapshot, CaptureGrantSummary, CaptureProducer,
-    CaptureProvenance, ProducerTicket, SendGrant,
-};
 mod capture_queue;
 mod capture_interval;
 #[cfg(all(test, feature = "audio-latency"))]
@@ -405,13 +401,6 @@ struct CaptureWriteState {
     end: Option<Arc<CaptureEnd>>,
 }
 
-// Capture provenance may name only a completely published binding. The audio
-// generation itself changes earlier during authenticated peer publication.
-const CAPTURE_BINDING_TRANSITION: u64 = u64::MAX;
-// Absorbing proof-unavailable state after terminal Stop or counter exhaustion.
-// It does not itself alter ordinary capture/transport admission.
-const CAPTURE_BINDING_TERMINATED: u64 = u64::MAX - 1;
-
 struct CaptureOverrun {
     first: Instant,
     last: Instant,
@@ -448,6 +437,24 @@ struct SentEncoding {
     source: u64,
     codec: SendCodec,
     bitrate: u32,
+}
+
+/// Encoder evidence for the current capture source. Never serialized to IPC.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SenderLossDiagnostic {
+    consumed: Option<(u16, AgeStamp)>,
+    opus_expected_loss_pct: Option<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for SenderLossDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderLossDiagnostic")
+            .field("control_loss_permille", &self.consumed.map(|(loss, _)| loss))
+            .field("opus_expected_loss_pct", &self.opus_expected_loss_pct)
+            .finish()
+    }
 }
 
 struct Shared {
@@ -491,8 +498,6 @@ struct Shared {
     capture_writing: Mutex<CaptureWriteState>,
     capture_reader: Mutex<CaptureReader>,
     capture_source: AtomicU64,
-    capture_authority: capture_grant::Authority,
-    capture_binding: AtomicU64,
     capture_expired: AtomicBool,
     playback_reading: AtomicBool,
     // Session lifetime, independent of peer/device reset and native write success.
@@ -522,6 +527,10 @@ struct Shared {
 
 #[derive(Default)]
 struct AudioEvidenceCounters {
+    #[cfg(target_os = "linux")]
+    sent_loss: Mutex<Option<(SentEncoding, SenderLossDiagnostic)>>,
+    #[cfg(target_os = "linux")]
+    sent_loss_current: AtomicBool,
     primary_wire_bytes: AtomicU64,
     history_payload_bytes: AtomicU64,
     repeat_wire_bytes: AtomicU64,
@@ -700,7 +709,17 @@ impl AudioEvidenceCounters {
     fn snapshot(&self, s: &Shared) -> AudioEvidence {
         let now_ms = s.elapsed_micros() / 1000;
         let tx_generation = self.transmit_generation.load(Ordering::Acquire);
+        #[cfg(target_os = "linux")]
+        let sent_loss = self.sent_loss.try_lock().ok().and_then(|published| {
+            published.filter(|(scope, _)| {
+                self.sent_loss_current.load(Ordering::Acquire)
+                    && scope.generation == tx_generation
+                    && scope.source == s.capture_source.load(Ordering::Acquire)
+            }).map(|(scope, loss)| ((scope.codec, scope.bitrate), loss))
+        });
         let mut evidence = AudioEvidence {
+            #[cfg(target_os = "linux")]
+            sent_loss,
             primary_wire_bytes: self.primary_wire_bytes.load(Ordering::Relaxed),
             history_payload_bytes: self.history_payload_bytes.load(Ordering::Relaxed),
             repeat_wire_bytes: self.repeat_wire_bytes.load(Ordering::Relaxed),
@@ -756,6 +775,8 @@ impl AudioEvidenceCounters {
         if tx_generation != self.transmit_generation.load(Ordering::Acquire)
             || tx_generation != self.link_generation.load(Ordering::Acquire)
         {
+            #[cfg(target_os = "linux")]
+            { evidence.sent_loss = None; }
             evidence.tx_packet_ms = None;
             evidence.tx_encode_us = None;
             evidence.tx_capture_to_encode_us = None;
@@ -823,7 +844,6 @@ impl Session {
 
         let addr = socket.local_addr()?;
         let wire = Wire::new(&config.key, matches!(config.mode, Mode::Host))?;
-        let capture_authority = capture_grant::Authority::new(wire.epoch);
         let start = Instant::now();
         let inner = Arc::new(Shared {
             socket,
@@ -866,8 +886,6 @@ impl Session {
             capture_writing: Mutex::new(CaptureWriteState::default()),
             capture_reader: Mutex::new(CaptureReader::default()),
             capture_source: AtomicU64::new(0),
-            capture_authority,
-            capture_binding: AtomicU64::new(0),
             capture_expired: AtomicBool::new(false),
             playback_reading: AtomicBool::new(false),
             playback_source_claimed: AtomicBool::new(false),
@@ -917,7 +935,6 @@ impl Session {
         {
             Ok(worker) => worker,
             Err(error) => {
-                inner.retire_capture_provenance();
                 inner.stopped.store(true, Ordering::Release);
                 inner.wake_sender();
                 let _ = tx.join();
@@ -962,9 +979,6 @@ impl Session {
     /// Fence the outgoing source before a platform stop or replacement can block.
     pub fn revoke_capture_handoff(&self) {
         let s = &self.inner;
-        // Retire provenance before platform shutdown can block. Only completed
-        // source/peer publication can expose a successor authority.
-        let _ = s.capture_authority.retire();
         s.return_path
             .revoke_source(s.capture_source.load(Ordering::Acquire));
         s.wake_sender();
@@ -1005,7 +1019,6 @@ impl Session {
         let state = s.soft_timeout_state(&address);
         if state != SoftTimeoutState::Keep {
             address.retired_unbound = true;
-            s.retire_capture_provenance();
             s.stopped.store(true, Ordering::Release);
             drop(address);
             s.wake_sender();
@@ -1027,7 +1040,6 @@ impl Session {
             }
         }
         address.retired_unbound = true;
-        s.retire_capture_provenance();
         s.stopped.store(true, Ordering::Release);
         drop(address);
         s.wake_sender();
@@ -1052,9 +1064,6 @@ impl Session {
         {
             let mut reader = s.capture_reader.lock().unwrap();
             let mut writer = s.capture_writing.lock().unwrap();
-            // A separate transition inside the owner lock prevents an earlier
-            // revoke completion from reopening a newer concurrent retirement.
-            let authority = s.capture_authority.retire();
             *writer = CaptureWriteState::default();
             reader.clear(&s.capture);
             s.capture.discard(usize::MAX);
@@ -1062,9 +1071,6 @@ impl Session {
             #[cfg(feature = "audio-latency")]
             self.reset_capture_timing();
             s.capture_source.fetch_add(1, Ordering::Release);
-            if let Some(authority) = authority.filter(|_| !s.stopped.load(Ordering::Acquire)) {
-                s.capture_authority.publish(authority);
-            }
         }
         s.wake_sender();
     }
@@ -1073,67 +1079,6 @@ impl Session {
     /// Capture before authentication is discarded, with no pre-connection recording.
     pub fn push_capture(&self, samples: &[i16]) -> usize {
         self.push_capture_with::<CHANNELS>(samples, Instant::now, |_, _| {})
-    }
-
-    /// Snapshot destination authority before acquiring a native buffer. A retired
-    /// snapshot stays retired; later publication cannot adopt a successor grant.
-    pub fn capture_grant(&self) -> SendGrant {
-        let s = &self.inner;
-        let grant = s.capture_authority.grant();
-        let source = s.capture_source.load(Ordering::Acquire);
-        let ready = !s.stopped.load(Ordering::Acquire)
-            && s.bound_peer_present.load(Ordering::Acquire)
-            && !s.return_path.source_revoked(source);
-        grant.restrict(ready
-            && s.capture_authority.status(grant) == capture_grant::GrantStatus::Current)
-    }
-
-    /// A native activation may open only after its selected owner is committed.
-    /// Retain this original grant through open/start and compare it again before
-    /// starting callbacks; never reticket audio buffered by an opened backend.
-    /// Same-peer transport renewal preserves this grant's source authority.
-    pub fn capture_activation_grant(&self) -> Option<SendGrant> {
-        let s = &self.inner;
-        let before = s.capture_binding.load(Ordering::Acquire);
-        if before == 0 || before >= CAPTURE_BINDING_TERMINATED {
-            return None;
-        }
-        let grant = self.capture_grant();
-        (s.capture_binding.load(Ordering::Acquire) == before
-            && s.capture_authority.status(grant) == capture_grant::GrantStatus::Current)
-            .then_some(grant)
-    }
-
-    /// A pending provider must stop waiting after permanent lifetime retirement,
-    /// including the terminal authority fence before worker shutdown is visible.
-    /// Initial authentication and transient same-peer publication are not ended.
-    pub fn capture_activation_ended(&self) -> bool {
-        self.inner.capture_authority.is_terminated()
-            || self.inner.stopped.load(Ordering::Acquire)
-    }
-
-    pub fn begin_capture(&self, producer: &CaptureProducer) -> CaptureAcquisition {
-        self.begin_capture_with_grant(producer, self.capture_grant())
-    }
-
-    /// Native callbacks use the grant installed before their stream started.
-    /// These atomic observations neither grant permission nor measure driver age.
-    pub fn begin_capture_with_grant(&self, producer: &CaptureProducer, grant: SendGrant) -> CaptureAcquisition {
-        let s = &self.inner;
-        let before = s.capture_binding.load(Ordering::Acquire);
-        let acquired = CaptureAcquisition::new(producer, grant,
-            (before != 0 && before < CAPTURE_BINDING_TERMINATED).then_some(before));
-        if s.capture_binding.load(Ordering::Acquire) != before {
-            acquired.withhold_binding()
-        } else {
-            acquired
-        }
-    }
-
-    pub fn push_capture_with_provenance(&self, samples: &[i16], provenance: &CaptureProvenance) -> usize {
-        self.push_capture_with_start_and_provenance::<CHANNELS>(
-            samples, None, None, Some(provenance), Instant::now, |_, _| {},
-        )
     }
 
     /// A pull-based source can leave its next fragment with the provider while the
@@ -1149,13 +1094,6 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn push_capture_timed(&self, samples: &[i16], timing: CaptureTiming) -> usize {
         self.push_capture_marked::<CHANNELS>(samples, self.capture_origin(timing))
-    }
-
-    #[cfg(feature = "audio-latency")]
-    pub fn push_capture_timed_with_provenance(&self, samples: &[i16], timing: CaptureTiming, provenance: &CaptureProvenance) -> usize {
-        self.push_capture_marked_with_provenance::<CHANNELS>(
-            samples, self.capture_origin(timing), None, Some(provenance), |_, _| {},
-        )
     }
 
     #[cfg(feature = "audio-latency")]
@@ -1175,11 +1113,6 @@ impl Session {
         self.admit_capture_interval(samples, timing, None)
     }
 
-    #[cfg(feature = "audio-latency")]
-    pub fn push_capture_interval_with_provenance(&self, samples: &[i16], timing: Option<CaptureTiming>, provenance: &CaptureProvenance) -> (usize, Option<CaptureInterval>) {
-        self.admit_capture_interval_with_provenance(samples, timing, None, Some(provenance))
-    }
-
     /// Admit a selected program mix with its original positions on the sink
     /// clock. The optional capture stamp independently describes timing error.
     #[cfg(feature = "audio-latency")]
@@ -1193,32 +1126,16 @@ impl Session {
     }
 
     #[cfg(feature = "audio-latency")]
-    pub fn push_capture_mix_interval_with_provenance(&self, samples: &[i16], timing: Option<CaptureTiming>, position: CaptureMixFrame, provenance: &CaptureProvenance) -> (usize, Option<CaptureInterval>) {
-        self.admit_capture_interval_with_provenance(samples, timing, Some(position), Some(provenance))
-    }
-
-    #[cfg(feature = "audio-latency")]
     fn admit_capture_interval(
         &self,
         samples: &[i16],
         timing: Option<CaptureTiming>,
         position: Option<CaptureMixFrame>,
     ) -> (usize, Option<CaptureInterval>) {
-        self.admit_capture_interval_with_provenance(samples, timing, position, None)
-    }
-
-    #[cfg(feature = "audio-latency")]
-    fn admit_capture_interval_with_provenance(
-        &self,
-        samples: &[i16],
-        timing: Option<CaptureTiming>,
-        position: Option<CaptureMixFrame>,
-        provenance: Option<&CaptureProvenance>,
-    ) -> (usize, Option<CaptureInterval>) {
         let s = &self.inner;
         let origin = timing.and_then(|timing| self.capture_origin(timing));
         let mut receipt = None;
-        let accepted = self.push_capture_marked_with_provenance::<CHANNELS>(samples, origin, position, provenance, |_, written| {
+        let accepted = self.push_capture_marked_with::<CHANNELS>(samples, origin, position, |_, written| {
             if written != 0 {
                 receipt = Some(CaptureInterval {
                     session: s.timing_session,
@@ -1318,13 +1235,6 @@ impl Session {
         self.push_capture_marked::<CHANNELS>(samples, self.capture_witness(route, before_ns))
     }
 
-    #[cfg(feature = "audio-latency")]
-    pub fn push_capture_witnessed_with_provenance(&self, samples: &[i16], route: u64, before_ns: u64, provenance: &CaptureProvenance) -> usize {
-        self.push_capture_marked_with_provenance::<CHANNELS>(
-            samples, self.capture_witness(route, before_ns), None, Some(provenance), |_, _| {},
-        )
-    }
-
     /// Admit one native mono callback and return the number of frames queued.
     /// Both output lanes are written together so the rejected tail is counted once.
     #[cfg(feature = "audio-latency")]
@@ -1335,13 +1245,6 @@ impl Session {
         before_ns: u64,
     ) -> usize {
         self.push_capture_marked::<1>(samples, self.capture_witness(route, before_ns)) / CHANNELS
-    }
-
-    #[cfg(feature = "audio-latency")]
-    pub fn push_mono_capture_witnessed_with_provenance(&self, samples: &[i16], route: u64, before_ns: u64, provenance: &CaptureProvenance) -> usize {
-        self.push_capture_marked_with_provenance::<1>(
-            samples, self.capture_witness(route, before_ns), None, Some(provenance), |_, _| {},
-        ) / CHANNELS
     }
 
     #[cfg(feature = "audio-latency")]
@@ -1373,20 +1276,8 @@ impl Session {
         position: Option<CaptureMixFrame>,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
-        self.push_capture_marked_with_provenance::<INPUT_CHANNELS>(samples, origin, position, None, publish)
-    }
-
-    #[cfg(feature = "audio-latency")]
-    fn push_capture_marked_with_provenance<const INPUT_CHANNELS: usize>(
-        &self,
-        samples: &[i16],
-        origin: Option<latency::CaptureOrigin>,
-        position: Option<CaptureMixFrame>,
-        provenance: Option<&CaptureProvenance>,
-        publish: impl FnOnce(usize, usize),
-    ) -> usize {
         let Some(origin) = origin else {
-            return self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(samples, None, position, provenance, Instant::now, publish);
+            return self.push_capture_with_start::<INPUT_CHANNELS>(samples, None, position, Instant::now, publish);
         };
         let s = &self.inner;
         let epoch = s.latency.epoch.load(Ordering::Acquire);
@@ -1394,7 +1285,7 @@ impl Session {
             latency::CaptureOrigin::Timed(stamp) => Some((s.timing_origin + stamp.time_ns).saturating_sub(stamp.uncertainty_ns)),
             _ => None,
         };
-        self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(samples, earliest_ns, position, provenance, Instant::now, |cursor, written| {
+        self.push_capture_with_start::<INPUT_CHANNELS>(samples, earliest_ns, position, Instant::now, |cursor, written| {
             publish(cursor, written);
             let cutoff = s.latency.capture_after.load(Ordering::Acquire);
             let mark = latency::CaptureMark {
@@ -1439,20 +1330,6 @@ impl Session {
         now: impl FnOnce() -> Instant,
         publish: impl FnOnce(usize, usize),
     ) -> usize {
-        self.push_capture_with_start_and_provenance::<INPUT_CHANNELS>(
-            samples, earliest_start_ns, position, None, now, publish,
-        )
-    }
-
-    fn push_capture_with_start_and_provenance<const INPUT_CHANNELS: usize>(
-        &self,
-        samples: &[i16],
-        earliest_start_ns: Option<u64>,
-        position: Option<CaptureMixFrame>,
-        provenance: Option<&CaptureProvenance>,
-        now: impl FnOnce() -> Instant,
-        publish: impl FnOnce(usize, usize),
-    ) -> usize {
         let s = &self.inner;
         let source = s.capture_source.load(Ordering::Acquire);
         let current = || {
@@ -1484,7 +1361,7 @@ impl Session {
         } else {
             let accepted = s
                 .capture
-                .push_interleaved_with_provenance::<INPUT_CHANNELS>(samples, provenance, |cursor, written| {
+                .push_interleaved_with::<INPUT_CHANNELS>(samples, |cursor, written| {
                     if written != 0 {
                         if let Some(end) = writer.end.take() {
                             end.resume(earliest_start_ns, position);
@@ -1598,9 +1475,7 @@ impl Session {
             .latency
             .playback
             .latest_match(s.playback.read_cursor(), |mut tag| {
-                if tag.route_epoch != route_epoch || tag.epoch != epoch
-                    || !s.latency.presentation_current(tag.commitment)
-                {
+                if tag.route_epoch != route_epoch || tag.epoch != epoch {
                     return None;
                 }
                 let (frame, interpolation) = rendered.source?.output_for(tag.cursor)?;
@@ -1613,7 +1488,6 @@ impl Session {
             .filter(|(_, tag)| {
                 if route_epoch != s.playout.recovery_epoch()
                     || epoch != s.latency.epoch.load(Ordering::Acquire)
-                    || !s.latency.presentation_current(tag.commitment)
                 {
                     return false;
                 }
@@ -1708,19 +1582,10 @@ impl Session {
     pub fn presentation_latency(
         &self,
         timing: PlaybackTiming,
-        device: DeviceFrameTime,
-    ) -> Option<LatencyBounds> {
-        self.presentation_latency_before_return(timing, device, || {})
-    }
-
-    #[cfg(feature = "audio-latency")]
-    fn presentation_latency_before_return(
-        &self,
-        timing: PlaybackTiming,
         mut device: DeviceFrameTime,
-        before_return: impl FnOnce(),
     ) -> Option<LatencyBounds> {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let (offset, tag) = timing.marker?;
         if offset != device.frame_offset
             || timing.session != s.timing_session
@@ -1741,15 +1606,15 @@ impl Session {
         };
         #[cfg(not(feature = "receive-burst-diagnostics"))]
         let result = s.latency.present(tag, device, s.timing_now());
-        before_return();
-        if timing.route_epoch != s.playout.recovery_epoch() || s.return_path.unconfirmed()
-            || !s.latency.presentation_current(tag.commitment)
-        {
+        if timing.route_epoch != s.playout.recovery_epoch() || s.return_path.unconfirmed() {
             return None;
         }
         #[cfg(feature = "receive-burst-diagnostics")]
         if let Some(generation) = generation {
             self.record_qualified_stage(generation);
+        }
+        if s.latency.output_change_serial() != output_change {
+            return None;
         }
         result
     }
@@ -1757,6 +1622,7 @@ impl Session {
     #[cfg(all(feature = "audio-latency", feature = "receive-burst-diagnostics"))]
     fn record_qualified_stage(&self, generation: u64) {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let route = s.playout.recovery_epoch();
         let Some(stage) = s.latency.qualified_stage(generation, route, s.timing_now()) else {
             return;
@@ -1764,9 +1630,7 @@ impl Session {
         let Some(presentation_ns) = s.timing_origin.checked_add(stage.device.time_ns) else {
             return;
         };
-        if s.playout.recovery_epoch() == route
-            && s.latency.presentation_current(stage.tag.commitment)
-        {
+        if s.playout.recovery_epoch() == route && s.latency.output_change_serial() == output_change {
             s.receive_burst.record_qualified_stage(
                 generation,
                 stage.tag,
@@ -1788,6 +1652,7 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn latest_presentation_snapshot(&self) -> LatencySnapshot {
         let s = &self.inner;
+        let output_change = s.latency.output_change_serial();
         let mut snapshot = s.latency.presentation_snapshot(
             || s.playout.recovery_epoch(),
             || s.timing_now(),
@@ -1798,7 +1663,7 @@ impl Session {
         if let Some(generation) = s.receive_burst.tag_window_generation() {
             self.record_qualified_stage(generation);
         }
-        if s.return_path.unconfirmed() {
+        if s.return_path.unconfirmed() || s.latency.output_change_serial() != output_change {
             snapshot.observation = None;
         }
         snapshot
@@ -1852,6 +1717,14 @@ impl Session {
     #[cfg(feature = "audio-latency")]
     pub fn invalidate_presentation_latency(&self) {
         self.inner.latency.invalidate_at(|| self.inner.timing_now());
+    }
+
+    /// Invalidate native output timing without waiting on the measurement
+    /// clock. A device move also changes the receive presentation scope.
+    #[cfg(feature = "audio-latency")]
+    pub fn notify_output_presentation_change(&self, moved: bool) {
+        let s = &self.inner;
+        s.latency.defer_output_change(s.timing_now(), moved);
     }
 
     /// The active output stream moved to another device without reopening.
@@ -2275,7 +2148,6 @@ impl Session {
         let Some([tx, rx]) = workers.take() else {
             return;
         };
-        self.inner.retire_capture_provenance();
         self.inner.stopped.store(true, Ordering::Release);
         self.close_media_event_observers();
         self.inner.wake_sender();
@@ -2340,12 +2212,6 @@ enum CapturePacket {
 }
 
 impl Shared {
-    /// Terminal ownership retirement is independent of worker join latency.
-    fn retire_capture_provenance(&self) {
-        self.capture_authority.terminate();
-        self.capture_binding.store(CAPTURE_BINDING_TERMINATED, Ordering::Release);
-    }
-
     // Only the sender advances the read cursor. A capture callback publishes
     // the expiry after its final write, then leaves the ring untouched until
     // this acknowledgement. `already_read` includes any PCM in sender scratch.
@@ -2436,7 +2302,6 @@ impl Shared {
         now: impl FnOnce() -> Instant,
     ) -> CapturePacket {
         let mut reader = self.capture_reader.lock().unwrap();
-        reader.clear_provenance();
         if source != self.capture_source.load(Ordering::Relaxed)
             || generation != self.audio_evidence.link_generation.load(Ordering::Relaxed)
             || self.discard_stale_capture_locked(0, &mut reader)
@@ -2450,7 +2315,6 @@ impl Shared {
             _ => 0,
         };
         if self.discard_stale_capture_locked(copied, &mut reader) {
-            reader.clear_provenance();
             CapturePacket::Expired
         } else {
             unit
@@ -2686,13 +2550,6 @@ impl Shared {
             } else {
                 false
             };
-            // Withhold binding provenance before any generation/publication
-            // transition; this changes no ordinary capture or transport guard.
-            let _ = self.capture_binding.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-                |binding| (binding != CAPTURE_BINDING_TERMINATED).then_some(CAPTURE_BINDING_TRANSITION));
-            // Peer equality includes address and authenticated peer epoch.
-            // Same-peer proof renewal does not replace capture authority.
-            let capture_authority = different.then(|| self.capture_authority.retire()).flatten();
             // Only unread PCM still owned by the live incumbent can cross
             // this commit. The old sender's already dequeued unit still has
             // to pass its existing generation check.
@@ -2773,19 +2630,6 @@ impl Shared {
             // the host's Established handoff, and stale readers cannot consume it.
             announce();
             self.bound_peer_present.store(peer.is_some(), Ordering::Release);
-            // Peer, source, binding and readiness are now visible. No peer leaves
-            // this authority retired; stale completions cannot reopen it.
-            let capture_owner_live = peer.is_some() && !self.stopped.load(Ordering::Acquire);
-            if capture_owner_live {
-                if let Some(authority) = capture_authority {
-                    self.capture_authority.publish(authority);
-                }
-            }
-            let binding = if _link_generation == 0 || _link_generation >= CAPTURE_BINDING_TERMINATED {
-                CAPTURE_BINDING_TERMINATED
-            } else if capture_owner_live { _link_generation } else { 0 };
-            let _ = self.capture_binding.compare_exchange(CAPTURE_BINDING_TRANSITION,
-                binding, Ordering::Release, Ordering::Relaxed);
         }
         if reset_after_publication {
             self.reset_playback();
@@ -2923,7 +2767,9 @@ impl Shared {
         same_source: impl Fn() -> bool,
         mut send: impl FnMut(SocketAddr, Kind, &[u8]) -> bool,
         generation: u64,
-    ) {
+    ) -> heartbeat_retry::PingHandoff {
+        use heartbeat_retry::PingHandoff;
+
         let mut ping = [0; silence_run::TIMED_PING_SPAN_BYTES];
         let probe_time = EvidenceTime::capture();
         #[cfg(test)]
@@ -2941,10 +2787,11 @@ impl Shared {
         };
         ping[..8].copy_from_slice(&(sent_us | PING_CAPABILITIES).to_le_bytes());
         if plain_only {
-            if same_source() {
-                send(peer, Kind::Ping, &ping[..8]);
-            }
-            return;
+            return if same_source() {
+                PingHandoff::from_attempt(send(peer, Kind::Ping, &ping[..8]))
+            } else {
+                PingHandoff::Skipped
+            };
         }
         #[cfg(feature = "audio-latency")]
         let epoch = self.latency.epoch.load(Ordering::Acquire);
@@ -2958,20 +2805,21 @@ impl Shared {
                     let sent = send(peer, Kind::Ping, &ping);
                     self.record_silence_handoff(sent, peer, ping.len());
                     if sent {
-                        return;
+                        return PingHandoff::Sent;
                     }
                 }
             }
         }
         // A failed socket write or a clock update can outlive this capture
         // route. Keep the heartbeat but omit a certificate from the old route.
-        if checkpoint.is_some() && same_source() {
+        let sent = if checkpoint.is_some() && same_source() {
             let packet = &ping[..silence_run::PING_SPAN_BYTES];
             let sent = send(peer, Kind::Ping, packet);
             self.record_silence_handoff(sent, peer, packet.len());
+            sent
         } else {
-            send(peer, Kind::Ping, &ping[..8]);
-        }
+            send(peer, Kind::Ping, &ping[..8])
+        };
         #[cfg(feature = "audio-latency")]
         {
             let at = self.timing_now();
@@ -2979,6 +2827,7 @@ impl Shared {
                 send(peer, Kind::ClockPing, &at.to_le_bytes());
             }
         }
+        PingHandoff::from_attempt(sent)
     }
 
     #[cfg(feature = "audio-latency")]
@@ -3019,7 +2868,7 @@ impl Shared {
         &self,
         binding: u64,
         now: impl FnOnce() -> u64,
-    ) -> (u64, feedback_wire::Timing, u64) {
+    ) -> (u64, feedback_wire::Timing, latency::OutputTimingToken) {
         let _publication = self.playback_publication.lock().unwrap();
         let route = self.playout.recovery_epoch();
         let (timing, token) = self.latency.feedback_timing(binding, route, now);
@@ -3027,7 +2876,12 @@ impl Shared {
     }
 
     #[cfg(feature = "audio-latency")]
-    fn feedback_offer_is_current(&self, binding: u64, route: u64, token: u64) -> bool {
+    fn feedback_offer_is_current(
+        &self,
+        binding: u64,
+        route: u64,
+        token: latency::OutputTimingToken,
+    ) -> bool {
         self.latency.feedback_token_is_current(token)
             && self.playout.recovery_epoch() == route
             && self.audio_evidence.link_generation.load(Ordering::Acquire) == binding
@@ -3148,6 +3002,7 @@ fn transmit_with_clock_guarded(
         EvidenceTime::live(active)
     };
     let mut heartbeat = clock();
+    let mut heartbeat_retry = heartbeat_retry::HeartbeatRetry::default();
     let mut recovery_hello = None;
     let mut previous = None;
     let mut measured_generation = 0;
@@ -3161,6 +3016,10 @@ fn transmit_with_clock_guarded(
     let mut control = codec::RateControl::default();
     let mut active_codec = SendCodec::Lc3;
     let mut last_encoding = None;
+    #[cfg(target_os = "linux")]
+    let mut last_published_loss = None;
+    #[cfg(target_os = "linux")]
+    let mut consumed_loss = None;
     let mut repair = codec::repair::AudioRepair::default();
     let mut last_feedback = 0;
     let mut silence = silence_run::Sender::default();
@@ -3185,6 +3044,9 @@ fn transmit_with_clock_guarded(
             )
         };
         if previous != peer || measured_generation != generation {
+            #[cfg(target_os = "linux")]
+            { consumed_loss = None; }
+            heartbeat_retry.clear();
             repair.reset();
             last_primary = None;
             overlap_units = 0;
@@ -3211,6 +3073,7 @@ fn transmit_with_clock_guarded(
         let mut capture_deadline = None;
         if let Some(peer) = peer {
             if s.playback_owner.retained() {
+                heartbeat_retry.clear();
                 let current = || {
                     !s.stopped.load(Ordering::Acquire)
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
@@ -3272,10 +3135,15 @@ fn transmit_with_clock_guarded(
                 };
                 if fresh_feedback && !recovering {
                     control.observe(feedback as u16, sampled.zip(fresh_rtt));
+                    #[cfg(target_os = "linux")]
+                    { consumed_loss = AgeStamp::from_ns(receipt.received_ns).map(|at| (feedback as u16, at)); }
                 }
             }
             let input_source = s.capture_source.load(Ordering::Acquire);
             if input_source != previous_source {
+                // Feedback is consumed before the capture source is sampled.
+                #[cfg(target_os = "linux")]
+                { consumed_loss = None; }
                 last_primary = None;
                 overlap_units = 0;
                 encoder.reset();
@@ -3300,6 +3168,7 @@ fn transmit_with_clock_guarded(
                     continue 'session;
                 }
                 if recovering != s.return_path.recovering(generation) {
+                    heartbeat_retry.clear();
                     continue 'session;
                 }
                 let capture_scope = s.return_scope(generation, input_source);
@@ -3681,12 +3550,34 @@ fn transmit_with_clock_guarded(
                     );
                     let sent_at = clock();
                     last_primary = Some(sent_at);
-                    let sent_encoding = Some(SentEncoding {
+                    let sent_encoding = SentEncoding {
                         generation,
                         source: input_source,
                         codec,
                         bitrate: encoding.bitrate() as u32,
-                    });
+                    };
+                    #[cfg(target_os = "linux")]
+                    {
+                        let loss = SenderLossDiagnostic {
+                            consumed: if recovering { None } else { consumed_loss },
+                            opus_expected_loss_pct: encoder.configured_opus_loss_pct(),
+                        };
+                        let published = Some((sent_encoding, loss));
+                        if published != last_published_loss {
+                            // A paused status reader must never delay the next primary.
+                            // Suppress older evidence if we cannot publish this change.
+                            let evidence = &s.audio_evidence;
+                            if let Ok(mut slot) = evidence.sent_loss.try_lock() {
+                                *slot = published;
+                                evidence.sent_loss_current.store(true, Ordering::Release);
+                                last_published_loss = published;
+                            } else {
+                                evidence.sent_loss_current.store(false, Ordering::Release);
+                                last_published_loss = None;
+                            }
+                        }
+                    }
+                    let sent_encoding = Some(sent_encoding);
                     if last_encoding != sent_encoding {
                         *s.sent_encoding.lock().unwrap() = sent_encoding;
                         last_encoding = sent_encoding;
@@ -3742,7 +3633,18 @@ fn transmit_with_clock_guarded(
             } else {
                 recovery_hello = None;
             }
-            let heartbeat_scope=s.return_scope(generation, input_source);
+            let heartbeat_scope = s.return_scope(generation, input_source);
+            let retry_scope = (!recovering && !s.playback_owner.retained()).then_some(heartbeat_scope);
+            heartbeat_retry.retain_scope(retry_scope);
+            let retry_current = || {
+                !s.stopped.load(Ordering::Acquire)
+                    && s.connected.load(Ordering::Acquire)
+                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && !s.playback_owner.retained()
+                    && !s.return_path.recovering(generation)
+                    && heartbeat_scope
+                        == s.return_scope(generation, s.capture_source.load(Ordering::Acquire))
+            };
             let nudge = s.return_path.take_nudge(heartbeat_scope,|| evidence_time(clock()));
             if heartbeat <= now || nudge {
                 let same_source = || {
@@ -3750,7 +3652,7 @@ fn transmit_with_clock_guarded(
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
                         && (!nudge || s.return_scope(generation,input_source)==heartbeat_scope)
                 };
-                s.send_heartbeat(
+                let handoff = s.send_heartbeat(
                     peer.addr,
                     if nudge || recovering {None} else {silence.take_checkpoint()},
                     nudge || recovering,
@@ -3767,6 +3669,27 @@ fn transmit_with_clock_guarded(
                     generation,
                 );
                 heartbeat = now + HEARTBEAT;
+                let retry_scope = retry_scope.filter(|_| {
+                    !nudge && handoff == heartbeat_retry::PingHandoff::Failed && retry_current()
+                });
+                heartbeat_retry.record_regular(retry_scope, heartbeat, handoff, &clock);
+            } else if heartbeat_retry.take_due(heartbeat, &clock) {
+                // A retry sends a plain Ping and leaves the regular deadline intact.
+                let before_regular = || retry_current() && clock() < heartbeat;
+                s.send_heartbeat(
+                    peer.addr,
+                    None,
+                    true,
+                    #[cfg(test)]
+                    virtual_wire_clock.then(&clock),
+                    &before_regular,
+                    |addr, kind, body| {
+                        send(addr, kind, body, Some(&|attempt| {
+                            matches!(attempt, AudioAttempt::First) && before_regular()
+                        }))
+                    },
+                    generation,
+                );
             }
             let now = clock();
             let mut send_control = |kind, payload: &[u8]| {
@@ -3868,7 +3791,10 @@ fn transmit_with_clock_guarded(
             }
         }
         let now = clock();
-        let delay = heartbeat.min(capture_deadline.unwrap_or(heartbeat)).saturating_duration_since(now);
+        let heartbeat_wake = heartbeat_retry.next_wake(heartbeat);
+        let delay = heartbeat_wake
+            .min(capture_deadline.unwrap_or(heartbeat_wake))
+            .saturating_duration_since(now);
         wait(if peer.is_some() {
             delay
                 .min(repair.repeat_wait(evidence_time(now)))
@@ -4481,8 +4407,7 @@ impl Receiver {
         &mut self,
         s: &Shared,
         payload: &[u8],
-        #[cfg(feature = "audio-latency")] tag: Option<latency::AudioTag>,
-        #[cfg(not(feature = "audio-latency"))] tag: Option<codec::AudioTag>,
+        tag: Option<codec::AudioTag>,
         repeat: bool,
         ingress: EvidenceTime,
         #[cfg(test)] received_at: Option<Instant>,
@@ -4497,23 +4422,15 @@ impl Receiver {
         let now = received_at.unwrap_or_else(return_probe::control_now);
         #[cfg(not(test))]
         let now = return_probe::control_now();
-        // Preserve the original receive scope even if this unit has no tag.
-        // A tagged upgrade cannot acquire a successor presentation scope.
-        #[cfg(feature = "audio-latency")]
-        let presentation = s.latency.presentation_admission(self.returns.generation);
-        #[cfg(feature = "audio-latency")]
-        let tag = tag.map(|tag| latency::ReceivedAudioTag::new(tag, presentation));
         let mut arrival =
             self.opus
-                .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress),
-                    #[cfg(feature = "audio-latency")] presentation);
+                .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
         if arrival == codec::Arrival::SettleBeforeRestart {
             // Retire the old, already-published interval before an intake can
             // reset predictive state. Re-evaluate the same authenticated packet
             // against the resulting source cursor.
             self.schedule_opus_with_budget(s, now, 1);
-            arrival = self.opus.ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress),
-                #[cfg(feature = "audio-latency")] presentation);
+            arrival = self.opus.ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
             debug_assert_ne!(arrival, codec::Arrival::SettleBeforeRestart);
         }
         match arrival {
@@ -4682,14 +4599,16 @@ impl Receiver {
                             cursor,
                             written,
                             pcm.len(),
-                            tag.filter(|tag| s.latency.presentation_current(tag.commitment)),
+                            tag,
                             epoch,
                             route_epoch,
                         );
                         #[cfg(feature = "receive-burst-diagnostics")]
                         if let Some(tag) = _accepted {
-                            if let Some(generation) = s.receive_burst.tag_window_generation() {
-                                let output = s.latency.output_timing_generation();
+                            if let (Some(generation), Some(output)) = (
+                                s.receive_burst.tag_window_generation(),
+                                s.latency.output_timing_generation(),
+                            ) {
                                 enqueue_start = Some((generation, tag, output, monotonic_ns()));
                             }
                         }
@@ -4700,7 +4619,7 @@ impl Receiver {
                     // The FIFO release-store lies between these two worker clock
                     // reads, even when the worker was preempted on either side.
                     let after_ns = monotonic_ns();
-                    if s.latency.output_timing_generation() == output {
+                    if s.latency.output_timing_generation() == Some(output) {
                         s.receive_burst
                             .tag_enqueued(generation, tag, before_ns, after_ns, output);
                     }
@@ -4900,7 +4819,6 @@ impl Receiver {
             {
                 let ages = s.transition_at(&self.activity, Instant::now());
                 s.remote_disconnected.store(true, Ordering::Release);
-                s.retire_capture_provenance();
                 s.stopped.store(true, Ordering::Release);
                 s.set_peer_with_ages(None, ages);
             }
@@ -5376,329 +5294,6 @@ fn receive(s: &Shared, decoder: codec::PrimaryDecoder) {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod capture_grant_admission_tests {
-    use super::*;
-
-    fn unbound_session() -> Session {
-        let mut session = Session::start(Config {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            mode: Mode::Host,
-            key: PairingKey::generate().unwrap(),
-        }).unwrap();
-        session.shutdown();
-        assert!(session.workers.lock().unwrap().is_none());
-        // Construct workerless private test state only after workers are joined
-        // and exclusive custody is proven. No grant escaped this fixture setup;
-        // public shutdown and its terminal metadata fence remain irreversible.
-        let inner = Arc::get_mut(&mut session.inner).expect("joined workers retain no Shared owner");
-        inner.capture_authority = capture_grant::Authority::new(inner.wire.epoch);
-        inner.capture_binding.store(0, Ordering::Release);
-        inner.stopped.store(false, Ordering::Release);
-        session
-    }
-
-    fn owned_session() -> (Session, Peer) {
-        let session = unbound_session();
-        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
-        session.inner.set_peer(Some(peer));
-        (session, peer)
-    }
-
-    #[test]
-    fn activation_grant_requires_first_committed_destination() {
-        let session = unbound_session();
-        let premature = session.capture_grant();
-        assert!(session.capture_activation_grant().is_none());
-        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
-        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
-            assert!(session.capture_activation_grant().is_none());
-        });
-        let committed = session.capture_activation_grant().unwrap();
-        assert_ne!(premature, committed);
-        assert_eq!(session.inner.capture_authority.status(premature), capture_grant::GrantStatus::Retired);
-        assert_eq!(session.inner.capture_authority.status(committed), capture_grant::GrantStatus::Current);
-    }
-
-    #[test]
-    fn activation_ended_distinguishes_wait_renewal_and_terminal_fence() {
-        let session = unbound_session();
-        assert!(!session.capture_activation_ended());
-        assert!(session.capture_activation_grant().is_none());
-        let peer = Peer { addr: "127.0.0.1:1".parse().unwrap(), epoch: [7; 16] };
-        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
-            assert!(!session.capture_activation_ended());
-            assert!(session.capture_activation_grant().is_none());
-        });
-        session.revoke_capture_handoff();
-        assert!(!session.capture_activation_ended());
-        session.retire_capture_source();
-        assert!(!session.capture_activation_ended());
-        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
-            assert!(!session.capture_activation_ended());
-            assert!(session.capture_activation_grant().is_none());
-        });
-        assert!(session.capture_activation_grant().is_some());
-        session.inner.retire_capture_provenance();
-        assert!(!session.inner.stopped.load(Ordering::Acquire));
-        assert!(session.capture_activation_ended());
-        session.retire_capture_source();
-        assert!(session.capture_activation_ended());
-        assert!(session.capture_activation_grant().is_none());
-    }
-
-    #[test]
-    fn stable_source_grant_does_not_override_paused_transport_admission() {
-        let (session, _) = owned_session();
-        let original = session.capture_activation_grant().unwrap();
-        session.inner.connected.store(false, Ordering::Release);
-        assert_eq!(session.capture_grant(), original);
-        assert_eq!(session.capture_activation_grant(), Some(original));
-        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(120);
-        assert_eq!(session.push_capture_with_provenance(&[123; 120 * CHANNELS], &proof), 0);
-        assert_eq!(session.inner.capture.len(), 0);
-    }
-
-    #[test]
-    fn different_selected_peer_cannot_adopt_an_inflight_acquisition() {
-        for replace_epoch in [false, true] {
-            let (session, peer) = owned_session();
-            let original = session.capture_activation_grant().unwrap();
-            let binding = session.inner.capture_binding.load(Ordering::Acquire);
-            let acquired = session.begin_capture_with_grant(&CaptureProducer::new(), original);
-            let replacement = if replace_epoch {
-                Peer { epoch: [8; 16], ..peer }
-            } else {
-                Peer { addr: "127.0.0.1:2".parse().unwrap(), ..peer }
-            };
-            session.inner.set_peer(Some(replacement));
-            let current = session.capture_activation_grant().unwrap();
-            assert_ne!(current, original);
-            let completed = acquired.finish(120);
-            assert!(completed.contains_grant(original));
-            assert!(!completed.contains_grant(current));
-            assert!(completed.from_binding(binding));
-            assert!(!completed.grants_current(&session.inner.capture_authority));
-            assert_eq!(session.inner.capture_authority.status(current), capture_grant::GrantStatus::Current);
-        }
-    }
-
-    #[test]
-    fn real_unknown_timing_backlog_and_grant_survive_same_peer_renewal() {
-        let (session, peer) = owned_session();
-        let producer = CaptureProducer::new();
-        let grant = session.capture_grant();
-        assert_eq!(session.capture_activation_grant(), Some(grant));
-        assert_eq!(session.inner.capture_authority.status(grant), capture_grant::GrantStatus::Current);
-        let provenance = session.begin_capture_with_grant(&producer, grant).finish(480);
-        let source = std::array::from_fn::<_, { 480 * CHANNELS }, _>(|n| (n % 97) as i16 - 48);
-        assert_eq!(session.push_capture_with_provenance(&source, &provenance), source.len());
-        let binding = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
-        session.inner.set_peer(Some(peer));
-        let renewed = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
-        assert_ne!(renewed, binding);
-        assert_eq!(session.capture_grant(), grant);
-        assert_eq!(session.capture_activation_grant(), Some(grant));
-        assert_eq!(session.inner.capture.len(), source.len());
-        let mut output = [0; 480 * CHANNELS];
-        let mut ranges = Vec::new();
-        let read = session.inner.capture.pop_with_provenance(&mut output, &mut ranges, 0);
-        assert_eq!(read, source.len());
-        assert_eq!(output, source);
-        let mut captured = 0;
-        for range in ranges {
-            match range {
-                capture_queue::CaptureRange::Captured { scalars, provenance: Some(proof) } => {
-                    assert_eq!(proof.frames(), scalars.len() / CHANNELS);
-                    assert!(proof.contains_grant(grant));
-                    assert!(proof.from_binding(binding));
-                    assert!(!proof.from_binding(renewed));
-                    captured += scalars.len();
-                }
-                _ => panic!("ordinary captured input lost its acquisition coverage"),
-            }
-        }
-        assert_eq!(captured, source.len());
-    }
-
-    #[test]
-    fn acquisition_before_source_revoke_never_adopts_the_reenabled_grant() {
-        let (session, _) = owned_session();
-        let producer = CaptureProducer::new();
-        let original = session.capture_grant();
-        let in_flight = session.begin_capture_with_grant(&producer, original);
-        session.revoke_capture_handoff();
-        assert!(session.capture_activation_grant().is_none());
-        let revoked = session.capture_grant();
-        assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
-        assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
-        // Models the original blocked read completing during platform quiescence.
-        let source = [321; 120 * CHANNELS];
-        let late = in_flight.finish(120);
-        assert_eq!(session.push_capture_with_provenance(&source, &late), 0);
-        session.retire_capture_source();
-        let replacement = session.capture_grant();
-        assert_ne!(replacement, original);
-        assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
-        assert_eq!(session.inner.capture_authority.status(revoked), capture_grant::GrantStatus::Retired);
-        assert_eq!(session.inner.capture_authority.status(replacement), capture_grant::GrantStatus::Current);
-        assert_eq!(session.capture_activation_grant(), Some(replacement));
-        let new_producer = CaptureProducer::new();
-        let current = session.begin_capture_with_grant(&new_producer, replacement).finish(120);
-        assert_eq!(session.push_capture_with_provenance(&source, &current), source.len());
-        let mut output = [0; 120 * CHANNELS];
-        let mut ranges = Vec::new();
-        let read = session.inner.capture.pop_with_provenance(&mut output, &mut ranges, 0);
-        assert_eq!(read, source.len());
-        assert_eq!(output, source);
-    }
-
-    #[test]
-    fn acquisition_during_peer_announcement_has_no_committed_binding() {
-        let (session, peer) = owned_session();
-        let producer = CaptureProducer::new();
-        let original = session.capture_grant();
-        let before = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
-        let mut observed = None;
-        session.inner.publish_peer(Some(peer), TransitionAges::default(), || {
-            let generation = session.inner.audio_evidence.link_generation.load(Ordering::Acquire);
-            assert_ne!(generation, before);
-            assert_eq!(session.inner.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TRANSITION);
-            assert!(session.capture_activation_grant().is_none());
-            let proof = session.begin_capture_with_grant(&producer, original).finish(1);
-            assert!(proof.contains_grant(original));
-            assert!(!proof.from_binding(before));
-            assert!(!proof.from_binding(generation));
-            observed = Some(generation);
-        });
-        let generation = observed.unwrap();
-        assert_eq!(session.capture_grant(), original);
-        assert_eq!(session.capture_activation_grant(), Some(original));
-        let after = session.begin_capture_with_grant(&producer, original).finish(1);
-        assert!(after.from_binding(generation));
-    }
-
-    #[test]
-    fn expired_capture_read_cannot_reuse_the_preceding_units_provenance() {
-        let (session, _) = owned_session();
-        let producer = CaptureProducer::new();
-        let proof = session.begin_capture(&producer).finish(480);
-        assert_eq!(session.push_capture_with_provenance(&[123; 480 * CHANNELS], &proof), 480 * CHANNELS);
-        let shared = &session.inner;
-        let source = shared.capture_source.load(Ordering::Acquire);
-        let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
-        let mut pcm = [0; 480 * CHANNELS];
-        assert!(matches!(shared.next_capture_unit_after(
-            &mut pcm, source, generation, false, None, Instant::now,
-        ), CapturePacket::Ready));
-        assert!(!shared.capture_reader.lock().unwrap().provenance().is_empty());
-        assert!(matches!(shared.next_capture_unit_after(
-            &mut pcm, source.wrapping_add(1), generation, false, None, Instant::now,
-        ), CapturePacket::Expired));
-        assert!(shared.capture_reader.lock().unwrap().provenance().is_empty());
-    }
-
-    #[test]
-    fn terminal_retirement_withholds_capture_authority_before_worker_join() {
-        for expired_transport in [true, false] {
-            let (session, peer) = owned_session();
-            let original = session.capture_grant();
-            let binding = session.inner.capture_binding.load(Ordering::Acquire);
-            assert_ne!(binding, 0);
-            if expired_transport {
-                assert_eq!(session.try_retire_expired_transport(), Some(SoftTimeoutState::Keep));
-            } else {
-                assert_eq!(session.try_retire_if_unbound(), Some(UnboundRetirement::Bound(peer.addr)));
-            }
-            assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Current);
-            // The receiver publishes an accepted Goodbye before platform code
-            // retires and joins the session. Exercise that actual admission seam.
-            session.inner.remote_disconnected.store(true, Ordering::Release);
-            if expired_transport {
-                assert_eq!(session.try_retire_expired_transport(), Some(SoftTimeoutState::RemoteDisconnected));
-            } else {
-                assert_eq!(session.try_retire_if_unbound(), Some(UnboundRetirement::RemoteDisconnected));
-            }
-            assert!(session.inner.stopped.load(Ordering::Acquire));
-            assert!(session.capture_activation_grant().is_none());
-            assert_eq!(session.inner.capture_authority.status(original), capture_grant::GrantStatus::Retired);
-            assert_eq!(session.inner.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
-            let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
-            assert!(proof.contains_grant(original));
-            assert!(!proof.from_binding(binding));
-            // A later platform teardown must not publish a new live authority.
-            session.retire_capture_source();
-            let after_teardown = session.inner.capture_authority.grant();
-            assert_eq!(session.inner.capture_authority.status(after_teardown), capture_grant::GrantStatus::Retired);
-        }
-    }
-
-    #[test]
-    fn terminal_fence_cannot_be_reopened_before_stopped_is_published() {
-        let (session, peer) = owned_session();
-        let shared = &session.inner;
-        let original = session.capture_grant();
-        let stale = shared.capture_authority.retire().unwrap();
-        let newer = shared.capture_authority.retire().unwrap();
-        shared.retire_capture_provenance();
-        assert!(!shared.stopped.load(Ordering::Acquire));
-        assert!(!shared.capture_authority.publish(stale));
-        assert!(!shared.capture_authority.publish(newer));
-        assert!(shared.capture_authority.retire().is_none());
-        // Deterministically execute the competing teardown in the interval
-        // between the terminal fence and its caller publishing stopped=true.
-        session.retire_capture_source();
-        assert_eq!(shared.capture_authority.status(original), capture_grant::GrantStatus::Retired);
-        assert_eq!(shared.capture_authority.status(shared.capture_authority.grant()), capture_grant::GrantStatus::Retired);
-        shared.set_peer(Some(peer));
-        assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
-        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
-        let generation = shared.audio_evidence.link_generation.load(Ordering::Acquire);
-        assert!(!proof.from_binding(generation));
-        shared.stopped.store(true, Ordering::Release);
-    }
-
-    #[test]
-    fn terminal_fence_during_announcement_defeats_pending_binding_commit() {
-        let (session, peer) = owned_session();
-        let shared = &session.inner;
-        let original = session.capture_grant();
-        let replacement = Peer { epoch: [8; 16], ..peer };
-        shared.publish_peer(Some(replacement), TransitionAges::default(), || {
-            assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TRANSITION);
-            shared.retire_capture_provenance();
-            assert!(!shared.stopped.load(Ordering::Acquire));
-        });
-        assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
-        assert_eq!(shared.capture_authority.status(original), capture_grant::GrantStatus::Retired);
-        assert_eq!(shared.capture_authority.status(shared.capture_authority.grant()), capture_grant::GrantStatus::Retired);
-        shared.stopped.store(true, Ordering::Release);
-    }
-
-    #[test]
-    fn binding_exhaustion_cannot_requalify_provenance_after_generation_wrap() {
-        let (session, peer) = owned_session();
-        let shared = &session.inner;
-        let original = session.capture_grant();
-        shared.audio_evidence.link_generation.store(CAPTURE_BINDING_TERMINATED - 1, Ordering::Release);
-        for expected in [CAPTURE_BINDING_TERMINATED, u64::MAX, 0, 1] {
-            shared.set_peer(Some(peer));
-            assert_eq!(shared.audio_evidence.link_generation.load(Ordering::Acquire), expected);
-            assert_eq!(shared.capture_binding.load(Ordering::Acquire), CAPTURE_BINDING_TERMINATED);
-            assert!(session.capture_activation_grant().is_none());
-            assert_eq!(session.capture_grant(), original);
-            assert!(!session.capture_activation_ended());
-            let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(1);
-            assert!(proof.contains_grant(original));
-            assert!(!proof.from_binding(expected));
-        }
-        // Metadata exhaustion must not retire the active source or suppress
-        // ordinarily authorized PCM through the existing admission path.
-        let proof = session.begin_capture_with_grant(&CaptureProducer::new(), original).finish(120);
-        assert_eq!(session.push_capture_with_provenance(&[123; 120 * CHANNELS], &proof), 120 * CHANNELS);
-    }
-}
 
 // Read the consumer cursor first: a concurrent read then only increases free
 // space. The producer write cursor and reset floor are stable under publication.

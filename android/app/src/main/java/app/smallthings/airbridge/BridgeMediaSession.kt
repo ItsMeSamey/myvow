@@ -10,6 +10,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.SystemClock
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 internal fun BridgeSnapshot.receivesRemoteMedia() =
@@ -17,8 +18,10 @@ internal fun BridgeSnapshot.receivesRemoteMedia() =
         stats?.peer != null && !stats.playbackFailed
 
 internal fun selectSystemPlayer(players: List<RemoteMediaPlayer>, previous: Long?): RemoteMediaPlayer? {
-    val current = players.firstOrNull { it.id == previous }
-    return current?.takeIf { it.playing } ?: players.filter { it.playing }.minByOrNull { it.id } ?: current
+    val current = players.firstOrNull { it.id == previous && it.playbackKnown }
+    return current?.takeIf { it.playing }
+        ?: players.filter { it.playbackKnown && it.playing }.minByOrNull { it.id }
+        ?: current
 }
 
 /** Source metadata can describe a quiet passage. Unidentified playback needs recent signal. */
@@ -137,6 +140,12 @@ internal class BridgeMediaSession(
     },
     private val metadataPublished: (Boolean) -> Unit = {},
 ) : AutoCloseable {
+    // A failed framework presentation can be rebuilt from fresh rows. Only the
+    // identity of the last successfully presented named player survives discard.
+    private class PublishedPlayer(link: RemoteMediaLink, val id: Long) {
+        val owner = WeakReference(link)
+    }
+    private var publishedPlayer: PublishedPlayer? = null
     private var session: MediaSession? = null
     private var owner: RemoteMediaLink? = null
     private var player: RemoteMediaPlayer? = null
@@ -163,7 +172,13 @@ internal class BridgeMediaSession(
         val hasRecentSignal = audio.observe(stats.receivedPackets, stats.receivedSignalPackets, SystemClock.elapsedRealtime())
         val link = snapshot.remoteMediaOwner?.takeIf { snapshot.remoteMedia.supported && BridgeRuntime.mediaLink === it }
         val players = if (link != null) snapshot.remoteMedia.players else emptyList()
-        val selected = selectSystemPlayer(players, player?.id?.takeIf { owner === link })
+        val previous = publishedPlayer
+        if (previous != null &&
+            (previous.owner.get() !== link || players.none { it.id == previous.id && it.playbackKnown })
+        ) {
+            publishedPlayer = null
+        }
+        val selected = selectSystemPlayer(players, publishedPlayer?.id)
             ?.takeIf { audio.receivedAudio }
         val next = selected ?: if (hasRecentSignal) {
             val name = snapshot.plan?.peerName?.takeIf { it.isNotBlank() } ?: stats.peer.orEmpty()
@@ -222,25 +237,42 @@ internal class BridgeMediaSession(
             .setState(state, next.displayedPositionMs ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                 if (next.playing) 1f else 0f).build())
         val changed = replacing || old?.copy(positionMs = next.positionMs) != next || sourceCount != nextCount
+        val previousCount = sourceCount
         sourceCount = nextCount
         if (changed) {
-            val metadata = MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, next.title ?: next.label)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, next.title ?: next.label)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subtitle(next))
-            next.artist?.let { metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, it) }
-            next.artwork?.let { metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
-            next.displayedDurationMs?.let { metadata.putLong(MediaMetadata.METADATA_KEY_DURATION, it) }
-            media.setMetadata(metadata.build())
-            if (replacing || old?.artwork !== next.artwork) metadataPublished(next.artwork != null)
+            publishMetadataIfChanged(media, if (replacing) null else old, previousCount, next)
         }
         if (!media.isActive) media.isActive = true
+        if (link != null && selected != null && selected.id != 0L && publishedPlayer?.id != selected.id &&
+            session === media && owner === link && player === next
+        ) {
+            publishedPlayer = PublishedPlayer(link, selected.id)
+        }
         return changed
     }
 
-    private fun subtitle(value: RemoteMediaPlayer): String {
+    private fun publishMetadataIfChanged(
+        media: MediaSession, old: RemoteMediaPlayer?, previousCount: Int, next: RemoteMediaPlayer,
+    ) {
+        val title = next.title ?: next.label
+        val displaySubtitle = subtitle(next)
+        if (old != null && (old.title ?: old.label) == title && subtitle(old, previousCount) == displaySubtitle &&
+            old.artist == next.artist && old.displayedDurationMs == next.displayedDurationMs && old.artwork === next.artwork
+        ) return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, displaySubtitle)
+        next.artist?.let { metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, it) }
+        next.artwork?.let { metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
+        next.displayedDurationMs?.let { metadata.putLong(MediaMetadata.METADATA_KEY_DURATION, it) }
+        media.setMetadata(metadata.build())
+        if (old == null || old.artwork !== next.artwork) metadataPublished(next.artwork != null)
+    }
+
+    private fun subtitle(value: RemoteMediaPlayer, count: Int = sourceCount): String {
         val label = listOfNotNull(value.artist, value.label).distinct().joinToString(" · ")
-        return if (sourceCount > 1) "$label +${sourceCount - 1}" else label
+        return if (count > 1) "$label +${count - 1}" else label
     }
 
     fun decorate(builder: Notification.Builder, open: PendingIntent) {
@@ -295,6 +327,7 @@ internal class BridgeMediaSession(
     }
 
     override fun close() {
+        publishedPlayer = null
         releaseSession()
         peerId = null
         audio.reset()

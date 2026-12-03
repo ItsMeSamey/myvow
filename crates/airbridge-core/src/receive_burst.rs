@@ -1133,7 +1133,6 @@ mod tests {
             let stamp = crate::latency::monotonic_ns() - (3 - i) * 1_000_000;
             let tag = LocatedTag {
                 cursor: 2 * i as usize,
-                commitment: Some(crate::latency::PresentationCommitment::for_test()),
                 epoch: 0,
                 route_epoch: 3,
                 timing: CaptureTiming {

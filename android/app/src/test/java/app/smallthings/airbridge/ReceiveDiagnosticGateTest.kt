@@ -8,34 +8,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReceiveDiagnosticGateTest {
-    @Test fun pendingCaptureCannotOwnReceiveOnlyDiagnostics() {
-        val selected = DesiredLink(NearbyDevice("capture-owner", "Fixture"), SessionPlan(null, true), true, true)
-        val routes = LatencyRoutes()
-        val ready = BridgeSnapshot(
-            phase = Phase.CONNECTED, plan = SessionPlan(null, true),
-            appliedLatencyRoutes = routes, sampledLatencyRoutes = routes,
-            stats = NativeStats(
-                peer = "fixture", sentPackets = 0, receivedPackets = 0,
-                sentSignalPackets = 0, receivedSignalPackets = 0, lostPackets = 0, latePackets = 0,
-                playbackUnderruns = 0, queuedFrames = 0, deviceOutputBufferFrames = 0,
-                rttMs = 0f, audioErrorPermille = 0, remoteDisconnected = false,
-                playbackFailed = false, microphoneFailed = false,
-            ),
-        )
-        val previous = BridgeRuntime.desiredLink
-        try {
-            BridgeRuntime.desiredLink = selected
-            BridgeRuntime.updateReceiveDiagnosticRoute(selected, ready)
-            assertSame(selected, BridgeRuntime.receiveDiagnosticRoute?.peer)
-            BridgeRuntime.updateReceiveDiagnosticRoute(selected, ready.copy(captureOpeningSource = AudioSource.PLAYBACK))
-            assertNull(BridgeRuntime.receiveDiagnosticRoute)
-            BridgeRuntime.updateReceiveDiagnosticRoute(selected, ready)
-            assertSame(selected, BridgeRuntime.receiveDiagnosticRoute?.peer)
-        } finally {
-            BridgeRuntime.desiredLink = previous
-        }
-    }
-
     private val handle = 11L
     private val scope = ReceiveBurstScope(10L, 20L, 30L, 40L, 50L, 60L)
     private val start = 100L

@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airbridge_core::{AudioRoute, CaptureAcquisition, CaptureProvenance, CaptureTiming, PlaybackOwner, Session, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
+use airbridge_core::{AudioRoute, CaptureTiming, PlaybackOwner, Session, CHANNELS, PACKET_FRAMES, SAMPLE_RATE};
 use libpulse_binding::{
     callbacks::ListResult,
     context::{
@@ -631,18 +631,18 @@ impl Drop for Worker {
 
 fn run(session: &Session, signals: &Signals) -> io::Result<()> {
     let mut context_retry_at = Instant::now();
-    while !signals.stop.load(Relaxed) {
+    // Device streams belong to this worker and survive address migration.
+    let cancelled = || {
+        signals.stop.load(Acquire)
+            || !session.has_bound_peer()
+            || (session.is_outgoing_paused() && !session.is_receive_only())
+    };
+    run_audio_worker(signals, &cancelled, || {
         signals.phase.store(Phase::Waiting as u8, Relaxed);
-        if !session.has_bound_peer() {
+        if cancelled() {
             thread::park_timeout(Duration::from_millis(20));
-            continue;
+            return Ok(());
         }
-        // The same authenticated session can migrate to a new remote address. Its
-        // local audio streams only need reopening after an actual loss of the link.
-        let cancelled = || {
-            signals.stop.load(Acquire) || !session.has_bound_peer()
-                || (session.is_outgoing_paused() && !session.is_receive_only())
-        };
         let (route, capture_revoked, _) = signals.take_route();
         if capture_revoked {
             session.retire_capture_source();
@@ -653,15 +653,29 @@ fn run(session: &Session, signals: &Signals) -> io::Result<()> {
                 discard_playback(session);
                 thread::park_timeout(Duration::from_millis(10));
             }
-            continue;
+            return Ok(());
         }
         signals.phase.store(Phase::Opening as u8, Relaxed);
         let result = run_paired(session, route, signals, &cancelled, &mut context_retry_at);
-        session.invalidate_presentation_latency();
+        session.notify_output_presentation_change(false);
         session.retire_capture_source();
         signals.reset_status();
-        if let Err(error) = result {
-            if !cancelled() {
+        result
+    })
+}
+
+fn run_audio_worker(
+    signals: &Signals,
+    cancelled: impl Fn() -> bool,
+    mut turn: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    while !signals.stop.load(Acquire) {
+        if let Err(error) = turn() {
+            // The peer may already be rebound when the interrupted open unwinds.
+            let opening_cancelled = error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<PulseOpeningCancelled>());
+            if !opening_cancelled && !cancelled() {
                 signals.fail_selected(&error);
                 return Err(error);
             }
@@ -721,7 +735,6 @@ impl ActiveCapture {
         pcm: &[i16],
         accepted: usize,
         stamp: Option<CaptureTiming>,
-        provenance: &CaptureProvenance,
         discontinuity: bool,
         now: Instant,
     ) {
@@ -737,7 +750,7 @@ impl ActiveCapture {
         } else if self.last_signal.is_some() {
             self.history
                 .get_or_insert_with(Default::default)
-                .record_sent(pcm, stamp, provenance);
+                .record_sent(pcm, stamp);
         }
     }
 
@@ -893,7 +906,7 @@ fn run_paired(
                     AudioRoute::Receive => {
                         playback_owner = None;
                         preroll = Some(session.begin_playback_preroll());
-                        session.invalidate_presentation_latency();
+                        session.notify_output_presentation_change(false);
                     }
                 }
                 if route == AudioRoute::Send {
@@ -957,7 +970,7 @@ fn run_paired(
                 if capture
                     .stream
                     .as_mut()
-                    .is_none_or(|raw| raw.capture_discontinuity(session))
+                    .is_none_or(|raw| raw.capture_discontinuity())
                 {
                     transfer.history.reset_capture();
                 }
@@ -965,7 +978,7 @@ fn run_paired(
                 #[cfg(test)]
                 let lengths = transfer.history.history_lengths();
                 let warmed = mix.warmed();
-                let aligned = warmed && transfer.history.take_suffix(now_ns, |_, _, _| 0);
+                let aligned = warmed && transfer.history.take_suffix(now_ns, |_, _| 0);
                 let now = Instant::now();
                 let quiet = mix.quiet();
                 let expired = now >= transfer.deadline;
@@ -980,10 +993,10 @@ fn run_paired(
                                 session,
                                 signals,
                                 CapturePath::Aggregate,
-                                |pcm, stamp, provenance, discontinuity| {
-                                    let accepted = submit_capture(session, signals, pcm, stamp, provenance);
+                                |pcm, stamp, discontinuity| {
+                                    let accepted = submit_capture(session, signals, pcm, stamp);
                                     if accepted == pcm.len() && !discontinuity {
-                                        history.record_sent(pcm, stamp, provenance);
+                                        history.record_sent(pcm, stamp);
                                     } else {
                                         history.reset_capture();
                                     }
@@ -1000,7 +1013,7 @@ fn run_paired(
                     let mut transfer = handoff.take().unwrap();
                     let now_ns = airbridge_core::monotonic_ns();
                     let retained =
-                        aligned || (warmed && transfer.history.timed_suffix(now_ns, |_, _, _| 0));
+                        aligned || (warmed && transfer.history.timed_suffix(now_ns, |_, _| 0));
                     #[cfg(test)]
                     record_handoff(
                         if aligned {
@@ -1057,9 +1070,9 @@ fn run_paired(
                         session,
                         signals,
                         CapturePath::Aggregate,
-                        |pcm, stamp, provenance, discontinuity| {
-                            let accepted = submit_capture(session, signals, pcm, stamp, provenance);
-                            sharing.observe(pcm, accepted, stamp, provenance, discontinuity, now);
+                        |pcm, stamp, discontinuity| {
+                            let accepted = submit_capture(session, signals, pcm, stamp);
+                            sharing.observe(pcm, accepted, stamp, discontinuity, now);
                             accepted
                         },
                     )
@@ -1100,7 +1113,7 @@ fn run_paired(
         } else {
             playback_owner = None;
             if playback_was_running {
-                session.invalidate_presentation_latency();
+                session.notify_output_presentation_change(false);
             }
             // A failed first write can consume the opening token before Running is published.
             if preroll.is_none() && playback.device.is_some() {
@@ -1510,6 +1523,32 @@ pub(super) struct Pulse {
     mainloop: Mainloop,
 }
 
+#[derive(Debug)]
+struct PulseOpeningCancelled;
+
+impl fmt::Display for PulseOpeningCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Audio opening interrupted")
+    }
+}
+
+impl std::error::Error for PulseOpeningCancelled {}
+
+fn wait_for_pulse_open(
+    end: Instant,
+    cancelled: &impl Fn() -> bool,
+    timeout: &str,
+    pump: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, PulseOpeningCancelled));
+    }
+    if Instant::now() >= end {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, timeout));
+    }
+    pump()
+}
+
 impl Pulse {
     pub(super) fn connect(cancelled: &impl Fn() -> bool) -> io::Result<Self> {
         let mainloop = Mainloop::new()
@@ -1641,16 +1680,7 @@ impl Pulse {
         cancelled: &impl Fn() -> bool,
         timeout: &str,
     ) -> io::Result<()> {
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Audio opening interrupted",
-            ));
-        }
-        if Instant::now() >= end {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout));
-        }
-        self.pump(10_000)
+        wait_for_pulse_open(end, cancelled, timeout, || self.pump(10_000))
     }
 
     fn pump(&mut self, wait_us: u64) -> io::Result<()> {
@@ -1770,8 +1800,6 @@ impl Pulse {
             stage,
             monitor_index,
             presentation,
-            capture_producer: (!playback).then(airbridge_core::CaptureProducer::new),
-            capture_provenance: None,
             capture_wait: CaptureWait::Ready,
             capture_last_poll: None,
             capture_fragment_offset: 0,
@@ -1855,8 +1883,6 @@ struct SoundStream {
     stage: &'static str,
     monitor_index: Option<u32>,
     presentation: Presentation,
-    capture_producer: Option<airbridge_core::CaptureProducer>,
-    capture_provenance: Option<PinnedCapture>,
     capture_wait: CaptureWait,
     capture_last_poll: Option<Instant>,
     // Bytes already delivered from the current Pulse read index.
@@ -1864,55 +1890,6 @@ struct SoundStream {
     capture_cursor: CaptureCursor,
     playback_started: bool,
     playback_startup: Option<airbridge_core::PlaybackStartup>,
-}
-
-// Pulse keeps a peek pinned until discard; a hole may be split into smaller
-// peeks meanwhile. Retain authority for every previously observed suffix.
-struct PinnedCapture {
-    frames: usize,
-    provenance: CaptureProvenance,
-}
-
-impl PinnedCapture {
-    fn invalidate_position(pending: &mut Option<Self>) {
-        if let Some(old) = pending {
-            // Lost native position must not erase original destination grants.
-            old.provenance = old.provenance.unqualified_frames(old.frames);
-        }
-    }
-
-    fn observe(
-        pending: &mut Option<Self>,
-        frames: usize,
-        acquisition: CaptureAcquisition,
-    ) {
-        if frames == 0 || pending.as_ref().is_some_and(|old| frames <= old.frames) {
-            return;
-        }
-        let observed = acquisition.finish(frames);
-        let provenance = match pending.take() {
-            Some(old) => {
-                let tail = observed
-                    .slice_frames(old.frames, frames - old.frames)
-                    .unwrap_or_else(|| observed.unqualified_frames(frames - old.frames));
-                CaptureProvenance::mix(frames, vec![(0, old.provenance), (old.frames, tail)])
-            }
-            None => observed,
-        };
-        *pending = Some(Self { frames, provenance });
-    }
-
-    fn discarded(pending: &mut Option<Self>, frames: usize) {
-        let Some(old) = pending.take() else { return };
-        if frames < old.frames {
-            *pending = Some(Self {
-                frames: old.frames - frames,
-                provenance: old.provenance
-                    .slice_frames(frames, old.frames - frames)
-                    .unwrap_or_else(|| old.provenance.unqualified_frames(old.frames - frames)),
-            });
-        }
-    }
 }
 
 // The native cursor can expose a loss or rewind. Some providers also drop PCM
@@ -1926,15 +1903,13 @@ struct CaptureCursor {
 }
 
 impl CaptureCursor {
-    fn observe(&mut self, epoch: u64, peek_base: Option<i64>) -> bool {
-        let changed = self.epoch != epoch || self.peek_base.is_some() && self.peek_base != peek_base;
-        if changed {
+    fn observe(&mut self, epoch: u64, peek_base: Option<i64>) {
+        if self.epoch != epoch || self.peek_base.is_some() && self.peek_base != peek_base {
             self.interrupted = true;
         }
         self.epoch = epoch;
         self.previously_anchored |= peek_base.is_some();
         self.peek_base = peek_base;
-        changed
     }
 
     fn before_block(&mut self, unreliable: bool) -> bool {
@@ -1996,50 +1971,36 @@ fn submit_capture(
     signals: &Signals,
     samples: &[i16],
     stamp: Option<CaptureTiming>,
-    provenance: &CaptureProvenance,
 ) -> usize {
     if signals.stop.load(Acquire) || signals.route_changed.load(Acquire) {
         return 0;
     }
     match stamp {
-        Some(stamp) => session.push_capture_timed_with_provenance(samples, stamp, provenance),
-        None => session.push_capture_with_provenance(samples, provenance),
+        Some(stamp) => session.push_capture_timed(samples, stamp),
+        None => session.push_capture(samples),
     }
 }
 
 impl SoundStream {
     // A handoff can hold raw admissions while another stream catches up. Observe
     // any newly reported break even when that next fragment will never be sent.
-    fn capture_discontinuity(&mut self, session: &Session) -> bool {
+    fn capture_discontinuity(&mut self) -> bool {
         self.observe_capture_cursor();
-        let acquisition = session.begin_capture(
-            self.capture_producer.as_ref().expect("native recording owns its capture producer"),
-        );
-        let (unreliable, frames, lost_position) = match self.stream.peek() {
-            Ok(PeekResult::Empty) => (false, None, true),
-            Ok(PeekResult::Data(bytes)) => (bytes.len() % FRAME_BYTES != 0,
-                Some(bytes.len() / FRAME_BYTES), bytes.len() % FRAME_BYTES != 0),
-            Ok(PeekResult::Hole(len)) => (true, Some(len / FRAME_BYTES), len % FRAME_BYTES != 0),
-            Err(_) => (true, None, true),
-        };
-        if let Some(frames) = frames {
-            PinnedCapture::observe(&mut self.capture_provenance, frames, acquisition);
-        }
-        if lost_position {
-            PinnedCapture::invalidate_position(&mut self.capture_provenance);
-        }
         self.capture_cursor.interrupted |= self
             .capture_last_poll
             .is_some_and(|last| last.elapsed() >= CAPTURE_STORAGE_TIME)
-            || unreliable;
+            || match self.stream.peek() {
+                Ok(PeekResult::Empty) => false,
+                Ok(PeekResult::Data(bytes)) => bytes.len() % FRAME_BYTES != 0,
+                Ok(PeekResult::Hole(_)) | Err(_) => true,
+            };
         self.capture_cursor.interrupted
     }
 
     fn observe_capture_cursor(&mut self) -> Option<i64> {
         let base = Presentation::capture_read_index(&mut self.stream);
-        if self.capture_cursor.observe(self.presentation.capture_epoch(), base) {
-            PinnedCapture::invalidate_position(&mut self.capture_provenance);
-        }
+        self.capture_cursor
+            .observe(self.presentation.capture_epoch(), base);
         base
     }
 
@@ -2048,7 +2009,7 @@ impl SoundStream {
             session,
             signals,
             CapturePath::Aggregate,
-            |samples, stamp, provenance, _| submit_capture(session, signals, samples, stamp, provenance),
+            |samples, stamp, _| submit_capture(session, signals, samples, stamp),
         )
     }
 
@@ -2057,7 +2018,7 @@ impl SoundStream {
         session: &Session,
         signals: &Signals,
         path: CapturePath,
-        mut push: impl FnMut(&mut [i16], Option<CaptureTiming>, &CaptureProvenance, bool) -> usize,
+        mut push: impl FnMut(&mut [i16], Option<airbridge_core::CaptureTiming>, bool) -> usize,
     ) -> Result<(), &'static str> {
         // This method is polled even when the provider has no audio ready. A gap
         // longer than its recording window means a stalled worker, not a big graph
@@ -2079,17 +2040,12 @@ impl SoundStream {
         let peeks = if path == CapturePath::ResumedProgram { 64 } else { 8 };
         for _ in 0..peeks {
             let base = self.observe_capture_cursor();
-            let acquisition = session.begin_capture(
-                self.capture_producer.as_ref().expect("native recording owns its capture producer"),
-            );
             let fragment = self.stream.peek().map_err(|_| {
                 self.capture_cursor.interrupted = true;
-                PinnedCapture::invalidate_position(&mut self.capture_provenance);
                 "Reading the selected capture source failed"
             })?;
             let (data, len) = match fragment {
                 PeekResult::Empty => {
-                    PinnedCapture::invalidate_position(&mut self.capture_provenance);
                     if matches!(self.capture_wait, CaptureWait::WaitingUntil(_)) {
                         self.capture_wait = CaptureWait::Ready;
                     }
@@ -2099,10 +2055,6 @@ impl SoundStream {
                 PeekResult::Data(bytes) => (Some(bytes), bytes.len()),
             };
             let aligned = len - len % FRAME_BYTES;
-            PinnedCapture::observe(&mut self.capture_provenance, aligned / FRAME_BYTES, acquisition);
-            if aligned != len {
-                PinnedCapture::invalidate_position(&mut self.capture_provenance);
-            }
             // Data stays pinned until discard. A hole can be split by a later Pulse
             // write, so an already-delivered prefix can span more than one peek.
             let carried = self.capture_fragment_offset.saturating_sub(aligned);
@@ -2147,15 +2099,11 @@ impl SoundStream {
                     }
                 }
                 let interrupted = self.capture_cursor.before_block(unreliable);
-                let original = &self.capture_provenance.as_ref()
-                    .expect("nonempty native fragment has acquisition provenance").provenance;
-                let provenance = original.slice_frames(offset / FRAME_BYTES, count / CHANNELS)
-                    .unwrap_or_else(|| original.unqualified_frames(count / CHANNELS));
                 let accepted = if let Some((fragment, stamp)) = fragment_timing
                     .as_ref()
                     .and_then(|fragment| fragment.stamp(offset).map(|stamp| (fragment, stamp)))
                 {
-                    let accepted = push(&mut samples[..count], Some(stamp), &provenance, interrupted);
+                    let accepted = push(&mut samples[..count], Some(stamp), interrupted);
                     if !measured && accepted > 0 {
                         self.presentation.record_capture_delivery(
                             fragment,
@@ -2166,7 +2114,7 @@ impl SoundStream {
                     }
                     accepted
                 } else {
-                    push(&mut samples[..count], None, &provenance, interrupted)
+                    push(&mut samples[..count], None, interrupted)
                 };
                 self.capture_cursor.interrupted |= accepted != count;
                 dropped += count.saturating_sub(accepted) / CHANNELS;
@@ -2187,10 +2135,8 @@ impl SoundStream {
             self.capture_fragment_offset = carried;
             self.stream.discard().map_err(|_| {
                 self.capture_cursor.interrupted = true;
-                PinnedCapture::invalidate_position(&mut self.capture_provenance);
                 "Releasing a capture buffer failed"
             })?;
-            PinnedCapture::discarded(&mut self.capture_provenance, aligned / FRAME_BYTES);
             self.capture_cursor.discarded(len);
             budget -= consumed - start;
             if budget == 0 {
@@ -2312,6 +2258,86 @@ impl Drop for SoundStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selected_playback() -> Signals {
+        Signals::new(
+            Route {
+                capture: None,
+                playback: Some(Device {
+                    name: "test-speaker".into(),
+                    label: "Test speaker".into(),
+                    kind: DeviceKind::Output,
+                    is_default: false,
+                }),
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn pulse_open_cancelled_before_rebind_retries_same_worker_route() {
+        let signals = selected_playback();
+        let bound = Cell::new(true);
+        let cancelled = || !bound.get() || signals.stop.load(Acquire);
+        let mut attempts = 0;
+        run_audio_worker(&signals, &cancelled, || {
+            attempts += 1;
+            assert_eq!(signals.take_route().0.playback.unwrap().name, "test-speaker");
+            assert!(matches!(signals.control.lock().unwrap().playback, EndpointStatus::Opening));
+            if attempts == 1 {
+                bound.set(false);
+                let result = wait_for_pulse_open(Instant::now(), &cancelled, "test", || {
+                    panic!("cancelled opening must skip the Pulse pump")
+                });
+                assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::Interrupted);
+                bound.set(true);
+                assert!(!cancelled());
+                result
+            } else {
+                signals.stop.store(true, Release);
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn pulse_open_cancelled_by_stop_exits_worker_without_retry() {
+        let signals = selected_playback();
+        let cancelled = || signals.stop.load(Acquire);
+        let mut attempts = 0;
+        run_audio_worker(&signals, &cancelled, || {
+            attempts += 1;
+            signals.stop.store(true, Release);
+            wait_for_pulse_open(Instant::now(), &cancelled, "test", || {
+                panic!("stopped worker must skip the Pulse pump")
+            })
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(matches!(signals.control.lock().unwrap().playback, EndpointStatus::Opening));
+    }
+
+    #[test]
+    fn pulse_worker_reports_native_errors_even_with_interrupted_kind() {
+        for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted] {
+            let signals = selected_playback();
+            let mut attempts = 0;
+            let error = run_audio_worker(&signals, || false, || {
+                attempts += 1;
+                assert_eq!(attempts, 1, "native failure must not retry");
+                wait_for_pulse_open(Instant::now() + OPEN_TIMEOUT, &|| false, "test", || {
+                    Err(io::Error::new(kind, "native audio failed"))
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            let control = signals.control.lock().unwrap();
+            assert!(matches!(&control.playback, EndpointStatus::Failed(message)
+                if message == "native audio failed"));
+        }
+    }
 
     #[test]
     fn source_backed_write_closes_native_startup_before_submission_can_fail() {
@@ -2532,13 +2558,12 @@ mod tests {
         let now = Instant::now();
         let silence = [0; PACKET_SAMPLES];
         let note = [301; PACKET_SAMPLES];
-        let provenance = CaptureProvenance::mix(PACKET_FRAMES, Vec::new());
-        share.observe(&silence, silence.len(), None, &provenance, false, now);
+        share.observe(&silence, silence.len(), None, false, now);
         assert!(share.history.is_none());
-        share.observe(&note, note.len(), None, &provenance, false, now);
+        share.observe(&note, note.len(), None, false, now);
         assert!(!share.wants_recorders());
         for _ in 1..8 {
-            share.observe(&note, note.len(), None, &provenance, false, now);
+            share.observe(&note, note.len(), None, false, now);
         }
         assert!(share.wants_recorders());
         assert!(!share.expire(now + CAPTURE_STORAGE_TIME / 2));
@@ -2551,9 +2576,8 @@ mod tests {
     fn cancelled_receive_keeps_the_same_monitors_raw_cut_without_another_read() {
         let now = Instant::now();
         let mut history = capture_handoff::CaptureHandoff::default();
-        let provenance = CaptureProvenance::mix(1, Vec::new());
-        history.record_sent(&[43, -43], None, &provenance);
-        history.record_isolated(&[45, -45], None, &provenance);
+        history.record_sent(&[43, -43], None);
+        history.record_isolated(&[45, -45], None);
         let transfer = ProgramTransfer {
             history,
             deadline: now + HANDOFF_LIMIT,
@@ -3266,15 +3290,6 @@ mod tests {
         let start = Instant::now();
         let mut local_frame = 0;
         let mut peer_frame = 0;
-        let peer_producer = airbridge_core::CaptureProducer::new();
-        let grant_deadline = Instant::now() + Duration::from_secs(2);
-        let peer_grant = loop {
-            if let Some(grant) = peer.capture_activation_grant() {
-                break grant;
-            }
-            assert!(Instant::now() < grant_deadline, "peer capture authority was not committed");
-            thread::sleep(Duration::from_millis(1));
-        };
         let mut remote_samples = Vec::new();
         let mut local_samples = Vec::new();
         let mut outgoing = [0; PACKET_SAMPLES];
@@ -3322,17 +3337,14 @@ mod tests {
             }
             let due = (start.elapsed().as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
             while peer_frame + PACKET_FRAMES <= due {
-                let acquisition = peer.begin_capture_with_grant(&peer_producer, peer_grant);
                 let pcm = tone(peer_frame, PEER_HZ);
-                let provenance = acquisition.finish(PACKET_FRAMES);
                 if check_timing {
-                    peer.push_capture_timed_with_provenance(
+                    peer.push_capture_timed(
                         &pcm,
                         CaptureTiming {
                             time_ns: monotonic_ns(),
                             uncertainty_ns: 0,
                         },
-                        &provenance,
                     );
                     let timing = peer.pull_playback_timed(&mut outgoing);
                     if let Some(frame_offset) = timing.marker_frame() {
@@ -3346,7 +3358,7 @@ mod tests {
                             .or(captured_by_linux);
                     }
                 } else {
-                    peer.push_capture_with_provenance(&pcm, &provenance);
+                    peer.push_capture(&pcm);
                     peer.pull_playback(&mut outgoing);
                 }
                 remote_samples.extend_from_slice(&outgoing);

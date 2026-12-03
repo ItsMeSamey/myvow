@@ -80,7 +80,6 @@ fn warm(playback: &mut Playback, packets: &[Vec<u8>], start: Instant) {
 #[cfg(feature = "audio-latency")]
 fn source_tag() -> Option<AudioTag> {
     Some(AudioTag {
-        commitment: Some(crate::latency::PresentationCommitment::for_test()),
         frame: 29,
         timing: crate::latency::CaptureTiming {
             time_ns: 15_000_000,
@@ -92,89 +91,6 @@ fn source_tag() -> Option<AudioTag> {
 #[cfg(not(feature = "audio-latency"))]
 fn source_tag() -> Option<AudioTag> {
     None
-}
-
-#[cfg(feature = "audio-latency")]
-#[test]
-fn repeat_scope_changes_do_not_change_audio_or_requalify_original_timing() {
-    use crate::latency::PresentationCommitment;
-    let first = PresentationCommitment::for_test();
-    let successor = first.next_for_test();
-    let packets = packets();
-    for native_before_render in [false, true] {
-        let start = Instant::now();
-        let mut reference = make_playback(start);
-        let mut observed = make_playback(start);
-        warm(&mut reference, &packets, start);
-        warm(&mut observed, &packets, start);
-        let (_, due) = observed.source_deadline_for_test().unwrap();
-        let at = due - JITTER_HOLD;
-        let original = source_tag().unwrap();
-        let mut newer = original;
-        newer.commitment = Some(successor);
-        native(&mut reference, &packets[2], at, Some(original));
-        assert_eq!(observed.ingest_record_at(&packets[2], at, Some(original), true,
-            None, None, Some(first)), Arrival::Repeat);
-        assert_eq!(observed.ingest_record_at(&packets[2], at, Some(newer), true,
-            None, None, Some(successor)), Arrival::Ignored);
-        if native_before_render {
-            assert_eq!(observed.ingest_record_at(&packets[2], at, Some(newer), false,
-                None, None, Some(successor)), Arrival::Accepted { signal: true });
-            assert_eq!(observed.blocks[0].presentation, Some(first));
-        }
-        assert_eq!(render(&mut observed, due), render(&mut reference, due));
-        if !native_before_render {
-            let good = observed.good;
-            assert_eq!(observed.ingest_record_at(&packets[2],
-                due + Duration::from_millis(1), Some(newer), false,
-                None, None, Some(successor)), Arrival::Ignored);
-            assert_eq!(observed.good, good + 1, "commitment must not affect late rate settlement");
-        }
-    }
-}
-
-#[cfg(feature = "audio-latency")]
-#[test]
-fn native_priority_preserves_untagged_unqualified_and_retired_repeat_scope() {
-    use crate::latency::PresentationCommitment;
-    let first = PresentationCommitment::for_test();
-    let successor = first.next_for_test();
-    let packets = packets();
-    for (scope, tagged, conflict, late) in [
-        (None, false, false, false),
-        (Some(first), false, true, false),
-        (Some(first), true, false, true),
-    ] {
-        let start = Instant::now();
-        let mut reference = make_playback(start);
-        let mut observed = make_playback(start);
-        warm(&mut reference, &packets, start);
-        warm(&mut observed, &packets, start);
-        let (_, due) = observed.source_deadline_for_test().unwrap();
-        let at = due - JITTER_HOLD;
-        let mut expected_tag = source_tag().unwrap();
-        expected_tag.commitment = scope;
-        assert_eq!(observed.ingest_record_at(&packets[2], at,
-            tagged.then_some(expected_tag), true, None, None, scope), Arrival::Repeat);
-        if conflict {
-            let mut different = packets[3].clone();
-            different[..HEADER].copy_from_slice(&packets[2][..HEADER]);
-            assert_eq!(observed.ingest_record_at(&different, at,
-                tagged.then_some(expected_tag), true, None, None, Some(successor)),
-                Arrival::Ignored);
-        }
-        let native_at = if late { due + Duration::from_millis(1) } else { at };
-        let mut current = expected_tag;
-        current.commitment = Some(successor);
-        assert_eq!(observed.ingest_record_at(&packets[2], native_at, Some(current),
-            false, None, None, Some(successor)), Arrival::Accepted { signal: true });
-        assert_eq!(observed.blocks[0].presentation, scope);
-        assert_eq!(reference.ingest_record_at(&packets[2], native_at, Some(expected_tag),
-            false, None, None, scope), Arrival::Accepted { signal: true });
-        let played = render(&mut observed, due.max(native_at));
-        assert_eq!(played, render(&mut reference, due.max(native_at)));
-        assert_eq!(played.2, Some(expected_tag));
-    }
 }
 
 #[test]

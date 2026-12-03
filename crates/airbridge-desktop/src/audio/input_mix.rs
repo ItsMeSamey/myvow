@@ -808,7 +808,7 @@ impl ProgramMix {
         let staged = staging.is_some();
         let warmed = staged && self.warmed();
         if let Some(pending) = &mut self.pending {
-            let drained = pending.flush_pending(|data, stamp, provenance| {
+            let drained = pending.flush_pending(|data, stamp| {
                 let len = data.len().min(PACKET_SAMPLES);
                 if self
                     .capture_wait
@@ -817,9 +817,7 @@ impl ProgramMix {
                     return 0;
                 }
                 // These samples were captured before the current membership.
-                let prefix = provenance.slice_frames(0, len / CHANNELS)
-                    .unwrap_or_else(|| provenance.unqualified_frames(len / CHANNELS));
-                submit_capture(session, signals, &data[..len], stamp, &prefix)
+                submit_capture(session, signals, &data[..len], stamp)
             });
             if !drained {
                 return;
@@ -846,7 +844,7 @@ impl ProgramMix {
             {
                 break;
             }
-            let (len, stamp, frame, provenance) = self.mixer.drain_positioned(now_ns, &mut samples);
+            let (len, stamp, frame) = self.mixer.drain_positioned(now_ns, &mut samples);
             if len == 0 {
                 break;
             }
@@ -855,7 +853,7 @@ impl ProgramMix {
                     history.reset_isolated();
                 }
                 if warmed {
-                    history.record_isolated(&samples[..len], stamp, &provenance);
+                    history.record_isolated(&samples[..len], stamp);
                 } else {
                     // This block left the mixer without entering the history.
                     history.reset_isolated();
@@ -872,21 +870,20 @@ impl ProgramMix {
                         static NEXT_CLOCK: AtomicU64 = AtomicU64::new(1);
                         NEXT_CLOCK.fetch_add(1, Relaxed)
                     });
-                    session.push_capture_mix_interval_with_provenance(
+                    session.push_capture_mix_interval(
                         pcm,
                         stamp,
                         airbridge_core::CaptureMixFrame { clock, frame },
-                        &provenance,
                     )
                 } else {
-                    session.push_capture_interval_with_provenance(pcm, stamp, &provenance)
+                    session.push_capture_interval(pcm, stamp)
                 };
                 if let Some(receipt) = receipt {
                     self.interval.admitted(receipt, now, &self.allowed, &self.program_nodes);
                 }
                 accepted
             } else {
-                submit_capture(session, signals, pcm, stamp, &provenance)
+                submit_capture(session, signals, pcm, stamp)
             };
             signals
                 .dropped_frames
@@ -1248,7 +1245,7 @@ impl ProgramMix {
                 } else {
                     CapturePath::Program
                 },
-                |data, timing, provenance, gap| {
+                |data, timing, gap| {
                     discontinuity |= gap;
                     if gap {
                         mixer.invalidate_position(id);
@@ -1275,7 +1272,7 @@ impl ProgramMix {
                     unmute.mask(data, timing, now_ns);
                     delivered |= !data.is_empty() && gain.is_some() && !unmute.is_pending();
                     if publish_batch {
-                        mixer.push(id, data, timing, now_ns, provenance);
+                        mixer.push(id, data, timing, now_ns);
                         captured_pcm |= !data.is_empty();
                     } else {
                         withheld |= !data.is_empty();
@@ -1284,7 +1281,7 @@ impl ProgramMix {
                     data.len()
                 },
             );
-            if check_handoff && sound.capture_discontinuity(session) {
+            if check_handoff && sound.capture_discontinuity() {
                 discontinuity = true;
                 if standby {
                     shadow.arm(now_ns);
@@ -1418,9 +1415,8 @@ mod handoff_tests {
         mix.allowed = BTreeSet::from([moved, retained, waiting_to_open]);
         mix.mixer.add(moved);
         mix.mixer.add(retained);
-        let provenance = CaptureProvenance::mix(4, Vec::new());
-        mix.mixer.push(moved, &[101; 8], None, now_ns, &provenance);
-        mix.mixer.push(retained, &[7; 8], None, now_ns, &provenance);
+        mix.mixer.push(moved, &[101; 8], None, now_ns);
+        mix.mixer.push(retained, &[7; 8], None, now_ns);
 
         let on_output = BTreeSet::from([retained, newly_visible]);
         assert!(mix.apply_membership(Some(&on_output), now));
@@ -1437,7 +1433,7 @@ mod handoff_tests {
         assert_eq!(mix.refresh, next);
 
         let later_ns = now_ns + 1_000_000;
-        mix.mixer.push(retained, &[37; 8], None, later_ns, &provenance);
+        mix.mixer.push(retained, &[37; 8], None, later_ns);
         assert!(mix.apply_membership(None, now));
         assert!(mix.allowed.is_empty());
         assert_eq!(mix.mixer.drain(later_ns, &mut output).0, 0);
@@ -1452,10 +1448,9 @@ mod handoff_tests {
         // as part of a freshly verified generation when the last tap warms.
         mix.mixer.add(1);
         mix.mixer.add(2);
-        let provenance = CaptureProvenance::mix(4, Vec::new());
-        mix.mixer.push(1, &[100; 8], None, 10_000_000, &provenance);
-        mix.mixer.push(2, &[200; 8], None, 10_000_000, &provenance);
-        history.record_isolated(&[300; 8], None, &provenance);
+        mix.mixer.push(1, &[100; 8], None, 10_000_000);
+        mix.mixer.push(2, &[200; 8], None, 10_000_000);
+        history.record_isolated(&[300; 8], None);
         mix.invalidate_handoff(Some(&mut history), 10_000_000);
         assert!(mix.pending.is_none());
         assert_eq!(history.history_lengths(), (0, 0));
@@ -1469,8 +1464,7 @@ mod handoff_tests {
         let frame = [32, -32, 64, -64];
         for (accepted, discontinuity) in [(4, false), (2, false), (4, true)] {
             let mut sharing = ActiveCapture::default();
-            let provenance = CaptureProvenance::mix(frame.len() / CHANNELS, Vec::new());
-            sharing.observe(&frame, accepted, None, &provenance, discontinuity, now);
+            sharing.observe(&frame, accepted, None, discontinuity, now);
             assert!(!sharing.wants_recorders());
             let mut programs = None;
             assert!(sharing.transfer(&mut programs).is_none());
@@ -1505,8 +1499,7 @@ mod handoff_tests {
             ([60, -60, 0, 0], 0, true),
         ] {
             let mut sharing = ActiveCapture::default();
-            let provenance = CaptureProvenance::mix(samples.len() / CHANNELS, Vec::new());
-            sharing.observe(&samples, accepted, None, &provenance, discontinuity, now);
+            sharing.observe(&samples, accepted, None, discontinuity, now);
             let mut programs = None;
             assert!(sharing.transfer(&mut programs).is_none());
             assert!(programs.is_none());

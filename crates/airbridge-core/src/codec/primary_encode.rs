@@ -114,6 +114,11 @@ pub(crate) struct PrimaryEncoder {
 }
 
 impl PrimaryEncoder {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configured_opus_loss_pct(&self) -> Option<u8> {
+        self.opus.as_ref()?.configured_loss_pct()
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             native: lc3::Encoder::new()?,
@@ -413,6 +418,72 @@ mod tests {
                 assert!(plan.bitrate() <= bitrate as usize);
                 assert!(plan.bytes_per_slot * usize::from(slots) <= MAX_PACKET);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod opus_fec_policy_tests {
+    use super::*;
+    use crate::codec::Rate;
+
+    #[test]
+    fn opus_fec_uses_reported_loss_across_protection_bitrates() {
+        let mut encoder = PrimaryEncoder::new().unwrap();
+        let mut pcm = [0; FRAME_SAMPLES];
+        pcm[..crate::CHANNELS].fill(1024);
+        let mut packet = [0; MAX_PACKET];
+
+        for (gross, protection, cap, primary) in [
+            (35_000, 0, 0, 32_813),
+            (35_000, 50, 0, 31_719),
+            (35_000, 100, 0, 30_625),
+            (24_000, 100, 0, 21_000),
+            (64_000, 100, 32, 32_000),
+            // Exercise the planner's cap below the smallest current UI preset.
+            (64_000, 100, 24, 24_000),
+        ] {
+            let plan = PrimaryEncoding::selected(
+                Rate { bitrate: gross, loss_percent: 4 },
+                protection,
+                SendCodec::Opus,
+                cap,
+                SendChannels::Auto,
+                OpusSignal::Music,
+            );
+            assert_eq!(plan.bitrate(), primary as usize);
+            encoder.encode(&pcm, plan, &mut packet).unwrap();
+            assert_eq!(
+                encoder.opus.as_ref().unwrap().fec_and_bitrate_for_test(),
+                (1, primary),
+                "gross {gross}, protection {protection}, cap {cap}",
+            );
+        }
+    }
+
+    #[test]
+    fn opus_fec_reconfigures_at_the_loss_threshold_without_a_bitrate_change() {
+        let mut encoder = PrimaryEncoder::new().unwrap();
+        let mut pcm = [0; FRAME_SAMPLES];
+        pcm[..crate::CHANNELS].fill(1024);
+        let mut packet = [0; MAX_PACKET];
+
+        for (loss_percent, expected_fec) in [(1, 0), (2, 1), (2, 1), (1, 0)] {
+            let plan = PrimaryEncoding::selected(
+                Rate { bitrate: 35_000, loss_percent },
+                100,
+                SendCodec::Opus,
+                0,
+                SendChannels::Auto,
+                OpusSignal::Music,
+            );
+            assert_eq!(plan.bitrate(), 30_625);
+            encoder.encode(&pcm, plan, &mut packet).unwrap();
+            assert_eq!(
+                encoder.opus.as_ref().unwrap().fec_and_bitrate_for_test(),
+                (expected_fec, 30_625),
+                "loss {loss_percent}%",
+            );
         }
     }
 }

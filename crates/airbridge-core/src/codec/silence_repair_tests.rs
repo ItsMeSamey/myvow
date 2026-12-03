@@ -12,15 +12,10 @@ fn render(playback: &mut Playback) -> (Vec<i16>, bool, Option<AudioTag>) {
         playback.deadline.unwrap(),
         || (),
         |(), pcm, missed, _, tag| {
-            let tag = tag.map(|tag| AudioTag { frame: tag.frame, timing: tag.timing });
             assert!(result.replace((pcm.to_vec(), missed, tag)).is_none());
         },
     );
     result.unwrap()
-}
-
-fn received(tag: AudioTag) -> super::AudioTag {
-    super::AudioTag::new(tag, Some(crate::latency::PresentationCommitment::for_test()))
 }
 
 fn capture_tag(sequence: u32) -> AudioTag {
@@ -138,14 +133,14 @@ fn first_silent_carrier_preserves_the_last_note_and_steady_silence_pays_only_its
             };
             let plain = [&header(false)[..], native].concat();
             assert_eq!(
-                direct.ingest_tagged(&plain, arrival, Some(received(captured))),
+                direct.ingest_tagged(&plain, arrival, Some(captured)),
                 Arrival::Accepted { signal }
             );
             if sequence == LAST_NOTE && repair_last_note {
                 continue;
             }
             assert_eq!(
-                observed.ingest_tagged(&opened, arrival, wire_tag.map(received)),
+                observed.ingest_tagged(&opened, arrival, wire_tag),
                 Arrival::Accepted { signal }
             );
             if sequence == QUIET && repair_last_note {

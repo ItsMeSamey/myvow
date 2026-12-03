@@ -72,7 +72,6 @@ fn compact_lc3_silence_preserves_tails_resumption_channels_and_timestamps() {
             let header = typed_header(sequence, signal, slots, plan.format, false);
             #[cfg(feature = "audio-latency")]
             let tag = Some(AudioTag {
-                commitment: Some(crate::latency::PresentationCommitment::for_test()),
                 frame: 28,
                 timing: crate::latency::CaptureTiming {
                     time_ns: 10_000_000 * (sequence + 1),

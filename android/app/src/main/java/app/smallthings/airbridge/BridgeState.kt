@@ -320,7 +320,6 @@ internal data class BridgeSnapshot(
     val waitingForAudio: Boolean = false,
     val playbackOpening: Boolean = false,
     val playbackOpeningVisible: Boolean = false,
-    val captureOpeningSource: AudioSource? = null,
     val pendingRoutePlan: SessionPlan? = null,
     val discoveryError: String? = null,
     val listener: ListenerPhase = ListenerPhase.STOPPED,
@@ -364,18 +363,9 @@ internal data class BridgeSnapshot(
 
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending &&
-            stats?.receiveOnly != true && plan != null && plan.source == null && captureOpeningSource == null
-    // UI admission only. The caller still checks the original consent owner,
-    // session and revision; native capture readiness remains a separate gate.
-    fun canQueueApprovedCapture(replacingOpeningCapture: Boolean): Boolean =
-        canStartApprovedCapture || (replacingOpeningCapture && running && phase == Phase.WAITING &&
-            !recovering && !routePending && stats?.receiveOnly != true && plan != null &&
-            plan.source == null && captureOpeningSource == null)
+            stats?.receiveOnly != true && plan != null && plan.source == null
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending
-    val canCancelOpeningCapture: Boolean get() = captureOpeningSource != null && phase == Phase.WAITING && !routePending
-    val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: plan?.let {
-        it.copy(source = captureOpeningSource ?: it.source, receive = playbackOpening || it.receive)
-    }
+    val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: if (playbackOpening) plan?.copy(receive = true) else plan
 
     private val hasConnectedStats: Boolean get() = phase == Phase.CONNECTED && !recovering && stats?.peer != null
 
@@ -435,7 +425,7 @@ internal object BridgeRuntime {
     fun updateReceiveDiagnosticRoute(peer: DesiredLink?, state: BridgeSnapshot) {
         val output = state.receiveLatencyRoute.takeIf {
             peer != null && peer === desiredLink && state.plan?.source == null &&
-                !state.routePending && !state.playbackOpening && state.captureOpeningSource == null &&
+                !state.routePending && !state.playbackOpening &&
                 state.stats?.let { !it.playbackFailed && !it.remoteDisconnected } == true
         }
         val previous = receiveDiagnosticRoute

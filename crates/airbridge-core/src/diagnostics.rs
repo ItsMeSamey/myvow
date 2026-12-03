@@ -206,6 +206,8 @@ pub struct TransitionAges {
 /// Cumulative codec, render and receive scheduling counters for one native session.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioEvidence {
+    #[cfg(target_os = "linux")]
+    pub(crate) sent_loss: Option<((SendCodec, u32), crate::SenderLossDiagnostic)>,
     // Successful socket handoffs, including fixed IP/UDP headers, encryption,
     // codec headers and timing tags; excludes link-layer and control traffic.
     pub(crate) primary_wire_bytes: u64,
@@ -357,6 +359,22 @@ impl fmt::Display for AudioDiagnostic {
             self.counts.recovery_spliced, self.counts.underruns,
             self.counts.capture_drops, self.counts.playback_drops, self.lc3_target_bps.map_or(-1, i64::from),
         )?;
+        #[cfg(target_os = "linux")]
+        {
+            // Age at journal formatting, including suspend, even if the last
+            // consumed input is older than the limit for admitting new feedback.
+            let loss = self.evidence.sent_loss
+                .filter(|(encoding, _)| Some(*encoding) == self.tx_audio_encoding)
+                .map(|(_, loss)| loss)
+                .unwrap_or_default();
+            let consumed = loss.consumed;
+            let age = consumed.and_then(|(_, at)| crate::evidence_time::age_now()?.elapsed(at));
+            write!(f, " tx_control_loss_permille={} tx_control_loss_age_ms={} tx_opus_expected_loss_pct={}",
+                metric(consumed.map(|(loss, _)| loss)),
+                age.map_or(-1, |age| age.as_millis() as i128),
+                loss.opus_expected_loss_pct.map_or(-1, i32::from),
+            )?;
+        }
         if let Some((codec, bitrate)) = self.tx_audio_encoding {
             let name = match codec {
                 SendCodec::Lc3 => "lc3",

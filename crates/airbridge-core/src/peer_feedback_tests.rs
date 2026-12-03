@@ -348,7 +348,6 @@ fn reset_and_feedback_offer_observe_one_coherent_output_scope() {
         },
         epoch: shared.latency.epoch.load(Ordering::Acquire),
         route_epoch: route,
-        commitment: shared.latency.presentation_admission(binding),
     };
     let device = DeviceFrameTime {
         frame_offset: 0,

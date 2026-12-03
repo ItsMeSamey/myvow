@@ -29,6 +29,16 @@ The native task builds `crates/airbridge-android` for `arm64-v8a` and `x86_64`. 
 
 For a non-debuggable release candidate, run `./gradlew :app:testDebugUnitTest :app:assembleRelease`. Release builds shrink and optimize code and resources. The unsigned APK is `app/build/outputs/apk/release/app-release-unsigned.apk`. It carries both supported ABIs by default. For a smaller APK targeting a specific device, run `./gradlew :app:assembleRelease -PvowAndroidAbi=arm64-v8a` or use `x86_64` for an x86-64 device or emulator. Each command writes to the same output path, so copy the APK before building another ABI.
 
+Run the JNI check on the optimized APK before signing.
+
+```sh
+python3 ../tools/android-host/verify-native-stats-dex.py \
+  app/build/outputs/apk/release/app-release-unsigned.apk \
+  --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump"
+```
+
+A nonzero exit blocks release. The check reads the exact Kotlin constructor descriptor from the Rust JNI call and verifies it, the receive-only field and getter, and the native stats method in the final DEX.
+
 Sign the APK through the authorized signing workflow and verify its certificate before installing. An in-place Android update must use the certificate expected by the installed application. Confirm a migration path for saved settings and pairings before changing that certificate.
 
 ## Capture and playback

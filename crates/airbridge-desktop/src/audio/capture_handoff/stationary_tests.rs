@@ -1,4 +1,3 @@
-use super::fixture_provenance as proof;
 use super::{align::Boundary, exact, frame_ns, CaptureTiming, History, CHANNELS};
 
 const RATE: usize = 48_000;
@@ -41,7 +40,7 @@ fn recorded(
             time_ns: T0 + frame_ns(origin + first),
             uncertainty_ns,
         });
-        result.push(&pcm, stamp, &proof(&pcm));
+        result.push(&pcm, stamp);
         // Replay each native admission at the end of its captured packet with
         // 8 ms of delivery delay, allowing wider intervals in the negative case.
         let delay = 8_000_000.max(uncertainty.unwrap_or(0) + 1_000_000);
@@ -103,7 +102,7 @@ fn a_unique_phase_keeps_the_immediate_stereo_transient_on_stationary_programs() 
         };
         assert_eq!(cut(&h.sent, &h.isolated, at), Some(n - shift));
         let mut output = Vec::new();
-        assert!(h.take_suffix(at, |pcm, _, _| {
+        assert!(h.take_suffix(at, |pcm, _| {
             output.extend_from_slice(pcm);
             pcm.len()
         }));
@@ -166,8 +165,8 @@ fn missing_native_evidence_or_a_changed_stereo_lane_vetoes_the_cut() {
         ..Default::default()
     };
     h.reset_isolated();
-    h.record_isolated(&MARK, None, &proof(&MARK));
-    assert!(!h.take_suffix(at, |_, _, _| panic!("retired source generation")));
+    h.record_isolated(&MARK, None);
+    assert!(!h.take_suffix(at, |_, _| panic!("retired source generation")));
 }
 
 #[test]

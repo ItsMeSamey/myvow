@@ -340,8 +340,7 @@ impl Presentation {
             // Pulse dispatches all stream callbacks on this worker. A move can
             // be followed by an underflow or attribute notification before poll.
             match (self.playback, self.moved.replace(false)) {
-                (true, true) => session.output_presentation_moved(),
-                (true, false) => session.invalidate_presentation_latency(),
+                (true, moved) => session.notify_output_presentation_change(moved),
                 (false, _) if single_capture => session.reset_capture_timing(),
                 (false, _) => {}
             }
@@ -400,7 +399,7 @@ impl Presentation {
             }
             let paused = matches!(suspended, Ok(true)) || matches!(corked, Ok(true));
             if let Some(observation) = self.apply_observation(now_ns, observation, paused, || {
-                session.invalidate_presentation_latency();
+                session.notify_output_presentation_change(false);
             }) {
                 self.flush_markers(observation, session, now_ns);
             }

@@ -6,6 +6,7 @@ import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.DrawableWrapper
 import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import smallthingz.ui.components.NativeButtonColorRole
 import smallthingz.ui.components.NativeButtonRecipe
 import smallthingz.ui.components.NativeMaterialButtonView
@@ -16,9 +17,10 @@ enum class VowTransportRole { PLAYBACK, SEEK, TRACK }
 /** Shared button semantics and ripple within a non-overlapping transport lane. */
 class VowTransportButton(
     context: Context,
-    theme: ReverbTheme,
+    private val theme: ReverbTheme,
     internal val role: VowTransportRole,
-    onClick: (() -> Unit)?,
+    private val onClick: (() -> Unit)?,
+    private val readOnlyPresentation: Boolean = false,
 ) : NativeMaterialButtonView(context, transportRecipe(theme, role), theme.density, theme.fontResolver, onClick = onClick ?: {}) {
     private var overflowed = false
     private var glyph: Drawable? = null
@@ -28,7 +30,8 @@ class VowTransportButton(
     init {
         joinActionSurface()
         defaultFocusHighlightEnabled = false
-        if (onClick == null) disableAction(theme)
+        if (readOnlyPresentation) setActionAvailable(false)
+        else if (onClick == null) disableAction(theme)
         else bind("", enabled = true, palette = theme.palette.buttonPalette)
     }
 
@@ -38,6 +41,23 @@ class VowTransportButton(
         isClickable = false
         accessibilityDelegate = null
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    /** Keep the same themed face while removing every input path during unavailable playback. */
+    internal fun setActionAvailable(available: Boolean) {
+        val enabled = available && onClick != null && !readOnlyPresentation
+        if (isEnabled != enabled) {
+            cancelTransportInput()
+            if (!enabled) clearFocus()
+            bind("", enabled = enabled, palette = theme.palette.buttonPalette, onClick = {
+                if (isEnabled && !overflowed) onClick?.invoke()
+            })
+        }
+        isClickable = enabled
+        isFocusable = enabled && !overflowed
+        isFocusableInTouchMode = enabled && !overflowed
+        importantForAccessibility = if ((onClick != null || readOnlyPresentation) && !overflowed) IMPORTANT_FOR_ACCESSIBILITY_YES
+            else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
     fun setTransportIcon(icon: Drawable) {
@@ -79,15 +99,26 @@ class VowTransportButton(
         cancelTransportInput()
         if (value) clearFocus()
         isFocusable = !value && isEnabled
-        importantForAccessibility = if (value || !isEnabled) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        importantForAccessibility = if (value || (onClick == null && !readOnlyPresentation)) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             else IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
-    private fun isInsideButton(x: Float, y: Float): Boolean =
-        isEnabled && visibility == VISIBLE && !overflowed && x >= 0 && y >= 0 && x < width && y < height
+    private fun containsFace(x: Float, y: Float): Boolean =
+        visibility == VISIBLE && !overflowed && x >= 0 && y >= 0 && x < width && y < height &&
+            (parent as? VowMediaTransport)?.ownsPointer(this, x + left, y + top) == true
 
-    override fun containsPointerLayer(x: Float, y: Float): Boolean =
-        isInsideButton(x, y) && (parent as? VowMediaTransport)?.ownsPointer(this, x + left, y + top) == true
+    override fun containsPointerLayer(x: Float, y: Float): Boolean = isEnabled && containsFace(x, y)
+
+    override fun createAccessibilityNodeInfo(): AccessibilityNodeInfo? = super.createAccessibilityNodeInfo()?.apply {
+        // The shared delegate retains source OnClick semantics on disabled controls. Keep its
+        // label, role, bounds and exploration focus, but expose this retained face as read-only.
+        if (!this@VowTransportButton.isEnabled) {
+            isClickable = false
+            isLongClickable = false
+            removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+            removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK)
+        }
+    }
 
     fun cancelTransportInput() = cancelInput()
 
@@ -103,7 +134,8 @@ class VowTransportButton(
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-        (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || containsPointerLayer(event.x, event.y)) &&
+        (onClick != null || readOnlyPresentation) &&
+            (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT || containsFace(event.x, event.y)) &&
             super.dispatchHoverEvent(event)
 }
 

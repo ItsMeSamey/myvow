@@ -235,44 +235,50 @@ pub fn run_daemon() -> io::Result<()> {
     let virtual_output = VirtualOutput::start();
     let (route_wake, mut route_input) = Wake::pair()?;
     let mut engine = Engine::new(route_wake);
-    let mut next_tick = Instant::now();
-    while !stopping.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now >= next_tick {
-            engine.set_virtual_output(virtual_output.status());
-            engine.tick();
-            next_tick = now + ENGINE_INTERVAL;
-        }
-        let (connection_ready, route_ready, media_ready) = wait_for_work(
-            &socket.listener,
-            &mut route_input,
-            engine.media_command_socket(),
-            next_tick.saturating_duration_since(Instant::now()),
-        )?;
-        if stopping.load(Ordering::Acquire) {
-            break;
-        }
-        if route_ready {
-            engine.handle_control_wake();
-        }
-        if connection_ready {
-            match socket.listener.accept() {
-                Ok((stream, _)) => {
-                    if !stopping.load(Ordering::Acquire) {
-                        let _ = serve(stream, &mut engine, &status_replies);
+    let result = (|| {
+        let mut next_tick = Instant::now();
+        while !stopping.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= next_tick {
+                engine.set_virtual_output(virtual_output.status());
+                engine.tick();
+                next_tick = now + ENGINE_INTERVAL;
+            }
+            let (connection_ready, route_ready, media_ready) = wait_for_work(
+                &socket.listener,
+                &mut route_input,
+                engine.media_command_socket(),
+                next_tick.saturating_duration_since(Instant::now()),
+            )?;
+            if stopping.load(Ordering::Acquire) {
+                break;
+            }
+            if route_ready {
+                engine.handle_control_wake();
+            }
+            if connection_ready {
+                match socket.listener.accept() {
+                    Ok((stream, _)) => {
+                        if !stopping.load(Ordering::Acquire) {
+                            let _ = serve(stream, &mut engine, &status_replies);
+                        }
                     }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-                Err(error) => return Err(error),
+            }
+            if media_ready {
+                // Route and IPC actions can retire a link. Always dispatch on its current session.
+                engine.handle_media_commands();
             }
         }
-        if media_ready {
-            // Route and IPC actions can retire a link. Always dispatch on its current session.
-            engine.handle_media_commands();
-        }
+        engine.flush_active_peer_write(Instant::now())
+    })();
+    if !engine.shutdown_remote_presentation(Duration::from_secs(1)) {
+        eprintln!("VOW media cleanup did not finish before shutdown.");
     }
-    engine.flush_active_peer_write(Instant::now())
+    result
 }
 
 struct StatusReply {
@@ -658,6 +664,85 @@ mod tests {
             wait_for_work(listener, &mut route, None, Duration::ZERO).unwrap(),
             (false, false, false)
         );
+    }
+
+    #[test]
+    fn status_reply_completes_while_remote_artwork_cache_is_blocked() {
+        use crate::media::remote_artwork::{ArtworkCache, Source};
+        use airbridge_core::MediaPlayer;
+
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (finished, completed) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let mut engine = Engine::default();
+            engine.remote_artwork = ArtworkCache::with_cache(move |_| {
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+                None
+            });
+            let player: MediaPlayer = serde_json::from_value(serde_json::json!({
+                "id": 1, "name": "Fixture", "title": "Track", "artist": null,
+                "playback": "Playing", "can_play": false, "can_pause": true,
+                "can_previous": false, "can_next": false, "can_seek_backward": false,
+                "can_seek_forward": false, "can_rewind": false, "can_fast_forward": false,
+                "position_ms": null, "duration_ms": null, "seek_token": null
+            })).unwrap();
+            engine.remote_artwork.update(vec![Source::new(1, &player, Arc::from([1u8]))], Vec::new());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // The normal loop ticks before serving a poll. Retiring the item
+            // here must not join the cache operation still held by the test.
+            engine.tick();
+            let (send, replies) = mpsc::sync_channel(1);
+            let (mut status, server) = UnixStream::pair().unwrap();
+            write_frame(&mut status, &Request::Status, REQUEST_LIMIT).unwrap();
+            serve(server, &mut engine, &send).unwrap();
+            let mut reply = replies.try_recv().unwrap();
+            reply.connection.write_all(&reply.frame).unwrap();
+            assert!(matches!(read_frame::<Response>(&mut status, RESPONSE_LIMIT).unwrap(), Response::State(_)));
+            finished.send(()).unwrap();
+        });
+        let response = completed.recv_timeout(Duration::from_secs(5));
+        // Always release the fixture before joining, including a failed check.
+        // Unlike a sleeping cache, this gate cannot expire and falsely pass.
+        drop(release);
+        daemon.join().unwrap();
+        response.expect("status waited for artwork cache work");
+    }
+
+    #[test]
+    fn status_reply_completes_while_remote_helper_startup_is_blocked() {
+        use crate::media::remote_helper::HelperLifecycle;
+
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (finished, completed) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let mut engine = Engine::default();
+            engine.remote_helper = HelperLifecycle::with_start(move || {
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+                Err(io::Error::other("injected helper startup failure"))
+            });
+            assert!(engine.remote_helper.request(Some(1)).is_none());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The absent link retires the request during the normal tick,
+            // without waiting for the outstanding process startup operation.
+            engine.tick();
+            let (send, replies) = mpsc::sync_channel(1);
+            let (mut status, server) = UnixStream::pair().unwrap();
+            write_frame(&mut status, &Request::Status, REQUEST_LIMIT).unwrap();
+            serve(server, &mut engine, &send).unwrap();
+            let mut reply = replies.try_recv().unwrap();
+            reply.connection.write_all(&reply.frame).unwrap();
+            assert!(matches!(read_frame::<Response>(&mut status, RESPONSE_LIMIT).unwrap(), Response::State(_)));
+            finished.send(()).unwrap();
+        });
+        let response = completed.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        daemon.join().unwrap();
+        response.expect("status waited for helper startup");
     }
 
     #[test]

@@ -107,7 +107,6 @@ fn native_with_callback_observation(
 #[cfg(feature = "audio-latency")]
 fn early_source_tag() -> Option<AudioTag> {
     Some(AudioTag {
-        commitment: Some(crate::latency::PresentationCommitment::for_test()),
         frame: 260,
         timing: crate::latency::CaptureTiming {
             time_ns: 15_000_000,

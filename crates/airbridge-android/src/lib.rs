@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use airbridge_core::{
-    monotonic_ns, AudioDiagnostics, CaptureAcquisition, CaptureProducer, CaptureProvenance, CaptureTiming, Config, LatencyOrigin,
-    LatencySnapshot, Mode, OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope,
-    SendChannels, SendCodec, SendCodecPreference, SendGrant, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
+    monotonic_ns, AudioDiagnostics, CaptureTiming, Config, LatencyOrigin, LatencySnapshot, Mode,
+    OpusSignal, PairingKey, ReceiveBurstAuthorization, ReceiveBurstScope, SendChannels, SendCodec,
+    SendCodecPreference, Session, SoftTimeoutState, CHANNELS, PACKET_FRAMES,
 };
 use jni::objects::{JByteBuffer, JClass, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
@@ -86,769 +85,23 @@ struct ActiveSession {
     input_transition: bool,
     playback: Option<AudioStream>,
     record_capture: Option<Arc<RecordCapture>>,
-    record_preparation: Option<RecordPreparation<SendGrant>>,
-    last_record_token: jlong,
     session: Arc<Session>,
     diagnostics: AudioDiagnostics,
 }
 
 // Each AudioRecord activation has its own publication gate. Reading from the
 // Android device never holds it, so revoking an input can discard a late read.
-struct RecordCapture {
-    target: Mutex<Option<Arc<Session>>>,
-    capture_producer: CaptureProducer,
-    continuity: CaptureContinuity<SendGrant>,
-}
-
-const RECORD_WAITING: jint = 0;
-const RECORD_READY: jint = 1;
-const RECORD_RETIRED: jint = -1;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecordPhase { Waiting, Ready, Starting, Started, Retired }
-
-struct RecordPreparation<G> {
-    token: jlong,
-    phase: RecordPhase,
-    grant: Option<G>,
-    source_prepared: bool,
-}
-
-impl<G: Copy + Eq> RecordPreparation<G> {
-    fn new(token: jlong) -> Self {
-        Self { token, phase: RecordPhase::Waiting, grant: None, source_prepared: false }
-    }
-
-    fn ready(&mut self, committed: Option<G>, durable: G, paused: bool, ended: bool) -> jint {
-        if !matches!(self.phase, RecordPhase::Waiting | RecordPhase::Ready) {
-            return RECORD_RETIRED;
-        }
-        if ended || self.grant.is_some_and(|original| original != durable) {
-            self.phase = RecordPhase::Retired;
-            return RECORD_RETIRED;
-        }
-        if paused || !self.source_prepared {
-            return RECORD_WAITING;
-        }
-        let Some(current) = committed.filter(|current| *current == durable) else {
-            return RECORD_WAITING;
-        };
-        if self.grant.is_none() {
-            self.grant = Some(current);
-        }
-        self.phase = RecordPhase::Ready;
-        RECORD_READY
-    }
-
-    fn start(&mut self, committed: Option<G>, durable: G, paused: bool, ended: bool) -> jint {
-        // A provider may only start with the grant pinned before it opened.
-        if self.phase != RecordPhase::Ready || self.grant.is_none() {
-            if self.phase == RecordPhase::Waiting {
-                self.phase = RecordPhase::Retired;
-            }
-            return RECORD_RETIRED;
-        }
-        let status = self.ready(committed, durable, paused, ended);
-        if status == RECORD_READY {
-            self.phase = RecordPhase::Starting;
-        }
-        status
-    }
-
-    fn started(&mut self, durable: G, ended: bool) -> bool {
-        if self.phase != RecordPhase::Starting {
-            return false;
-        }
-        if ended || self.grant != Some(durable) {
-            self.phase = RecordPhase::Retired;
-            return false;
-        }
-        self.phase = RecordPhase::Started;
-        true
-    }
-}
-
-struct CaptureContinuity<G> {
-    original: Option<G>,
-    unqualified: AtomicBool,
-}
-
-impl<G: Copy + Eq> CaptureContinuity<G> {
-    fn new(original: Option<G>) -> Self {
-        Self { original, unqualified: AtomicBool::new(original.is_none()) }
-    }
-
-    fn observe_grant(&self, current: G) -> bool {
-        if self.original != Some(current) {
-            self.unqualify();
-        }
-        self.read_is_unqualified(false)
-    }
-
-    fn unqualify(&self) {
-        self.unqualified.store(true, Ordering::Release);
-    }
-
-    fn read_is_unqualified(&self, before_read: bool) -> bool {
-        before_read || self.unqualified.load(Ordering::Acquire)
-    }
-}
+struct RecordCapture(Mutex<Option<Arc<Session>>>);
 
 impl RecordCapture {
-    #[cfg(test)]
     fn new(session: Option<Arc<Session>>) -> Arc<Self> {
-        let grant = session.as_ref().map(|session| session.capture_grant());
-        Self::with_grant(session, grant)
-    }
-
-    fn with_grant(session: Option<Arc<Session>>, grant: Option<SendGrant>) -> Arc<Self> {
-        let continuity = CaptureContinuity::new(grant);
-        Arc::new(Self {
-            target: Mutex::new(session),
-            capture_producer: CaptureProducer::new(),
-            continuity,
-        })
+        Arc::new(Self(Mutex::new(session)))
     }
 
     fn target(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
-        self.target
+        self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn unqualify_continuity(&self) {
-        // Provider backlog cannot acquire a new continuity proof after a
-        // failed native replacement. Only a new activation clears this latch.
-        self.continuity.unqualify();
-    }
-
-    fn read_is_unqualified(&self, before_read: bool) -> bool {
-        self.continuity.read_is_unqualified(before_read)
-    }
-
-    fn begin_read(&self) -> Option<(CaptureAcquisition, bool)> {
-        let target = self.target();
-        let session = target.as_deref()?;
-        let grant = session.capture_grant();
-        let unqualified = self.continuity.observe_grant(grant);
-        let original = self.continuity.original?;
-        Some((session.begin_capture_with_grant(&self.capture_producer, original), unqualified))
-    }
-
-    fn finish_read(
-        &self,
-        acquisition: CaptureAcquisition,
-        frames: usize,
-        unqualified_before_read: bool,
-    ) -> CaptureProvenance {
-        let provenance = acquisition.finish(frames);
-        if self.read_is_unqualified(unqualified_before_read) {
-            provenance.unqualified_frames(frames)
-        } else {
-            provenance
-        }
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-fn start_with_capture_grant<G, T>(grant: &OnceLock<G>, original: G, start: impl FnOnce() -> T) -> T {
-    // Native startup may call back synchronously. An activation's first grant
-    // must already be visible, and a later attempt must not replace it.
-    let _ = grant.set(original);
-    start()
-}
-
-#[cfg(any(target_os = "android", test))]
-fn require_current_capture_grant<G: Copy + Eq>(
-    original: G,
-    current: Option<G>,
-    stopping: bool,
-) -> io::Result<()> {
-    if current != Some(original) || stopping {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "android", test))]
-fn start_with_current_capture_grant<G: Copy + Eq, T>(
-    installed: &OnceLock<G>,
-    original: G,
-    current: impl FnOnce() -> Option<G>,
-    stopping: impl FnOnce() -> bool,
-    start: impl FnOnce() -> T,
-) -> io::Result<T> {
-    require_current_capture_grant(original, current(), stopping())?;
-    if installed.get().is_some_and(|grant| *grant != original) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(start_with_capture_grant(installed, original, start))
-}
-
-fn finish_capture_source_transition(
-    keep_active: impl FnOnce() -> bool,
-    retire: impl FnOnce(),
-    revoke: impl FnOnce(),
-) {
-    // Call only with the previous publication owner quiesced. Retirement clears
-    // its queued PCM before an explicitly selected successor may acquire more.
-    retire();
-    if !keep_active() {
-        revoke();
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-struct CaptureActivationGuard<F: FnOnce()> {
-    revoke: Option<F>,
-}
-
-#[cfg(any(target_os = "android", test))]
-impl<F: FnOnce()> CaptureActivationGuard<F> {
-    fn new(revoke: F) -> Self { Self { revoke: Some(revoke) } }
-    fn commit(&mut self) { self.revoke = None; }
-}
-
-#[cfg(any(target_os = "android", test))]
-impl<F: FnOnce()> Drop for CaptureActivationGuard<F> {
-    fn drop(&mut self) {
-        if let Some(revoke) = self.revoke.take() { revoke(); }
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-fn activate_pending_capture<T>(
-    stopping: impl Fn() -> bool,
-    ready: impl Fn() -> bool,
-    mut wait: impl FnMut(),
-    mut open: impl FnMut(bool) -> io::Result<T>,
-) -> io::Result<(T, bool)> {
-    loop {
-        if stopping() { return Err(io::ErrorKind::Interrupted.into()); }
-        if !ready() {
-            wait();
-            continue;
-        }
-        for mono in [false, true] {
-            if stopping() { return Err(io::ErrorKind::Interrupted.into()); }
-            match open(mono) {
-                Ok(stream) => return Ok((stream, mono)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => break,
-                Err(error) if mono => return Err(error),
-                Err(_) => {}
-            }
-        }
-        // An ownership change only retries from a closed, unstarted backend.
-        wait();
-    }
-}
-
-#[test]
-fn native_start_installs_original_capture_grant_before_first_callback() {
-    let grant = OnceLock::new();
-    let first_callback = start_with_capture_grant(&grant, 7_u64, || grant.get().copied());
-    assert_eq!(first_callback, Some(7));
-    let later_callback = start_with_capture_grant(&grant, 11, || grant.get().copied());
-    assert_eq!(later_callback, Some(7));
-}
-
-#[test]
-fn native_input_waits_for_initial_owner_before_opening_hardware() {
-    use std::cell::Cell;
-    let ready = Cell::new(false);
-    let waits = Cell::new(0);
-    let opens = Cell::new(0);
-    let result = activate_pending_capture(
-        || false,
-        || ready.get(),
-        || { waits.set(waits.get() + 1); ready.set(true); },
-        |mono| {
-            assert!(ready.get());
-            assert!(!mono);
-            opens.set(opens.get() + 1);
-            Ok(())
-        },
-    ).unwrap();
-    assert_eq!(result, ((), false));
-    assert_eq!(waits.get(), 1);
-    assert_eq!(opens.get(), 1);
-}
-
-#[test]
-fn pending_native_input_cancels_without_opening_hardware() {
-    use std::cell::Cell;
-    let stopping = Cell::new(false);
-    let result = activate_pending_capture::<()>(
-        || stopping.get(),
-        || false,
-        || stopping.set(true),
-        |_| panic!("canceled activation opened hardware"),
-    );
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-}
-
-#[test]
-fn cancellation_during_open_revokes_without_requesting_start() {
-    use std::cell::Cell;
-    let stopping = Cell::new(false);
-    let revoked = Cell::new(false);
-    let starts = Cell::new(0);
-    let result = activate_pending_capture::<()>(
-        || stopping.get(),
-        || true,
-        || {},
-        |_| {
-            let _activation = CaptureActivationGuard::new(|| revoked.set(true));
-            let installed = OnceLock::new();
-            start_with_current_capture_grant(&installed, 7,
-                || { stopping.set(true); Some(7) },
-                || stopping.get(),
-                || { starts.set(starts.get() + 1); })
-        },
-    );
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-    assert!(revoked.get());
-    assert_eq!(starts.get(), 0);
-}
-
-#[test]
-fn authority_change_during_open_retries_with_a_clean_activation() {
-    use std::cell::Cell;
-    let owner = Cell::new(7);
-    let opens = Cell::new(0);
-    let starts = Cell::new(0);
-    let result = activate_pending_capture(
-        || false,
-        || true,
-        || {},
-        |mono| {
-            assert!(!mono, "ownership retry must not select mono fallback");
-            opens.set(opens.get() + 1);
-            let original = owner.get();
-            let installed = OnceLock::new();
-            if opens.get() == 1 { owner.set(11); }
-            let mut activation = CaptureActivationGuard::new(|| {});
-            let started = start_with_current_capture_grant(&installed, original,
-                || Some(owner.get()), || false,
-                || { starts.set(starts.get() + 1); installed.get().copied() })?;
-            activation.commit();
-            Ok(started)
-        },
-    ).unwrap();
-    assert_eq!(result, (Some(11), false));
-    assert_eq!(opens.get(), 2);
-    assert_eq!(starts.get(), 1);
-}
-
-#[test]
-fn same_peer_renewal_with_same_grant_keeps_one_native_activation() {
-    use std::cell::Cell;
-    let binding = Cell::new(1);
-    let starts = Cell::new(0);
-    let installed = OnceLock::new();
-    let first = start_with_current_capture_grant(&installed, 7,
-        || { binding.set(2); Some(7) }, || false,
-        || { starts.set(starts.get() + 1); installed.get().copied() }).unwrap();
-    assert_eq!(first, Some(7));
-    assert_eq!(binding.get(), 2);
-    binding.set(3);
-    // A running stream does not invoke startup or replace its grant on renewal.
-    assert_eq!(installed.get(), Some(&7));
-    assert_eq!(starts.get(), 1);
-}
-
-#[test]
-fn pending_native_input_keeps_stereo_to_mono_fallback() {
-    let mut attempts = Vec::new();
-    let result = activate_pending_capture(|| false, || true,
-        || panic!("device fallback must not wait for ownership"),
-        |mono| {
-            attempts.push(mono);
-            if mono { Ok(()) } else { Err(io::ErrorKind::Unsupported.into()) }
-        },
-    ).unwrap();
-    assert_eq!(result, ((), true));
-    assert_eq!(attempts, [false, true]);
-}
-
-#[test]
-fn disabled_capture_source_reenables_before_pending_owner_wait() {
-    use std::cell::Cell;
-    let generation = Cell::new(1_u64);
-    let current = Cell::new(Some(1_u64));
-    let retire = || {
-        generation.set(generation.get() + 1);
-        current.set(Some(generation.get()));
-    };
-    finish_capture_source_transition(|| false, retire, || current.set(None));
-    assert_eq!(current.get(), None);
-    finish_capture_source_transition(|| true, retire, || current.set(None));
-    let result = activate_pending_capture(
-        || false,
-        || current.get().is_some(),
-        || panic!("new explicit activation must publish before waiting for a peer"),
-        |_| Ok(current.get()),
-    ).unwrap();
-    assert_eq!(result, (Some(3), false));
-}
-
-#[test]
-fn capture_transition_does_not_leave_a_successor_after_consent_loss() {
-    use std::cell::Cell;
-    let paused = Cell::new(false);
-    let current = Cell::new(Some(1_u64));
-    finish_capture_source_transition(
-        || !paused.get(),
-        || { current.set(Some(2)); paused.set(true); },
-        || current.set(None),
-    );
-    assert_eq!(current.get(), None);
-}
-
-#[test]
-fn failed_native_replacement_preserves_framework_pcm_without_new_continuity() {
-    use std::cell::Cell;
-    let continuity = CaptureContinuity::new(Some(7_u64));
-    let original_acquisition = 7_u64;
-    let before_read = continuity.observe_grant(original_acquisition);
-    assert!(!before_read);
-    let current = Cell::new(None);
-    // The actual failed-open path holds the same gate while restoring the
-    // framework source. Useful PCM remains usable, but not continuity proof.
-    continuity.unqualify();
-    finish_capture_source_transition(|| true, || current.set(Some(11)), || current.set(None));
-    assert_eq!(original_acquisition, 7);
-    assert_eq!(current.get(), Some(11));
-    assert!(continuity.read_is_unqualified(before_read));
-    for _ in 0..3 {
-        let before_read = continuity.observe_grant(11);
-        assert!(continuity.read_is_unqualified(before_read));
-    }
-    let replacement = CaptureContinuity::new(Some(11));
-    assert!(!replacement.read_is_unqualified(false));
-    assert!(replacement.read_is_unqualified(true));
-}
-
-#[test]
-fn framework_first_authentication_cannot_qualify_existing_provider_backlog() {
-    let continuity = CaptureContinuity::new(Some((7_u64, false)));
-    assert!(!continuity.observe_grant((7, false)));
-    assert!(continuity.observe_grant((7, true)));
-    assert!(continuity.observe_grant((7, true)));
-    assert!(continuity.observe_grant((7, false)));
-    assert!(CaptureContinuity::new(None).observe_grant((7, true)));
-}
-
-#[test]
-fn framework_same_peer_renewal_preserves_grant_but_source_change_quarantines() {
-    let continuity = CaptureContinuity::new(Some(7_u64));
-    for _ in 0..3 {
-        assert!(!continuity.observe_grant(7));
-    }
-    assert!(continuity.observe_grant(11));
-    assert!(continuity.observe_grant(7));
-}
-
-#[test]
-fn bound_framework_capture_uses_real_grants_and_keeps_unqualified_pcm_usable() {
-    fn committed(session: &Session) -> SendGrant {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(grant) = session.capture_activation_grant() {
-                return grant;
-            }
-            assert!(Instant::now() < deadline, "capture authority was not committed");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    let bind = "127.0.0.1:0".parse().unwrap();
-    let key = PairingKey::generate().unwrap();
-    let sender = Arc::new(Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap());
-    let peer = Session::start(Config { bind, mode: Mode::Join(sender.local_addr()), key }).unwrap();
-    let original_grant = committed(&sender);
-    committed(&peer);
-
-    // Use the production RecordCapture constructor and read helpers after the
-    // real public Session handshake; no grant or capture binding is fabricated.
-    let capture = RecordCapture::new(Some(Arc::clone(&sender)));
-    let (acquired, unqualified) = capture.begin_read().unwrap();
-    assert!(!unqualified);
-    let original = capture.finish_read(acquired, 8, unqualified);
-    assert!(original.snapshot_single_detail().is_some());
-    let original_summary = original.grant_summary();
-
-    let (in_flight, unqualified_before_read) = capture.begin_read().unwrap();
-    sender.retire_capture_source();
-    assert_ne!(committed(&sender), original_grant);
-    capture.unqualify_continuity();
-    let late = capture.finish_read(in_flight, 8, unqualified_before_read);
-    assert_eq!(late.grant_summary(), original_summary);
-    assert!(late.snapshot_single_detail().is_none());
-    let (acquired, unqualified) = capture.begin_read().unwrap();
-    assert!(unqualified, "the old provider activation must stay quarantined");
-    let continued = capture.finish_read(acquired, 8, unqualified);
-    assert!(continued.snapshot_single_detail().is_none());
-    assert_eq!(continued.grant_summary(), original_summary);
-    assert_eq!(original.grant_summary(), original_summary);
-
-    // The metadata quarantine does not add a PCM admission refusal. A transient
-    // capture-writer collision may retry the same immutable block unchanged.
-    let pcm = [123_i16; 8 * CHANNELS];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let accepted = sender.push_capture_with_provenance(&pcm, &continued);
-        if accepted != 0 {
-            assert_eq!(accepted, pcm.len());
-            break;
-        }
-        assert!(Instant::now() < deadline, "ordinary framework PCM was not admitted");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
-    let replacement = RecordCapture::new(Some(Arc::clone(&sender)));
-    let (acquired, unqualified) = replacement.begin_read().unwrap();
-    assert!(!unqualified);
-    assert!(replacement.finish_read(acquired, 8, unqualified).snapshot_single_detail().is_some());
-    capture.target().take();
-    assert!(capture.begin_read().is_none());
-}
-
-#[test]
-fn completed_native_start_rechecks_durable_grant_without_reticketing() {
-    let installed = OnceLock::new();
-    start_with_current_capture_grant(&installed, 7_u64, || Some(7), || false, || ()).unwrap();
-    // A same-peer publication leaves durable authority unchanged after start.
-    assert!(require_current_capture_grant(7, Some(7), false).is_ok());
-    assert_eq!(require_current_capture_grant(7, Some(11), false).unwrap_err().kind(),
-        io::ErrorKind::Interrupted);
-    assert_eq!(require_current_capture_grant(7, Some(7), true).unwrap_err().kind(),
-        io::ErrorKind::Interrupted);
-    assert_eq!(installed.get(), Some(&7));
-}
-
-#[test]
-fn record_token_waits_then_pins_one_original_grant() {
-    let mut owner = RecordPreparation::new(1);
-    assert_eq!(owner.ready(None, 7_u64, false, false), RECORD_WAITING);
-    assert!(owner.grant.is_none());
-    assert_eq!(owner.start(Some(7), 7, false, false), RECORD_RETIRED);
-    assert!(owner.grant.is_none());
-    assert_eq!(owner.ready(Some(7), 7, false, false), RECORD_RETIRED);
-    let mut owner = RecordPreparation::new(2);
-    owner.source_prepared = true;
-    assert_eq!(owner.ready(Some(7), 7, false, false), RECORD_READY);
-    assert_eq!(owner.ready(None, 7, false, false), RECORD_WAITING);
-    assert_eq!(owner.grant, Some(7));
-    assert_eq!(owner.ready(Some(7), 7, false, false), RECORD_READY);
-    assert_eq!(owner.start(Some(7), 7, false, false), RECORD_READY);
-    assert!(!owner.started(11, false));
-    assert_eq!(owner.grant, Some(7));
-    assert_eq!(owner.ready(Some(11), 11, false, false), RECORD_RETIRED);
-    assert_eq!(owner.start(Some(11), 11, false, false), RECORD_RETIRED);
-}
-
-#[test]
-fn stale_record_token_cancel_cannot_take_a_successor() {
-    let mut owner = Some(RecordPreparation::<u64>::new(2));
-    assert!(!take_record_preparation(&mut owner, 1));
-    assert_eq!(owner.as_ref().unwrap().token, 2);
-    assert!(take_record_preparation(&mut owner, 2));
-    assert!(!take_record_preparation(&mut owner, 2));
-}
-
-#[test]
-fn record_token_start_rejects_stop_and_allows_unchanged_authority() {
-    let mut stopped = RecordPreparation::new(1);
-    stopped.source_prepared = true;
-    assert_eq!(stopped.ready(Some(7_u64), 7, false, false), RECORD_READY);
-    assert_eq!(stopped.start(Some(7), 7, false, false), RECORD_READY);
-    assert!(!stopped.started(7, true));
-    let mut current = RecordPreparation::new(2);
-    current.source_prepared = true;
-    assert_eq!(current.ready(Some(7), 7, false, false), RECORD_READY);
-    assert_eq!(current.start(None, 7, false, false), RECORD_WAITING);
-    assert_eq!(current.start(Some(7), 7, false, false), RECORD_READY);
-    assert!(current.started(7, false));
-    assert!(current.phase == RecordPhase::Started);
-}
-
-#[cfg(test)]
-struct RecordTestHandle(jlong);
-
-#[test]
-fn prepared_framework_token_reaches_started_reads_and_isolates_stale_close() {
-    let (handle, sender, key) = record_test_host();
-    let token = prepare_record_capture(handle.0).unwrap();
-    assert!(token > 0);
-    assert_eq!(record_capture_ready(handle.0, token, false).unwrap(), RECORD_WAITING);
-    assert!(sessions().active.get(&handle.0).unwrap().record_capture.is_none());
-    assert!(record_capture(handle.0, token).unwrap().is_none());
-    let _peer = Session::start(Config {
-        bind: "127.0.0.1:0".parse().unwrap(), mode: Mode::Join(sender.local_addr()), key,
-    }).unwrap();
-    wait_record_ready(handle.0, token);
-    let prepared = sessions().active.get(&handle.0).unwrap().record_capture.clone().unwrap();
-    assert_eq!(record_capture_ready(handle.0, token, false).unwrap(), RECORD_READY);
-    assert!(Arc::ptr_eq(&prepared,
-        sessions().active.get(&handle.0).unwrap().record_capture.as_ref().unwrap()));
-    start_record_when_ready(handle.0, token);
-    assert!(record_capture(handle.0, token).unwrap().is_none());
-    // This models the post-start return, not actual AudioRecord hardware.
-    assert!(record_capture_started(handle.0, token).unwrap());
-    let running = record_capture(handle.0, token).unwrap().unwrap();
-    assert!(Arc::ptr_eq(&prepared, &running));
-    let mut summary = None;
-    for _ in 0..3 {
-        let same = record_capture(handle.0, token).unwrap().unwrap();
-        assert!(std::ptr::eq(&running.capture_producer, &same.capture_producer));
-        let (acquired, unqualified) = same.begin_read().unwrap();
-        assert!(!unqualified);
-        let proof = same.finish_read(acquired, 8, unqualified);
-        assert!(proof.snapshot_single_detail().is_some());
-        assert_eq!(proof.grant_summary(), *summary.get_or_insert(proof.grant_summary()));
-    }
-    cancel_record_capture(handle.0, token).unwrap();
-    assert!(running.begin_read().is_none());
-    let successor = prepare_record_capture(handle.0).unwrap();
-    assert!(successor > token);
-    wait_record_ready(handle.0, successor);
-    let current = sender.capture_grant();
-    cancel_record_capture(handle.0, token).unwrap();
-    assert_eq!(sender.capture_grant(), current);
-    assert_eq!(record_capture_ready(handle.0, token, false).unwrap(), RECORD_RETIRED);
-    assert_eq!(record_capture_ready(handle.0, token, true).unwrap(), RECORD_RETIRED);
-    start_record_when_ready(handle.0, successor);
-    sender.revoke_capture_handoff();
-    assert!(!record_capture_started(handle.0, successor).unwrap());
-    assert!(record_capture(handle.0, successor).unwrap().is_none());
-}
-
-#[cfg(test)]
-impl Drop for RecordTestHandle {
-    fn drop(&mut self) { stop_session(self.0); }
-}
-
-#[test]
-fn terminal_waiting_record_owner_retires_without_opening_a_provider() {
-    let (handle, session, _key) = record_test_host();
-    let token = prepare_record_capture(handle.0).unwrap();
-    assert_eq!(record_capture_ready(handle.0, token, false).unwrap(), RECORD_WAITING);
-    session.shutdown();
-    assert_eq!(record_capture_ready(handle.0, token, false).unwrap(), RECORD_RETIRED);
-    assert_eq!(record_capture_ready(handle.0, token, true).unwrap(), RECORD_RETIRED);
-    assert!(!record_capture_started(handle.0, token).unwrap());
-    assert!(sessions().active.get(&handle.0).unwrap().record_capture.is_none());
-    cancel_record_capture(handle.0, token).unwrap();
-    assert_eq!(prepare_record_capture(handle.0).unwrap(), 0);
-    cancel_record_capture(0, token).unwrap();
-    assert_eq!(record_capture_ready(0, token, false).unwrap(), RECORD_RETIRED);
-    assert!(record_capture(0, token).unwrap().is_none());
-}
-
-#[test]
-fn framework_transport_pause_prepares_source_once_and_preserves_pinned_owner() {
-    use std::cell::Cell;
-    let (handle, session, key) = record_test_host();
-    let _peer = Session::start(Config {
-        bind: "127.0.0.1:0".parse().unwrap(), mode: Mode::Join(session.local_addr()), key,
-    }).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while session.capture_activation_grant().is_none() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let before = session.capture_grant();
-    let token = prepare_record_capture(handle.0).unwrap();
-    assert_eq!(session.capture_grant(), before);
-    for _ in 0..3 {
-        assert_eq!(record_capture_ready_with_pause(handle.0, token, false, |_| true).unwrap(), RECORD_WAITING);
-        assert_eq!(session.capture_grant(), before);
-        assert!(sessions().active.get(&handle.0).unwrap().record_capture.is_none());
-    }
-    // Real registry/source publication, with only its pause observation injected.
-    let status = record_capture_ready_with_pause(handle.0, token, false, |_| false).unwrap();
-    assert!(matches!(status, RECORD_READY | RECORD_WAITING));
-    wait_record_ready(handle.0, token);
-    let prepared = session.capture_grant();
-    assert_ne!(prepared, before);
-    let gate = sessions().active.get(&handle.0).unwrap().record_capture.clone().unwrap();
-    for paused in [true, false, true, false] {
-        let status = record_capture_ready_with_pause(handle.0, token, false, |_| paused).unwrap();
-        if paused { assert_eq!(status, RECORD_WAITING); }
-        else {
-            assert!(matches!(status, RECORD_READY | RECORD_WAITING));
-            wait_record_ready(handle.0, token);
-        }
-        assert_eq!(session.capture_grant(), prepared);
-        assert!(Arc::ptr_eq(&gate, sessions().active.get(&handle.0).unwrap().record_capture.as_ref().unwrap()));
-    }
-    cancel_record_capture(handle.0, token).unwrap();
-    let token = prepare_record_capture(handle.0).unwrap();
-    let observations = Cell::new(0);
-    assert_eq!(record_capture_ready_with_pause(handle.0, token, false, |_| {
-        observations.set(observations.get() + 1);
-        observations.get() > 1
-    }).unwrap(), RECORD_WAITING);
-    let after_race = session.capture_grant();
-    // A compensating revoke would leave this prepared token unable to become
-    // ready; transient binding publication is allowed its bounded normal retry.
-    wait_record_ready(handle.0, token);
-    assert_eq!(session.capture_grant(), after_race);
-    assert_eq!(record_capture_ready_with_pause(handle.0, token, true, |_| true).unwrap(), RECORD_WAITING);
-    start_record_when_ready(handle.0, token);
-    // Post-start commit consults durable ownership and terminal lifetime only;
-    // transport admission can pause independently after the provider has started.
-    assert!(record_capture_started(handle.0, token).unwrap());
-    assert!(record_capture(handle.0, token).unwrap().is_some());
-}
-
-#[test]
-fn record_token_exhaustion_never_wraps_or_retires_another_source() {
-    let (handle, session, _key) = record_test_host();
-    sessions().active.get_mut(&handle.0).unwrap().last_record_token = jlong::MAX;
-    let grant = session.capture_grant();
-    assert!(prepare_record_capture(handle.0).is_err());
-    assert_eq!(session.capture_grant(), grant);
-    assert_eq!(sessions().active.get(&handle.0).unwrap().last_record_token, jlong::MAX);
-}
-
-#[cfg(test)]
-fn record_test_host() -> (RecordTestHandle, Arc<Session>, PairingKey) {
-    let key = PairingKey::generate().unwrap();
-    let session = Session::start(Config {
-        bind: "127.0.0.1:0".parse().unwrap(), mode: Mode::Host, key: key.clone(),
-    }).unwrap();
-    let handle = RecordTestHandle(register_session(Ok(session), JNI_FALSE).unwrap());
-    let session = Arc::clone(&sessions().active.get(&handle.0).unwrap().session);
-    (handle, session, key)
-}
-
-#[cfg(test)]
-fn wait_record_ready(handle: jlong, token: jlong) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let status = record_capture_ready(handle, token, false).unwrap();
-        if status == RECORD_READY { return; }
-        assert_eq!(status, RECORD_WAITING);
-        assert!(Instant::now() < deadline, "prepared record source did not become ready");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-#[cfg(test)]
-fn start_record_when_ready(handle: jlong, token: jlong) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let ready = record_capture_ready(handle, token, false).unwrap();
-        assert!(matches!(ready, RECORD_READY | RECORD_WAITING));
-        if ready == RECORD_READY {
-            let started = record_capture_ready(handle, token, true).unwrap();
-            if started == RECORD_READY { return; }
-            assert_eq!(started, RECORD_WAITING);
-        }
-        assert!(Instant::now() < deadline, "prepared input did not reach its start boundary");
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1027,8 +280,6 @@ fn register_session(
         input_transition: false,
         playback: None,
         record_capture: None,
-        record_preparation: None,
-        last_record_token: 0,
         session: Arc::new(session),
         diagnostics: AudioDiagnostics::default(),
     };
@@ -1048,23 +299,13 @@ fn register_session(
 
 impl ActiveSession {
     fn revoke_record_capture(&mut self) {
-        self.record_preparation = None;
         if let Some(capture) = self.record_capture.take() {
             capture.target().take();
         }
     }
 
-    fn record_started(&self) -> bool {
-        self.record_preparation.as_ref().is_some_and(|owner| owner.phase == RecordPhase::Started)
-            && self.record_capture.is_some()
-    }
-
     fn playback_ready(&self) -> bool {
         self.playback.as_ref().is_some_and(AudioStream::started)
-    }
-
-    fn microphone_ready(&self) -> bool {
-        self.microphone.as_ref().is_some_and(AudioStream::started)
     }
 
     fn begin_output_stop(&self) {
@@ -1141,15 +382,6 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_playbackReady
             .map(|active| u8::from(active.playback_ready()))
             .ok_or(BridgeError::Inactive)
     })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_microphoneReady(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
-) -> jboolean {
-    jni_call(env, JNI_FALSE, |_| Ok(u8::from(
-        sessions().active.get(&handle).is_some_and(ActiveSession::microphone_ready),
-    )))
 }
 
 #[no_mangle]
@@ -1254,11 +486,12 @@ fn stop_microphone(handle: jlong) -> Result<(), BridgeError> {
         .get_mut(&handle)
         .filter(|active| Arc::ptr_eq(&active.session, &session))
         .ok_or(BridgeError::Inactive)?;
-    finish_capture_source_transition(
-        || false,
-        || active.session.retire_capture_source(),
-        || active.session.revoke_capture_handoff(),
-    );
+    active.session.retire_capture_source();
+    if active.record_capture.is_some() {
+        // The old reader keeps its revoked gate. Only a subsequent reader may
+        // publish after the microphone has completely stopped.
+        active.record_capture = Some(RecordCapture::new(Some(Arc::clone(&active.session))));
+    }
     active.input_transition = false;
     Ok(())
 }
@@ -1277,9 +510,6 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
         if active.session.is_outgoing_paused() {
             return Err(BridgeError::Io("Outgoing audio is paused".into()));
         }
-        if active.record_preparation.as_ref().is_some_and(|owner| owner.phase != RecordPhase::Started) {
-            return Err(BridgeError::Io("A framework audio input is opening".into()));
-        }
         active.input_transition = true;
         active.session.invalidate_receive_burst_scope();
         (Arc::clone(&active.session), active.record_capture.clone())
@@ -1287,13 +517,7 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
     // Pause the existing framework producer while Android opens. The gate is
     // independent of the registry and remains usable if hardware startup fails.
     let mut framework_input = framework_capture.as_deref().map(RecordCapture::target);
-    // This explicit activation also reopens a previously disabled local source.
-    // Establish it before the pending worker waits for committed peer authority.
-    finish_capture_source_transition(
-        || !session.is_outgoing_paused(),
-        || session.retire_capture_source(),
-        || session.revoke_capture_handoff(),
-    );
+    session.reset_capture_timing();
     let (mut stream, failure) = match AudioStream::microphone(Arc::clone(&session)) {
         Ok(stream) => (Some(stream), None),
         Err(error) => (None, Some(BridgeError::Io(error.to_string()))),
@@ -1308,7 +532,6 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
             Some(active) => {
                 active.input_transition = false;
                 if active.session.is_outgoing_paused() {
-                    session.revoke_capture_handoff();
                     Err(BridgeError::Io("Outgoing audio is paused".into()))
                 } else {
                     if let Some(stream) = stream.take() {
@@ -1316,37 +539,11 @@ fn start_microphone(handle: jlong) -> Result<(), BridgeError> {
                         if let Some(target) = &mut framework_input {
                             target.take();
                         }
-                        // A delayed close of the old framework token must not
-                        // revoke this newly started native source.
-                        active.record_preparation = None;
-                        active.record_capture = None;
-                    } else if failure.is_some()
-                        && active.record_capture.as_ref().zip(framework_capture.as_ref())
-                            .is_some_and(|(active, original)| Arc::ptr_eq(active, original))
-                        && framework_input.as_ref().is_some_and(|target| {
-                            target.as_ref().is_some_and(|target| Arc::ptr_eq(target, &session))
-                        })
-                    {
-                        // Native failure has joined its worker. Preserve the
-                        // unchanged AudioRecord activation under its held gate.
-                        // Its provider backlog has no new physical boundary.
-                        if let Some(capture) = &framework_capture {
-                            capture.unqualify_continuity();
-                        }
-                        finish_capture_source_transition(
-                            || !session.is_outgoing_paused(),
-                            || session.retire_capture_source(),
-                            || session.revoke_capture_handoff(),
-                        );
-                    } else if failure.is_some() {
-                        // This also covers failure to spawn the native worker.
-                        session.revoke_capture_handoff();
                     }
                     failure.map_or(Ok(()), Err)
                 }
             }
             None => {
-                session.revoke_capture_handoff();
                 if let Some(target) = &mut framework_input {
                     target.take();
                 }
@@ -1369,122 +566,43 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startMicropho
     jni_call(env, (), |_| start_microphone(handle))
 }
 
-fn prepare_record_capture(handle: jlong) -> Result<jlong, BridgeError> {
+fn update_record_capture(handle: jlong, enabled: bool) -> Result<(), BridgeError> {
     let _transition = input_transition();
-    let mut registry = sessions();
-    let Some(active) = registry.active.get_mut(&handle) else { return Ok(0); };
-    if active.session.capture_activation_ended() {
-        return Ok(0);
-    }
-    if active.microphone.is_some() || active.record_preparation.is_some() || active.record_capture.is_some() {
-        return Ok(0);
-    }
-    let token = active.last_record_token.checked_add(1)
-        .ok_or_else(|| BridgeError::Io("Capture activation tokens exhausted".into()))?;
-    active.last_record_token = token;
-    active.session.invalidate_receive_burst_scope();
-    // Local intent can wait through a transport pause without publishing or
-    // revoking a source. The first unpaused readiness prepares it once.
-    active.record_preparation = Some(RecordPreparation::new(token));
-    Ok(token)
-}
-
-fn record_capture_ready(handle: jlong, token: jlong, starting: bool) -> Result<jint, BridgeError> {
-    record_capture_ready_with_pause(handle, token, starting, Session::is_outgoing_paused)
-}
-
-fn record_capture_ready_with_pause(
-    handle: jlong,
-    token: jlong,
-    starting: bool,
-    observe_pause: impl Fn(&Session) -> bool,
-) -> Result<jint, BridgeError> {
-    let _transition = input_transition();
-    let mut registry = sessions();
-    let Some(active) = registry.active.get_mut(&handle) else { return Ok(RECORD_RETIRED); };
-    let Some(owner) = active.record_preparation.as_mut().filter(|owner| owner.token == token) else {
-        return Ok(RECORD_RETIRED);
-    };
-    if starting && active.record_capture.is_none() {
-        owner.phase = RecordPhase::Retired;
-        return Ok(RECORD_RETIRED);
-    }
-    if !starting && owner.phase == RecordPhase::Waiting && !owner.source_prepared
-        && !active.session.capture_activation_ended() && active.microphone.is_none()
-    {
-        if observe_pause(&active.session) {
-            return Ok(RECORD_WAITING);
+    if let Some(active) = sessions().active.get_mut(&handle) {
+        if enabled && active.session.is_outgoing_paused() {
+            return Err(BridgeError::Io("Outgoing audio is paused".into()));
         }
-        // This exact local owner still has no provider. Publish once before
-        // waiting for authentication; a previously disabled source is revoked.
-        active.session.retire_capture_source();
-        owner.source_prepared = true;
-        // A racing transport pause below waits without undoing this successor.
-    }
-    let committed = active.session.capture_activation_grant();
-    let durable = active.session.capture_grant();
-    let paused = observe_pause(&active.session);
-    let ended = active.microphone.is_some() || active.session.capture_activation_ended();
-    let status = if starting { owner.start(committed, durable, paused, ended) }
-        else { owner.ready(committed, durable, paused, ended) };
-    if status == RECORD_READY && active.record_capture.is_none() {
-        active.record_capture = Some(RecordCapture::with_grant(
-            Some(Arc::clone(&active.session)), owner.grant,
-        ));
-    }
-    if owner.phase == RecordPhase::Retired {
-        if let Some(capture) = active.record_capture.take() { capture.target().take(); }
-    }
-    Ok(status)
-}
-
-fn record_capture_started(handle: jlong, token: jlong) -> Result<bool, BridgeError> {
-    let _transition = input_transition();
-    let mut registry = sessions();
-    let Some(active) = registry.active.get_mut(&handle) else { return Ok(false); };
-    let Some(owner) = active.record_preparation.as_mut().filter(|owner| owner.token == token) else {
-        return Ok(false);
-    };
-    let started = owner.started(active.session.capture_grant(),
-        active.microphone.is_some() || active.record_capture.is_none()
-            || active.session.capture_activation_ended());
-    if !started && owner.phase == RecordPhase::Retired {
-        if let Some(capture) = active.record_capture.take() { capture.target().take(); }
-    }
-    Ok(started)
-}
-
-fn take_record_preparation<G>(owner: &mut Option<RecordPreparation<G>>, token: jlong) -> bool {
-    if owner.as_ref().is_some_and(|owner| owner.token == token) {
-        owner.take();
-        true
-    } else {
-        false
-    }
-}
-
-fn cancel_record_capture(handle: jlong, token: jlong) -> Result<(), BridgeError> {
-    let _transition = input_transition();
-    let mut registry = sessions();
-    if let Some(active) = registry.active.get_mut(&handle) {
-        if take_record_preparation(&mut active.record_preparation, token) {
-            active.session.revoke_capture_handoff();
+        if active.record_capture.is_some() != enabled {
             active.session.invalidate_receive_burst_scope();
-            if let Some(capture) = active.record_capture.take() { capture.target().take(); }
+            if !enabled && active.microphone.is_none() {
+                active.session.revoke_capture_handoff();
+            }
+            active.revoke_record_capture();
+            if enabled {
+                active.session.reset_capture_timing();
+                active.record_capture = Some(RecordCapture::new(
+                    active
+                        .microphone
+                        .is_none()
+                        .then(|| Arc::clone(&active.session)),
+                ));
+            } else if active.microphone.is_none() {
+                active.session.retire_capture_source();
+            }
         }
+    } else if enabled {
+        return Err(BridgeError::Inactive);
     }
     Ok(())
 }
 
-fn record_capture(handle: jlong, token: jlong) -> Result<Option<Arc<RecordCapture>>, BridgeError> {
+fn record_capture(handle: jlong) -> Result<Option<Arc<RecordCapture>>, BridgeError> {
     // A reader that arrives during an attempted microphone open waits outside
     // the registry. If the open fails it can still use the original input.
     let _transition = input_transition();
     let registry = sessions();
-    let Some(active) = registry.active.get(&handle) else { return Ok(None); };
-    Ok(if active.microphone.is_some() || !active.record_preparation.as_ref()
-        .is_some_and(|owner| owner.token == token && owner.phase == RecordPhase::Started)
-    {
+    let active = registry.active.get(&handle).ok_or(BridgeError::Inactive)?;
+    Ok(if active.microphone.is_some() {
         None
     } else {
         active.record_capture.clone()
@@ -1509,40 +627,13 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_localAddress(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_prepareRecordCapture(
+pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setRecordCaptureEnabled(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-) -> jlong {
-    jni_call(env, 0, |_| prepare_record_capture(handle))
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_recordCaptureReady(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, token: jlong,
-) -> jint {
-    jni_call(env, RECORD_RETIRED, |_| record_capture_ready(handle, token, false))
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_startRecordCapture(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, token: jlong,
-) -> jint {
-    jni_call(env, RECORD_RETIRED, |_| record_capture_ready(handle, token, true))
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_recordCaptureStarted(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, token: jlong,
-) -> jboolean {
-    jni_call(env, JNI_FALSE, |_| record_capture_started(handle, token).map(u8::from))
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_cancelRecordCapture(
-    env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong, token: jlong,
+    enabled: jboolean,
 ) {
-    jni_call(env, (), |_| cancel_record_capture(handle, token));
+    jni_call(env, (), |_| update_record_capture(handle, enabled != JNI_FALSE));
 }
 
 #[no_mangle]
@@ -1550,12 +641,11 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    token: jlong,
     record: JObject<'_>,
     mono: jboolean,
 ) -> jboolean {
     jni_call(env, JNI_FALSE, |env| {
-        let Some(capture) = record_capture(handle, token)? else {
+        let Some(capture) = record_capture(handle)? else {
             return Ok(JNI_FALSE);
         };
         // Android requires an AudioRecord configured with MediaProjection for app playback.
@@ -1592,11 +682,6 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
         ];
         let mut empty_since = None;
         loop {
-            // Keep the grant that existed before Android transfers this block.
-            // The activation gate remains free while read may block.
-            let Some((acquisition, unqualified_before_read)) = capture.begin_read() else {
-                return Ok(JNI_FALSE);
-            };
             let read_started_ns = monotonic_ns();
             // SAFETY: read was resolved against record's class with the exact signature above.
             // The buffer and class stay live for the whole call, with no Rust borrow during read.
@@ -1650,19 +735,10 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_runCapture(
             // SAFETY: the direct buffer is aligned, privately owned by this thread, and
             // AudioRecord wrote the validated number of bytes before returning from read.
             let pcm = unsafe { std::slice::from_raw_parts(address, count / size_of::<i16>()) };
-            let provenance = capture.finish_read(acquisition, count / frame_bytes, unqualified_before_read);
             if mono {
-                push_mono(pcm, |samples, offset| {
-                    let frames = samples.len() / CHANNELS;
-                    let part = provenance.slice_frames(offset, frames).unwrap_or_else(|| {
-                        // Invalid coverage retains the original grant and owner;
-                        // it cannot turn a retired grant into missing metadata.
-                        provenance.unqualified_frames(frames)
-                    });
-                    session.push_capture_timed_with_provenance(samples, ingress, &part)
-                });
+                push_mono(pcm, |samples| session.push_capture_timed(samples, ingress));
             } else {
-                session.push_capture_timed_with_provenance(pcm, ingress, &provenance);
+                session.push_capture_timed(pcm, ingress);
             }
         }
     })
@@ -1696,48 +772,22 @@ fn capture_ingress_includes_transfer_before_the_reader_resumes() {
     assert!((resumed_ns..=observed_by_ns.saturating_add(1_000)).contains(&latest_ns));
 }
 
-fn push_mono(input: &[i16], mut push: impl FnMut(&[i16], usize) -> usize) -> usize {
+fn push_mono(input: &[i16], mut push: impl FnMut(&[i16]) -> usize) -> usize {
     let mut stereo = [0; PACKET_FRAMES * CHANNELS];
     let mut accepted = 0;
-    let mut offset = 0;
     for chunk in input.chunks(PACKET_FRAMES) {
         let stereo = &mut stereo[..chunk.len() * CHANNELS];
         let (frames, _) = stereo.as_chunks_mut::<CHANNELS>();
         for (frame, &sample) in frames.iter_mut().zip(chunk) {
             frame.fill(sample);
         }
-        let pushed = push(stereo, offset) / CHANNELS;
+        let pushed = push(stereo) / CHANNELS;
         accepted += pushed;
         if pushed < chunk.len() {
             break;
         }
-        offset += chunk.len();
     }
     accepted
-}
-
-#[test]
-fn mono_expansion_preserves_native_frame_offsets_and_partial_acceptance() {
-    let input: Vec<_> = (0..PACKET_FRAMES + 3).map(|i| i as i16).collect();
-    let mut offsets = Vec::new();
-    let accepted = push_mono(&input, |samples, offset| {
-        offsets.push(offset);
-        for (i, frame) in samples.chunks_exact(CHANNELS).enumerate() {
-            assert!(frame.iter().all(|&sample| sample == input[offset + i]));
-        }
-        samples.len()
-    });
-    assert_eq!(accepted, input.len());
-    assert_eq!(offsets, [0, PACKET_FRAMES]);
-
-    let mut calls = 0;
-    let accepted = push_mono(&input, |_, offset| {
-        calls += 1;
-        assert_eq!(offset, 0);
-        (PACKET_FRAMES - 1) * CHANNELS
-    });
-    assert_eq!(accepted, PACKET_FRAMES - 1);
-    assert_eq!(calls, 1);
 }
 
 fn receive_burst_allowed(active: &ActiveSession) -> bool {
@@ -1745,7 +795,6 @@ fn receive_burst_allowed(active: &ActiveSession) -> bool {
         && !active.input_transition
         && active.microphone.is_none()
         && active.record_capture.is_none()
-        && active.record_preparation.is_none()
 }
 
 fn receive_burst_session(handle: jlong) -> Option<Arc<Session>> {
@@ -2125,7 +1174,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                     .then(|| active.session.latest_presentation_snapshot()),
                 (stats.peer.is_some()
                     && ((active.microphone.is_some() && !microphone_failed)
-                        || active.record_started()))
+                        || active.record_capture.is_some()))
                 .then(|| active.session.latest_peer_presentation_snapshot()),
                 active.session.peer_supports_codec_profiles(),
             )
@@ -2280,10 +1329,9 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_disconnect(
         let _input_transition = input_transition();
         let session = sessions()
             .active
-            .get_mut(&handle)
+            .get(&handle)
             .map(|active| {
                 active.session.revoke_capture_handoff();
-                active.revoke_record_capture();
                 active.begin_output_stop();
                 Arc::clone(&active.session)
             })

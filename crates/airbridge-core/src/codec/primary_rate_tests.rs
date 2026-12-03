@@ -184,3 +184,48 @@ fn isolated_loss_waiver_requires_four_distinct_measured_clean_reports() {
         assert_eq!(control.rate.bitrate == START_RATE, arm == 3);
     }
 }
+
+#[test]
+fn missing_delay_holds_rate_and_breaks_the_clean_recovery_streak() {
+    let mut control = RateControl::default();
+    let count = 8u64;
+    for _ in 0..count {
+        control.observe(0, None);
+    }
+    assert_eq!(control.rate.bitrate, START_RATE);
+
+    control.observe(180, None);
+    let reduced = control.rate.bitrate;
+    assert_eq!(reduced, 38_000);
+    for tick in 1..count {
+        control.observe(0, Some((250 * tick, 8_000)));
+    }
+    control.observe(0, None);
+    for tick in count + 1..2 * count {
+        control.observe(0, Some((250 * tick, 8_000)));
+    }
+    assert_eq!(control.rate.bitrate, reduced);
+    control.observe(0, Some((500 * count, 8_000)));
+    assert_eq!(control.rate.bitrate, reduced + 4_000);
+}
+
+#[test]
+fn a_missing_probe_cannot_clear_or_advance_a_measured_delay_step() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 8_000)));
+    control.observe(0, Some((250, 30_000)));
+    let reduced = control.rate.bitrate;
+    assert_eq!(reduced, 51_000);
+    control.observe(0, None);
+
+    // A genuine return inside the freshness window continues the measured plateau.
+    for time in [750, 1_000, 1_250, 1_500, 1_750] {
+        control.observe(0, Some((time, 30_000)));
+        assert_eq!(control.rate.bitrate, reduced);
+    }
+    // The sixth real elevated reading supplied the first clean recovery report.
+    for tick in 1..8u64 {
+        control.observe(0, Some((1_750 + 250 * tick, 30_000)));
+    }
+    assert_eq!(control.rate.bitrate, reduced + 4_000);
+}

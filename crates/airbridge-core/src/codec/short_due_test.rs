@@ -58,8 +58,6 @@ fn due_stereo_head_behind_167_frames() {
         // through the next pull too. Keep the marker inside the second pull.
         let paired = prefix >= width && warm_width == width;
         let tag = AudioTag {
-            commitment: s.latency.presentation_admission(
-                s.audio_evidence.link_generation.load(Ordering::Acquire)),
             frame: if paired || settled_smaller { 11 } else { 160 },
             timing: crate::CaptureTiming {
                 time_ns: 123456789,

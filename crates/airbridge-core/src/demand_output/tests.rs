@@ -48,16 +48,13 @@ fn regular_source() -> OutputState {
 }
 
 #[cfg(feature = "audio-latency")]
-fn tag(shared: &crate::Shared, frame: usize) -> crate::codec::AudioTag {
+fn tag(frame: usize) -> crate::codec::AudioTag {
     crate::codec::AudioTag {
         frame,
         timing: crate::latency::CaptureTiming {
             time_ns: 73_000_000,
             uncertainty_ns: 120,
         },
-        commitment: shared.latency.presentation_admission(
-            shared.audio_evidence.link_generation.load(Ordering::Acquire),
-        ),
     }
 }
 
@@ -68,7 +65,7 @@ fn a_callback_entering_before_the_deadline_cannot_advertise_or_play_the_cue() {
     let shared = &session.inner;
     let device = shared.playout.device_generation();
     // A resumed output can fade in for 96 frames. Tag a genuine frame beyond that fade.
-    let marker = tag(shared, 160);
+    let marker = tag(160);
     let start = shared
         .park_at(
             route, crate::codec::DemandCondition::RecoveryDebt,
@@ -116,7 +113,7 @@ fn a_callback_entering_before_the_deadline_cannot_advertise_or_play_the_cue() {
 fn the_first_callback_using_the_original_owns_its_marker_and_promotion_charges_once() {
     let (session, route, due) = active_with_debt(64);
     let shared = &session.inner;
-    let source_mark = tag(shared, 32);
+    let source_mark = tag(32);
     let start = shared
         .park_at(
             route, crate::codec::DemandCondition::RecoveryDebt,
@@ -153,7 +150,7 @@ fn the_first_callback_using_the_original_owns_its_marker_and_promotion_charges_o
 fn a_worker_promoted_original_is_timed_only_in_its_audible_callback() {
     let (session, route, due) = active_with_debt(64);
     let shared = &session.inner;
-    let marker = tag(shared, 210);
+    let marker = tag(210);
     let start = shared
         .park_at(
             route, crate::codec::DemandCondition::RecoveryDebt,
@@ -189,7 +186,7 @@ fn cancelling_after_a_partial_read_retires_the_unheard_marker_with_its_pcm() {
             due,
             due + Duration::from_millis(115),
             &original(),
-            Some(tag(shared, 240)),
+            Some(tag(240)),
         )
         .unwrap();
     shared.playback.set_demand_test_time(Some(due));
@@ -268,13 +265,13 @@ fn overlapping_render_keeps_authentic_pcm_for_ordinary_publication() {
         for (old_route, old_device) in [(route, device.wrapping_add(2)), (route.wrapping_add(1), device)] {
             assert_eq!(s.park_at(
                 old_route, StableCallback { device: old_device, frames: WIDTH },
-                due, due + Duration::from_millis(30), &original(), Some(tag(s, 200)),
+                due, due + Duration::from_millis(30), &original(), Some(tag(200)),
             ), None);
             assert_eq!((s.playback.read_cursor(), s.playback.write_cursor()), cursors);
         }
         let start = s.park_at(
             route, StableCallback { device, frames: WIDTH }, due, due + Duration::from_millis(30),
-            &original(), Some(tag(s, 200)),
+            &original(), Some(tag(200)),
         ).unwrap();
         if partially_read {
             s.playback.set_demand_test_time(Some(due));

@@ -28,6 +28,11 @@ class BridgeService : Service() {
     private enum class DisconnectOrigin { LOCAL, PEER }
 
     private val main = Handler(Looper.getMainLooper())
+    private val wifiAudioHint = WifiAudioHint(
+        create = { WifiAudioHint.platformLock(applicationContext) },
+        retryRelease = { retry -> main.post { retry() } },
+        reportFailure = { error -> Log.w(TAG, "Could not update the Wi-Fi audio hint (${error.javaClass.simpleName}).") },
+    )
     private val peerAudio by lazy { PeerAudioPreferences(applicationContext) }
     private val connectionSelection get() = (application as VowApplication).connectionSelection
     private val diagnostics get() = (application as VowApplication).diagnostics
@@ -40,7 +45,6 @@ class BridgeService : Service() {
     private lateinit var notifications: NotificationManager
     @Volatile private var active = false
     @Volatile private var sendRoutePending = false
-    @Volatile private var captureIntent: Any = Any()
     private var activeLink: DesiredLink? = null
     private var audioStopping = false
     private var listenerStopping = false
@@ -113,39 +117,16 @@ class BridgeService : Service() {
         val startedAt: Long,
     )
     private var workerOpeningPlayback: OpeningPlayback? = null
-    private class OpeningCapture(
-        val handle: Long,
-        val owner: DesiredLink,
-        val generation: Long,
-        val source: AudioSource,
-        val projection: MediaProjection?,
-        val projectionRevoked: AtomicBoolean?,
-        val intent: Any,
-        val revision: Any,
-        var token: Long,
-        val local: Boolean,
-        val change: RouteChange.Send?,
-        var remote: AudioRouteRequest?,
-        val ticket: Long?,
-        var retryFrom: Long,
-        val native: Boolean = false,
-    ) { var started = false }
-    private class CaptureOpeningCanceled : IOException()
-    @Volatile private var workerOpeningCapture: OpeningCapture? = null
-    private var captureOpenPoll: Runnable? = null
-    private var drainingCapture: CaptureInput? = null
     private var workerPlaybackUnavailableAt: Long? = null
     private var workerPlan: SessionPlan? = null
     private var workerLatencyRoutes = LatencyRoutes()
     private var input: CaptureInput? = null
-    private var activeCaptureToken = 0L
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
-    private var projectionRevoked: AtomicBoolean? = null
     private var pendingCaptureRetry: Runnable? = null
     private var nativeMicrophone = false
     private var transportCapturePaused = false
-    @Volatile private var captureGeneration = 0L
+    private var captureGeneration = 0L
     private var connectionDeadline = 0L
     private var connectionHintAvailable = true
     private var hasConnected = false
@@ -452,6 +433,7 @@ class BridgeService : Service() {
     }
 
     private fun endDesiredLink() {
+        wifiAudioHint.clear()
         updateLinkWakeLock(false)
         BridgeRuntime.desiredLink = null
         peerRouteTickets.clear()
@@ -600,6 +582,10 @@ class BridgeService : Service() {
         discovery?.isOpen == true -> ListenerPhase.LISTENING
         else -> ListenerPhase.STOPPED
     }) {
+        wifiAudioHint.update(
+            !destroyed && active && activeLink != null && activeLink === BridgeRuntime.desiredLink,
+            snapshot.plan, snapshot.playbackOpening,
+        )
         val previous = BridgeRuntime.receiveDiagnosticRoute
         BridgeRuntime.updateReceiveDiagnosticRoute(activeLink, snapshot)
         if (previous != null && previous !== BridgeRuntime.receiveDiagnosticRoute) {
@@ -702,7 +688,6 @@ class BridgeService : Service() {
             val receiveError = if (request.plan.receive) applyRoute(RouteChange.Receive(true)) else null
             val opening = workerOpeningPlayback != null
             val sendError = request.plan.source?.let { applyRoute(RouteChange.Send(it, request.projectionGrant)) }
-            val openingSource = workerOpeningCapture?.source
             val plan = checkNotNull(workerPlan)
             val routes = workerLatencyRoutes
             val handle = nativeHandle
@@ -712,8 +697,7 @@ class BridgeService : Service() {
                 if (request.plan.receive) setActiveClientError(ClientErrorSource.RECEIVE, receiveError)
                 val sendWarning = sendError ?: preparationWarning
                 if (sendWarning != null) setActiveClientError(ClientErrorSource.SEND, sendWarning)
-                publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, appliedLatencyRoutes = routes,
-                    playbackOpening = opening, captureOpeningSource = openingSource, routeSession = Any()))
+                publish(BridgeSnapshot(phase = Phase.WAITING, plan = plan, appliedLatencyRoutes = routes, playbackOpening = opening, routeSession = Any()))
             }
             pollStats()
             pollAudioRoutes()
@@ -746,10 +730,7 @@ class BridgeService : Service() {
         val next = if (remote?.route == AudioRoute.SEND) state.copy(remoteSendRequest = null) else state
         // A peer asking for Receive during local startup still needs the actual
         // output result; the selected switch alone cannot confirm playback.
-        val awaitStartup = when (change) {
-            is RouteChange.Receive -> remote != null && state.playbackOpening && change.enabled
-            is RouteChange.Send -> state.captureOpeningSource != null && change.source != null
-        }
+        val awaitRemote = state.playbackOpening && change is RouteChange.Receive && change.enabled && remote != null
         if (remote != null) {
             if (remote.handle != handle || remote.owner !== owner) return
             if (!remoteChoiceIsCurrent(remote, owner)) {
@@ -758,7 +739,7 @@ class BridgeService : Service() {
                 return
             }
         }
-        val sameRoute = desired == selected && !awaitStartup
+        val sameRoute = desired == selected && !awaitRemote
         if (sameRoute && !change.intent.isRemembered) {
             if (remote != null) {
                 worker.post {
@@ -799,11 +780,7 @@ class BridgeService : Service() {
                 setActiveClientError(peerRoute.peerErrorSource, null)
             }
         } else null
-        if (change is RouteChange.Send) {
-            if (remote == null || change.source != selected.source) captureIntent = Any()
-            sendRoutePending = true
-        }
-        val captureCommand = if (change is RouteChange.Send) captureIntent else null
+        if (change is RouteChange.Send) sendRoutePending = true
         // A stopped source must also stay stopped if the session ends before the worker replies.
         val retainedLocalChoice = remote == null && (change is RouteChange.Receive || stoppingSend)
         if (retainedLocalChoice) retainLocalRoute(owner, change)
@@ -812,7 +789,6 @@ class BridgeService : Service() {
             if (!isCurrentSession(handle)) return@post
             try {
                 if (workerLink !== owner || BridgeRuntime.desiredLink !== owner) return@post
-                if (captureCommand != null && captureIntent !== captureCommand) return@post
                 val currentRequest = consentIsCurrent() && (remote == null || canApplyRemoteRoute(remote))
                 var error = when {
                     !currentRequest -> "The audio request has ended."
@@ -823,10 +799,8 @@ class BridgeService : Service() {
                     if (change.intent.enabled && !sameRoute) stopUnconfirmedRoute(AudioRoute.SEND)
                     error = "The audio request has ended."
                 }
-                val deferred = currentRequest && error == null && when (change) {
-                    is RouteChange.Receive -> workerOpeningPlayback != null && change.enabled
-                    is RouteChange.Send -> workerOpeningCapture != null && change.source != null
-                }
+                val deferred = currentRequest && error == null && workerOpeningPlayback != null &&
+                    change is RouteChange.Receive && change.enabled
                 var acceptedRevision: Any? = null
                 if (remote != null) {
                     if (!deferred) {
@@ -851,13 +825,11 @@ class BridgeService : Service() {
                 val applied = checkNotNull(workerPlan)
                 val routes = workerLatencyRoutes
                 val opening = workerOpeningPlayback != null
-                val openingSource = workerOpeningCapture?.source
                 val result = error
                 val remoteRevision = acceptedRevision ?: remote?.revision
                 val peerRoutePending = routeFeedback.hasPending
                 reportedPeerRoutePending = peerRoutePending
                 main.post {
-                    if (captureCommand != null && captureIntent !== captureCommand) return@post
                     if (remote != null && !deferred && currentRequest &&
                         (result == null || !change.intent.enabled) && BridgeRuntime.desiredLink === owner &&
                         (!change.intent.enabled || (isCurrentSession(handle) && activeLink === owner)) &&
@@ -884,7 +856,6 @@ class BridgeService : Service() {
                     publish(current.copy(
                         plan = applied, appliedLatencyRoutes = routes, pendingRoutePlan = null, waitingForAudio = waiting,
                         peerRoutePending = peerRoutePending, playbackOpening = opening,
-                        captureOpeningSource = openingSource,
                         playbackOpeningVisible = (opening || applied.receive) && current.playbackOpeningVisible,
                     ))
                     applyQueuedRemoteRoutes()
@@ -1578,7 +1549,6 @@ class BridgeService : Service() {
     private fun applyQueuedRemoteRoutes() {
         val state = BridgeRuntime.snapshot
         val plan = state.plan ?: return
-        val selectedSource = state.captureOpeningSource ?: plan.source
         if (!active || state.phase != Phase.CONNECTED || state.routePending) return
         val receive = queuedRemoteRoutes.remove(AudioRoute.RECEIVE)
         if (receive != null) {
@@ -1586,7 +1556,7 @@ class BridgeService : Service() {
             if (BridgeRuntime.snapshot.routePending) return
         }
         val send = queuedRemoteRoutes.remove(AudioRoute.SEND)
-            ?: state.remoteSendRequest?.takeIf { selectedSource != null }
+            ?: state.remoteSendRequest?.takeIf { plan.source != null }
             ?: return
         val owner = activeLink
         if (owner == null || send.owner !== owner || send.handle != nativeHandle || !remoteChoiceIsCurrent(send, owner)) {
@@ -1596,11 +1566,11 @@ class BridgeService : Service() {
             }
             return
         }
-        if (send.enabled && selectedSource == null) {
+        if (send.enabled && plan.source == null) {
             if (state.remoteSendRequest !== send) publish(BridgeRuntime.snapshot.copy(remoteSendRequest = send))
             return
         }
-        changeRoute(RouteChange.Send(selectedSource.takeIf { send.enabled }, intent = send.intent), send)
+        changeRoute(RouteChange.Send(plan.source.takeIf { send.enabled }, intent = send.intent), send)
     }
 
     private fun applyRoute(change: RouteChange, remote: AudioRouteRequest? = null, ticket: Long? = null): String? {
@@ -1630,23 +1600,13 @@ class BridgeService : Service() {
                 "Could not change peer playback."
             }
             is RouteChange.Send -> {
-                val previous = workerOpeningCapture
-                if (change.source != null && previous?.source == change.source && remote != null &&
-                    previous.intent === captureIntent && change.projectionGrant == null
-                ) {
-                    previous.remote?.takeIf { it.id != remote.id }?.let { finishRouteRequest(it, false) }
-                    previous.remote = remote
-                    return null
-                }
                 val reuseProjection = change.source == AudioSource.PLAYBACK && change.projectionGrant == null
                 closeCapture(retainProjection = reuseProjection)
                 workerPlan = plan.copy(source = null)
                 try {
-                    change.source?.let { openCapture(it, change.projectionGrant, remote, change = change, ticket = ticket) }
-                    if (workerOpeningCapture == null) workerPlan = plan.copy(source = change.source)
+                    change.source?.let { openCapture(it, change.projectionGrant, remote) }
+                    workerPlan = plan.copy(source = change.source)
                     null
-                } catch (_: CaptureOpeningCanceled) {
-                    "The audio request has ended."
                 } catch (_: Exception) {
                     closeCapture()
                     if (reuseProjection) PLAYBACK_PERMISSION_REMINDER else "Could not start audio capture."
@@ -1718,367 +1678,49 @@ class BridgeService : Service() {
     private fun openCapture(
         source: AudioSource, grant: Intent?, remote: AudioRouteRequest?,
         stillCurrent: () -> Boolean = { true },
-        change: RouteChange.Send? = null, ticket: Long? = null,
     ) {
-        val selected = checkNotNull(workerLink)
-        val intent = captureIntent
-        val revision = peerAudio.routeChoiceRevision(selected.device.id, AudioRoute.SEND)
-        fun stillSelected() = active && stillCurrent() && captureIntent === intent &&
-            workerLink === selected && BridgeRuntime.desiredLink === selected &&
-            peerAudio.routeChoiceRevision(selected.device.id, AudioRoute.SEND) === revision
-        check(stillSelected())
+        check(active && stillCurrent())
         check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.PLAYBACK && projection == null) {
             val manager = requireNotNull(getSystemService(MediaProjectionManager::class.java))
             val current = requireNotNull(manager.getMediaProjection(Activity.RESULT_OK, requireNotNull(grant)))
-            val revoked = AtomicBoolean(false)
             val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
-                    // Main can revoke this exact lease while provider open blocks the worker.
-                    revoked.set(true)
-                    worker.post {
-                        if (projection !== current) return@post
-                        val opening = workerOpeningCapture?.takeIf { it.projection === current }
-                        if (opening != null) failOpeningCapture(opening, "Android ended playback sharing.")
-                        else captureEnded(captureGeneration, "Android ended playback sharing.")
-                        if (projection === current) {
-                            projection = null
-                            projectionCallback = null
-                            projectionRevoked = null
-                        }
-                    }
+                    if (projection !== current) return
+                    projection = null
+                    projectionCallback = null
+                    captureEnded(captureGeneration, "Android ended playback sharing.")
                 }
             }
             projection = current
             projectionCallback = callback
-            projectionRevoked = revoked
-            current.registerCallback(callback, main)
+            current.registerCallback(callback, worker)
         }
-        if (!stillSelected()) throw CaptureOpeningCanceled()
+        check(active && stillCurrent())
         check(remote == null || canApplyRemoteRoute(remote))
         if (source == AudioSource.MICROPHONE && startNativeMicrophone()) {
             nativeMicrophone = true
-            val opening = OpeningCapture(
-                nativeHandle, selected, captureGeneration, source, projection, projectionRevoked,
-                intent, revision, 0L, remote == null, change, remote, ticket, 0L, native = true,
-            )
-            workerOpeningCapture = opening
-            workerPlan = checkNotNull(workerPlan).copy(source = null)
-            publishOpeningCapture(opening)
-            scheduleOpeningCapture(opening)
         } else {
-            startPlatformCapture(source, change = change, remote = remote, ticket = ticket) {
-                check(stillSelected())
+            startPlatformCapture(source) {
+                check(active && stillCurrent())
+                check(remote == null || canApplyRemoteRoute(remote))
             }
         }
-        if (!stillSelected()) {
-            closeCapture()
-            throw CaptureOpeningCanceled()
-        }
+        if (!active) closeCapture()
     }
 
-    private fun startPlatformCapture(
-        source: AudioSource, retryFrom: Long = 0L, change: RouteChange.Send? = null,
-        remote: AudioRouteRequest? = null, ticket: Long? = null,
-        local: Boolean = remote == null, beforeStart: () -> Unit,
-    ) {
-        check(input == null && workerOpeningCapture == null)
-        check(drainingCapture == null) { "The previous Android input has not closed" }
-        val owner = checkNotNull(workerLink)
-        val handle = nativeHandle
-        val intent = captureIntent
-        val revision = peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND)
-        val selectedProjection = projection
-        val revokedProjection = projectionRevoked
+    private fun startPlatformCapture(source: AudioSource, retryFrom: Long = 0L, beforeStart: () -> Unit) {
+        val generation = captureGeneration
+        val capture = CaptureInput.open(source, projection, nativeHandle) { deadRecorder ->
+            worker.post { platformCaptureEnded(generation, source, retryFrom, deadRecorder) }
+        }
+        input = capture
         beforeStart()
-        val token = NativeBridge.prepareRecordCapture(handle)
-        if (token == 0L) throw CaptureOpeningCanceled()
-        if (!isCurrentSession(handle) || workerLink !== owner || BridgeRuntime.desiredLink !== owner ||
-            captureIntent !== intent || peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) !== revision ||
-            projection !== selectedProjection || revokedProjection?.get() == true
-        ) {
-            NativeBridge.cancelRecordCapture(handle, token)
-            throw CaptureOpeningCanceled()
-        }
-        val opening = OpeningCapture(
-            handle, owner, captureGeneration, source, selectedProjection, revokedProjection,
-            intent, revision, token,
-            local, change, remote, ticket, retryFrom,
-        )
-        workerOpeningCapture = opening
-        workerPlan = checkNotNull(workerPlan).copy(source = null)
-        publishOpeningCapture(opening)
-        // This wait owns no provider and cannot accumulate Android capture PCM.
-        scheduleOpeningCapture(opening)
-    }
-
-    private fun publishOpeningCapture(opening: OpeningCapture) {
-        val applied = checkNotNull(workerPlan)
-        val routes = workerLatencyRoutes
-        main.post {
-            if (workerOpeningCapture !== opening || !isCurrentSession(opening.handle) ||
-                BridgeRuntime.desiredLink !== opening.owner || captureIntent !== opening.intent
-            ) return@post
-            publish(BridgeRuntime.snapshot.copy(plan = applied, appliedLatencyRoutes = routes, captureOpeningSource = opening.source))
-        }
-    }
-
-    private fun openingCaptureIsCurrent(opening: OpeningCapture): Boolean =
-        workerOpeningCapture === opening && isCurrentSession(opening.handle) &&
-            workerLink === opening.owner && BridgeRuntime.desiredLink === opening.owner &&
-            captureGeneration == opening.generation && captureIntent === opening.intent &&
-            peerAudio.routeChoiceRevision(opening.owner.device.id, AudioRoute.SEND) === opening.revision &&
-            projection === opening.projection && opening.projectionRevoked?.get() != true
-
-    private fun scheduleOpeningCapture(opening: OpeningCapture, delayMs: Long = CAPTURE_OPEN_POLL_MS) {
-        if (workerOpeningCapture !== opening) return
-        captureOpenPoll?.let(worker::removeCallbacks)
-        val poll = Runnable {
-            captureOpenPoll = null
-            if (workerOpeningCapture === opening) refreshOpeningCapture(opening)
-        }
-        captureOpenPoll = poll
-        worker.postDelayed(poll, delayMs)
-    }
-
-    private fun remoteCaptureStillPending(request: AudioRouteRequest): Boolean = try {
-        isCurrentSession(request.handle) && workerLink === request.owner &&
-            NativeBridge.isAudioRouteRequestPending(request.handle, request.id)
-    } catch (_: Exception) { true }
-
-    private fun refreshOpeningCapture(opening: OpeningCapture) {
-        if (workerOpeningCapture !== opening) return
-        try {
-            if (!openingCaptureIsCurrent(opening)) {
-                failOpeningCapture(opening, null)
-                return
-            }
-            val request = opening.remote
-            if (request != null && !canApplyRemoteRoute(request)) {
-                if (remoteCaptureStillPending(request)) {
-                    scheduleOpeningCapture(opening)
-                    return
-                }
-                opening.remote = null
-                finishRouteRequest(request, false)
-                if (!opening.local) {
-                    failOpeningCapture(opening, null)
-                    return
-                }
-            }
-            if (transportCapturePaused || !captureStartAllowed()) {
-                scheduleOpeningCapture(opening)
-                return
-            }
-            requireCapturePermission(opening.source)
-            if (opening.native) {
-                if (!nativeMicrophone) {
-                    if (!startNativeMicrophone()) {
-                        failOpeningCapture(opening, "Could not start microphone capture.")
-                        return
-                    }
-                    nativeMicrophone = true
-                }
-                if (!NativeBridge.microphoneReady(opening.handle)) {
-                    scheduleOpeningCapture(opening)
-                    return
-                }
-                opening.started = true
-                completeOpeningCapture(opening)
-                return
-            }
-            if (!opening.started) {
-                if (opening.token == 0L) {
-                    if (drainingCapture != null) { failOpeningCapture(opening, "Android audio input has not closed."); return }
-                    opening.token = NativeBridge.prepareRecordCapture(opening.handle)
-                    if (opening.token == 0L) { scheduleOpeningCapture(opening); return }
-                }
-                when (NativeBridge.recordCaptureReady(opening.handle, opening.token)) {
-                    NativeBridge.CAPTURE_WAIT -> { scheduleOpeningCapture(opening); return }
-                    NativeBridge.CAPTURE_READY -> Unit
-                    else -> {
-                        NativeBridge.cancelRecordCapture(opening.handle, opening.token)
-                        opening.token = 0L
-                        scheduleOpeningCapture(opening)
-                        return
-                    }
-                }
-                if (!openingCaptureIsCurrent(opening)) { failOpeningCapture(opening, null); return }
-                val providerToken = opening.token
-                var capture: CaptureInput? = CaptureInput.open(
-                    opening.source, opening.projection, opening.handle, providerToken,
-                ) { deadRecorder -> worker.post {
-                    if (activeCaptureToken == providerToken) {
-                        platformCaptureEnded(opening.generation, opening.source, opening.retryFrom, deadRecorder)
-                    }
-                } }
-                try {
-                    val started = capture!!.start { openingCaptureIsCurrent(opening) }
-                    if (started == NativeBridge.CAPTURE_WAIT && openingCaptureIsCurrent(opening)) {
-                        closeCaptureProvider(capture!!, retry = true)
-                        capture = null
-                        scheduleOpeningCapture(opening)
-                        return
-                    }
-                    if (!openingCaptureIsCurrent(opening)) {
-                        failOpeningCapture(opening, null)
-                        return
-                    }
-                    if (started != NativeBridge.CAPTURE_READY) {
-                        closeCaptureProvider(capture!!)
-                        capture = null
-                        opening.token = 0L
-                        scheduleOpeningCapture(opening)
-                        return
-                    }
-                    input = capture
-                    activeCaptureToken = opening.token
-                    opening.started = true
-                    capture = null
-                } finally {
-                    capture?.let { closeCaptureProvider(it) }
-                }
-            }
-            completeOpeningCapture(opening)
-        } catch (failure: CaptureInput.OpenFailure) {
-            drainingCapture = failure.input
-            failOpeningCapture(opening, "Android audio input has not closed.")
-        } catch (_: Exception) {
-            failOpeningCapture(opening, "Could not start audio capture.")
-        } catch (_: LinkageError) {
-            failOpeningCapture(opening, "The Android audio input is unavailable.")
-        }
-    }
-
-    private fun completeOpeningCapture(opening: OpeningCapture) {
-        if (!openingCaptureIsCurrent(opening) || !opening.started) {
-            failOpeningCapture(opening, null)
-            return
-        }
-        val request = opening.remote
-        if (request != null && !canApplyRemoteRoute(request) && remoteCaptureStillPending(request)) {
-            scheduleOpeningCapture(opening)
-            return
-        }
-        val stored = request?.let { retainRemoteChoice(it, RouteChange.Send(opening.source, intent = it.intent)) }
-        val remoteRevision = stored.takeUnless { it === UnconfirmedRouteChoice }
-        // A durable outcome that could not be confirmed retains its own ACK.
-        opening.remote = null
-        if (request != null && stored !== UnconfirmedRouteChoice) finishRouteRequest(request, remoteRevision != null)
-        if (request != null && remoteRevision == null && !opening.local) {
-            failOpeningCapture(opening, "Could not save or confirm the peer audio change.")
-            return
-        }
-        workerOpeningCapture = null
-        captureOpenPoll?.let(worker::removeCallbacks)
-        captureOpenPoll = null
-        workerPlan = checkNotNull(workerPlan).copy(source = opening.source)
-        if (opening.local) {
-            val change = opening.change
-            if (opening.ticket != null && change != null) {
-                routeFeedback.queue(AudioRoute.RECEIVE, change.intent, opening.ticket, SystemClock.elapsedRealtime()) { intent ->
-                    hasConnected && transportLostAt == null && sendPeerRoute(AudioRoute.RECEIVE, intent)
-                }
-            } else advertisePeerRoute(AudioRoute.RECEIVE, true)
-        }
-        val applied = checkNotNull(workerPlan)
-        val routes = workerLatencyRoutes
-        val revision = remoteRevision ?: opening.revision
-        main.post {
-            if (!isCurrentSession(opening.handle) || activeLink !== opening.owner ||
-                BridgeRuntime.desiredLink !== opening.owner || captureIntent !== opening.intent ||
-                captureGeneration != opening.generation ||
-                peerAudio.routeChoiceRevision(opening.owner.device.id, AudioRoute.SEND) !== revision
-            ) return@post
-            if (opening.local) opening.change?.let { retainLocalRoute(opening.owner, it) }
-            else if (request != null && remoteRevision != null) {
-                retainLiveRoute(opening.owner, RouteChange.Send(opening.source, intent = request.intent))
-                if (request.intent.isRemembered) connectionSelection.captureReviewed(opening.owner)
-            }
-            val state = BridgeRuntime.snapshot
-            updatePeerNotification(state.phase, applied, refreshType = !state.routePending, playbackOpening = state.playbackOpening)
-            setActiveClientError(ClientErrorSource.SEND, null)
-            publish(state.copy(plan = applied, appliedLatencyRoutes = routes, captureOpeningSource = null))
-            applyQueuedRemoteRoutes()
-        }
-    }
-
-    private fun cancelOpeningCapture(opening: OpeningCapture) {
-        if (workerOpeningCapture === opening) {
-            workerOpeningCapture = null
-            captureOpenPoll?.let(worker::removeCallbacks)
-            captureOpenPoll = null
-        }
-        try {
-            if (opening.native) {
-                if (nativeMicrophone && opening.handle == nativeHandle && opening.generation == captureGeneration) {
-                    nativeMicrophone = false
-                    NativeBridge.stopMicrophone(opening.handle)
-                }
-            } else NativeBridge.cancelRecordCapture(opening.handle, opening.token)
-        }
-        catch (_: Exception) { } catch (_: LinkageError) { }
-        opening.remote?.let { finishRouteRequest(it, false) }
-        opening.remote = null
-    }
-
-    private fun failOpeningCapture(opening: OpeningCapture, message: String?) {
-        if (workerOpeningCapture !== opening) return
-        cancelOpeningCapture(opening)
-        if (activeCaptureToken == opening.token) {
-            val owned = input
-            input = null
-            activeCaptureToken = 0L
-            try { owned?.let { closeCaptureProvider(it) } }
-            catch (_: Exception) { /* The incomplete close remains fenced. */ }
-            catch (_: LinkageError) { /* The incomplete close remains fenced. */ }
-        }
-        workerPlan = checkNotNull(workerPlan).copy(source = null)
-        val applied = checkNotNull(workerPlan)
-        val routes = workerLatencyRoutes
-        main.post {
-            if (!isCurrentSession(opening.handle) || activeLink !== opening.owner ||
-                BridgeRuntime.desiredLink !== opening.owner || captureIntent !== opening.intent
-            ) return@post
-            val state = BridgeRuntime.snapshot
-            if (message != null) setActiveClientError(ClientErrorSource.SEND, message)
-            updatePeerNotification(state.phase, applied, refreshType = !state.routePending, playbackOpening = state.playbackOpening)
-            publish(state.copy(plan = applied, appliedLatencyRoutes = routes, captureOpeningSource = null))
-        }
-    }
-
-    private fun closeCaptureProvider(capture: CaptureInput, retry: Boolean = false) {
-        // A failed close blocks successor preparation until release and join.
-        drainingCapture = capture
-        try {
-            if (retry) capture.closeForRetry() else capture.close()
-        } finally {
-            if (capture.isClosed) drainingCapture = null
-        }
+        capture.start()
     }
 
     private fun platformCaptureEnded(generation: Long, source: AudioSource, retryFrom: Long, deadRecorder: Boolean) {
         if (generation != captureGeneration) return
-        val opening = workerOpeningCapture?.takeIf { it.generation == generation && !it.native }
-        if (opening != null) {
-            if (!deadRecorder || !captureRecoveryAllowed()) {
-                failOpeningCapture(opening, "Android audio input ended.")
-                return
-            }
-            try {
-                requireCapturePermission(source)
-                pauseOpeningCapture(opening)
-                val now = SystemClock.elapsedRealtime()
-                val wait = (retryFrom - now).coerceAtLeast(CAPTURE_OPEN_POLL_MS)
-                opening.retryFrom = now + wait + CAPTURE_REPLACEMENT_COOLDOWN_MS
-                scheduleOpeningCapture(opening, wait)
-            } catch (_: Exception) {
-                failOpeningCapture(opening, "Android audio input ended.")
-            } catch (_: LinkageError) {
-                failOpeningCapture(opening, "The Android audio input is unavailable.")
-            }
-            return
-        }
         if (!deadRecorder || !canReplaceRecorder(source)) {
             captureEnded(generation, "Android audio input ended.")
             return
@@ -2107,8 +1749,7 @@ class BridgeService : Service() {
     }
 
     private fun canReplaceRecorder(source: AudioSource): Boolean =
-        (workerOpeningCapture?.source ?: workerPlan?.source) == source &&
-            (source != AudioSource.PLAYBACK || projection != null) && captureRecoveryAllowed()
+        workerPlan?.source == source && (source != AudioSource.PLAYBACK || projection != null) && captureRecoveryAllowed()
 
     private fun replacePlatformRecorder(source: AudioSource, generation: Long) {
         if (canReplaceRecorder(source)) {
@@ -2139,10 +1780,6 @@ class BridgeService : Service() {
     }
 
     private fun captureEnded(generation: Long, message: String) {
-        workerOpeningCapture?.takeIf { it.generation == generation }?.let {
-            failOpeningCapture(it, message)
-            return
-        }
         val plan = workerPlan ?: return
         if (captureGeneration != generation || plan.source == null) return
         closeCapture()
@@ -2166,7 +1803,6 @@ class BridgeService : Service() {
     }
 
     private fun startNativeMicrophone(): Boolean = try {
-        check(drainingCapture == null) { "The previous Android input has not closed" }
         NativeBridge.startMicrophone(nativeHandle)
         true
     } catch (_: IOException) {
@@ -2180,32 +1816,16 @@ class BridgeService : Service() {
 
     private fun recoverNativeMicrophone(): Boolean {
         if (!nativeMicrophone || !captureRecoveryAllowed()) return false
-        val opening = workerOpeningCapture
-        val owner = workerLink ?: return false
-        val intent = captureIntent
-        val revision = peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND)
-        val request = opening?.remote
-        fun stillCurrent() = captureRecoveryAllowed() && workerLink === owner &&
-            BridgeRuntime.desiredLink === owner && captureIntent === intent &&
-            peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === revision
         try {
             requireCapturePermission(AudioSource.MICROPHONE)
-            // The fallback carries the original outcome, not an early false ACK.
-            opening?.remote = null
             closeCapture()
             // Clearing nativeMicrophone makes this a single attempt for the active capture route.
-            if (!stillCurrent()) {
-                request?.let { finishRouteRequest(it, false) }
-                return false
-            }
-            startPlatformCapture(
-                AudioSource.MICROPHONE, change = opening?.change, remote = request,
-                ticket = opening?.ticket, local = opening?.local ?: true,
-            ) {
-                check(stillCurrent())
+            if (!captureRecoveryAllowed()) return false
+            startPlatformCapture(AudioSource.MICROPHONE) {
+                check(captureRecoveryAllowed())
                 requireCapturePermission(AudioSource.MICROPHONE)
             }
-            check(stillCurrent())
+            check(captureRecoveryAllowed())
             requireCapturePermission(AudioSource.MICROPHONE)
             return true
         } catch (_: Exception) {
@@ -2214,46 +1834,19 @@ class BridgeService : Service() {
             // Treat a failed fallback like an unavailable microphone.
         }
         closeCapture()
-        request?.let { finishRouteRequest(it, false) }
         return false
     }
 
-    private fun pauseOpeningCapture(opening: OpeningCapture) {
-        if (!opening.started) return
-        // Keep the pending choice/projection; fence only its started provider.
-        opening.started = false
-        if (opening.native) {
-            nativeMicrophone = false
-            NativeBridge.stopMicrophone(opening.handle)
-        } else {
-            NativeBridge.cancelRecordCapture(opening.handle, opening.token)
-            val owned = input.takeIf { activeCaptureToken == opening.token }
-            input = null
-            activeCaptureToken = 0L
-            opening.token = 0L
-            owned?.let { closeCaptureProvider(it) }
-        }
-    }
-
     private fun syncCaptureTransport(handle: Long, stats: NativeStats) {
-        val opening = workerOpeningCapture
-        val source = opening?.source ?: workerPlan?.source
+        val source = workerPlan?.source
         if (stats.receiveOnly) {
             if (!transportCapturePaused) {
                 transportCapturePaused = true
-                if (opening == null) closeCapture(retainProjection = source == AudioSource.PLAYBACK)
-                else try { pauseOpeningCapture(opening) }
-                catch (_: Exception) { failOpeningCapture(opening, "Could not close audio capture.") }
-                catch (_: LinkageError) { failOpeningCapture(opening, "The Android audio input is unavailable.") }
+                closeCapture(retainProjection = source == AudioSource.PLAYBACK)
             }
             return
         }
         if (!transportCapturePaused || stats.peer == null) return
-        if (opening != null) {
-            transportCapturePaused = false
-            scheduleOpeningCapture(opening)
-            return
-        }
         if (source == null) {
             transportCapturePaused = false
             return
@@ -2262,7 +1855,7 @@ class BridgeService : Service() {
         val revision = peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND)
         fun stillCurrent(): Boolean = isCurrentSession(handle) &&
             workerLink === owner && BridgeRuntime.desiredLink === owner &&
-            (workerOpeningCapture?.source ?: workerPlan?.source) == source && captureStartAllowed() &&
+            workerPlan?.source == source && captureStartAllowed() &&
             peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.SEND) === revision
         if (!stillCurrent()) return
         try {
@@ -2575,7 +2168,7 @@ class BridgeService : Service() {
         val plan = workerPlan ?: return
         val playbackFailed = stats.playbackFailed && (plan.receive || workerOpeningPlayback != null)
         val microphoneFailed = stats.microphoneFailed && nativeMicrophone &&
-            (workerOpeningCapture?.source ?: plan.source) == AudioSource.MICROPHONE && !sendRoutePending
+            plan.source == AudioSource.MICROPHONE && !sendRoutePending
         val microphoneStopped = microphoneFailed && !recoverNativeMicrophone()
         if (!playbackFailed && !microphoneFailed) return
         if (playbackFailed) applyRoute(RouteChange.Receive(false))
@@ -2583,7 +2176,6 @@ class BridgeService : Service() {
         val applied = checkNotNull(workerPlan)
         val routes = workerLatencyRoutes
         val opening = workerOpeningPlayback != null
-        val captureOpening = workerOpeningCapture?.source
         val handle = nativeHandle
         val owner = workerLink
         val receiveRevision = owner?.takeIf { playbackFailed }?.let {
@@ -2615,7 +2207,6 @@ class BridgeService : Service() {
                 setActiveClientError(ClientErrorSource.SEND, "Microphone capture stopped. Turn Send local audio on to restore it.")
             }
             publish(current.copy(plan = applied, appliedLatencyRoutes = routes, playbackOpening = opening,
-                captureOpeningSource = captureOpening,
                 playbackOpeningVisible = (opening || applied.receive) && current.playbackOpeningVisible))
         }
     }
@@ -2944,7 +2535,6 @@ class BridgeService : Service() {
     }
 
     private fun closeCapture(retainProjection: Boolean = false) {
-        workerOpeningCapture?.let(::cancelOpeningCapture)
         pendingCaptureRetry?.let(worker::removeCallbacks)
         pendingCaptureRetry = null
         workerLatencyRoutes = workerLatencyRoutes.captureChanged()
@@ -2959,16 +2549,12 @@ class BridgeService : Service() {
                 // Continue releasing any Java-managed input before native session shutdown.
             }
         }
-        val capture = input ?: drainingCapture
-        input = null
-        activeCaptureToken = 0L
         try {
-            capture?.let { closeCaptureProvider(it) }
+            input?.close()
         } catch (_: Exception) {
-            // The closing owner stays fenced if Android did not release it.
-        } catch (_: LinkageError) {
-            // Provider release/join still ran in CaptureInput's finally path.
+            // Continue releasing the remaining resources.
         }
+        input = null
         if (retainProjection) return
         try {
             projection?.let {
@@ -2980,7 +2566,6 @@ class BridgeService : Service() {
         }
         projection = null
         projectionCallback = null
-        projectionRevoked = null
     }
 
     override fun onDestroy() {
@@ -2993,6 +2578,7 @@ class BridgeService : Service() {
         BridgeRuntime.systemMediaChanged = null
         BridgeRuntime.observeReceivingMedia(false)
         systemMedia.close()
+        wifiAudioHint.clear()
         updateLinkWakeLock(false)
         // Discovery polling ends here. Give a failed release one final turn after service teardown.
         if (linkWakeLock != null) main.post { updateLinkWakeLock(false) }
@@ -3153,7 +2739,6 @@ class BridgeService : Service() {
         private const val DISCOVERY_RESTART_MS = 2_000L
         private const val STATS_READ_RETRY_MS = 100L
         private const val CAPTURE_REPLACEMENT_COOLDOWN_MS = 2_000L
-        private const val CAPTURE_OPEN_POLL_MS = 20L
         private const val PLAYBACK_OPEN_NOTICE_MS = 500L
         private const val VISIBLE_STATS_POLL_MS = 200L
         private const val HIDDEN_STATS_POLL_MS = 350L

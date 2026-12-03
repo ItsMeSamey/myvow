@@ -40,8 +40,7 @@ impl codec::DemandOutput for Shared {
         self.playback.push_demand_timed_with(
             route, receipt.device, registration_epoch, condition, self.start, deadline, expires, pcm, |cursor, written| {
                 #[cfg(feature = "audio-latency")]
-                if let Some(tag) = tag.filter(|t| t.frame < written / CHANNELS
-                    && self.latency.presentation_current(t.commitment)) {
+                if let Some(tag) = tag.filter(|t| t.frame < written / CHANNELS) {
                     // The parked range already owns these absolute cursors. If
                     // cancelled, the reader skips them without supplying a map.
                     self.latency.playback.store(super::latency::LocatedTag {
@@ -49,7 +48,6 @@ impl codec::DemandOutput for Shared {
                         timing: tag.timing,
                         epoch: self.latency.epoch.load(Ordering::Acquire),
                         route_epoch: route,
-                        commitment: tag.commitment,
                     });
                 }
                 #[cfg(not(feature = "audio-latency"))]

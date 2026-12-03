@@ -44,7 +44,6 @@ fn priority_moves_presented_audio_in_both_directions_on_a_running_clean_stream()
             let mut packet = typed_header(sequence, true, 1, encoding.format, false).to_vec();
             packet.extend_from_slice(&bytes[..n]);
             let tag = AudioTag {
-                commitment: Some(crate::latency::PresentationCommitment::for_test()),
                 frame: 240 + crate::lc3::DELAY_FRAMES,
                 timing: CaptureTiming {
                     time_ns: (sequence * 10 + 5) * 1_000_000,

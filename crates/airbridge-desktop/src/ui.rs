@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use airbridge_core::{
     discovery::{Device as Peer, DeviceKind},
@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::{
         media_actions, seek_window, App, Direction, DisplayedMetrics, Field, Live, MediaAdvance,
-        Notice, OfferDirection, Overlay, Page, Picker, Scroll,
+        MediaControlLayout, RecoveryMediaRow, Notice, OfferDirection, Overlay, Page, Picker, Scroll,
     },
     service::{ServiceState, ServiceStatus},
     APP_NAME,
@@ -122,6 +122,7 @@ pub struct View {
     refresh_started: Option<Instant>,
     transition: Option<Transition>,
     next_media_frame: Option<Instant>,
+    media_control_owner: Arc<()>,
     theme: Theme,
 }
 
@@ -146,6 +147,7 @@ impl View {
                 ..Transition::default()
             }),
             next_media_frame: None,
+            media_control_owner: Arc::new(()),
             theme: if colorless {
                 theme.without_colors()
             } else {
@@ -212,6 +214,7 @@ impl View {
         now: Instant,
     ) {
         app.sync_service_controls(service);
+        app.bind_media_control_view(&self.media_control_owner);
         let scene = (
             Screen::current(app),
             app.peer_audio_device().map(|peer| peer.id.clone()),
@@ -330,6 +333,20 @@ impl View {
         }
         let footer_y = area.bottom() - 1;
         let mut y = area.y + header_height + u16::from(area.height >= 13);
+        if app.status_is_stale()
+            && matches!(app.overlay, Some(Overlay::Picker(_)))
+            && y < footer_y
+        {
+            // Keep stale status visible even when the retained picker scrolls.
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    clip("Last known status", usize::from(width)),
+                    theme.strong,
+                )),
+                Rect::new(x, y, width, 1),
+            );
+            y += 1;
+        }
         let body = Rect::new(x, y, width, footer_y.saturating_sub(y));
         let sheet = match (&app.overlay, app.page) {
             (Some(Overlay::Picker(picker)), _) => Some((picker.title, 72)),
@@ -1703,18 +1720,28 @@ impl Rows {
                 now,
                 airbridge_core::monotonic_ns(),
             );
-            for (index, player) in live.media.players.iter().enumerate() {
-                if index > 0 {
-                    details.line(Line::styled("─".repeat(width), self.theme.border), None);
-                } else if !details.compact {
-                    details.blank();
+            if let Some(rows) = app.recovery_media_rows() {
+                details.recovery_media_rows(rows);
+            } else if live.media.supported {
+                for (index, player) in live.media.players.iter().enumerate() {
+                    if index > 0 {
+                        details.line(Line::styled("─".repeat(width), self.theme.border), None);
+                    } else if !details.compact {
+                        details.blank();
+                    }
+                    if let Some(layout) = app.unavailable_media_layout(player) {
+                        details.unavailable_media_player(player, layout);
+                    } else {
+                        let (position, advancing) = app.media_position_at(player, now);
+                        details.media_player(player, position, advancing);
+                    }
                 }
-                let (position, advancing) = app.media_position_at(player, now);
-                details.media_player(player, position, advancing);
             }
             if let Some(error) = live.media_error() {
                 details.note(error, self.theme.dim);
             }
+        } else if let Some(rows) = app.recovery_media_rows() {
+            details.recovery_media_rows(rows);
         }
         for row in details.rows {
             self.panel_row(row);
@@ -1865,6 +1892,62 @@ impl Rows {
         self.media_controls(player);
     }
 
+    fn unavailable_media_player(&mut self, player: &MediaPlayer, layout: &MediaControlLayout) {
+        self.media_header(&player.name, player.title.as_deref().unwrap_or_default());
+        let start = self.rows.len();
+        match (layout.position_ms, layout.duration_ms) {
+            (_, Some(duration)) => self.media_progress(
+                layout.seekable.then_some(player.id), layout.position_ms, duration, None,
+            ),
+            (Some(position), None) => self.note(&format!("Elapsed {}", media_time(position)), self.theme.dim),
+            _ => (),
+        }
+        self.media_control_actions(player.id, layout.actions.iter().copied());
+        // Preserve the exact existing control geometry, but publish no actionable
+        // hitboxes or animation deadlines. Use the theme's existing disabled treatment.
+        for row in &mut self.rows[start..] {
+            row.targets.clear();
+            row.focus_group = None;
+            row.next_update = None;
+            for span in &mut row.line.spans {
+                span.style = span.style.patch(self.theme.dim)
+                    .remove_modifier(Modifier::BOLD).add_modifier(Modifier::DIM);
+            }
+        }
+    }
+
+    fn recovery_media_rows(&mut self, rows: &[RecoveryMediaRow]) {
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                self.line(Line::styled("─".repeat(self.width), self.theme.border), None);
+            } else if !self.compact {
+                self.blank();
+            }
+            self.recovery_media_player(row);
+        }
+    }
+
+    fn recovery_media_player(&mut self, row: &RecoveryMediaRow) {
+        self.media_header(&row.name, &row.title);
+        let start = self.rows.len();
+        match (row.position_ms, row.duration_ms) {
+            (_, Some(duration)) => self.media_progress_shape(
+                row.seek_shape, None, row.position_ms, duration, None,
+            ),
+            (Some(position), None) => self.note(&format!("Elapsed {}", media_time(position)), self.theme.dim),
+            _ => (),
+        }
+        self.media_control_groups(row.controls.each_ref().map(|group| {
+            group.iter().map(|&label| (label, None)).collect()
+        }));
+        for line in &mut self.rows[start..] {
+            for span in &mut line.line.spans {
+                span.style = span.style.patch(self.theme.dim)
+                    .remove_modifier(Modifier::BOLD).add_modifier(Modifier::DIM);
+            }
+        }
+    }
+
     fn media_header(&mut self, name: &str, title: &str) {
         if title.is_empty() || self.width < 16 {
             self.note(name, self.theme.strong);
@@ -1894,10 +1977,21 @@ impl Rows {
         duration: u64,
         advancing: Option<MediaAdvance>,
     ) {
+        self.media_progress_shape(seek_player.is_some(), seek_player, position, duration, advancing);
+    }
+
+    fn media_progress_shape(
+        &mut self,
+        seek_shape: bool,
+        seek_player: Option<u32>,
+        position: Option<u64>,
+        duration: u64,
+        advancing: Option<MediaAdvance>,
+    ) {
         let width = self.width;
         let elapsed_ms = position.unwrap_or(0).min(duration);
         if width >= 2 {
-            let per_cell = if seek_player.is_some() {
+            let per_cell = if seek_shape {
                 SEEK_BLOCKS.len()
             } else {
                 2
@@ -1917,7 +2011,7 @@ impl Rows {
                     };
                     animation.next_frame(next - elapsed_ms, PROGRESS_FRAME_MIN)
                 });
-            if let Some(player_id) = seek_player {
+            if seek_shape {
                 let partial = SEEK_BLOCKS[filled % per_cell];
                 let remaining = width - fill - usize::from(!partial.is_empty());
                 let inactive = self.theme.button.patch(self.theme.border);
@@ -1926,7 +2020,7 @@ impl Rows {
                     Span::styled(partial, self.theme.button),
                     Span::styled(SEEK_REMAINDER.repeat(remaining), inactive),
                 ]);
-                self.updating_line(track, Some(Hit::Field(Field::Seek(player_id))), next_update);
+                self.updating_line(track, seek_player.map(|id| Hit::Field(Field::Seek(id))), next_update);
             } else {
                 let half = filled % per_cell == 1;
                 self.updating_line(
@@ -1959,8 +2053,16 @@ impl Rows {
     }
 
     fn media_controls(&mut self, player: &MediaPlayer) {
+        self.media_control_actions(player.id, media_actions(player));
+    }
+
+    fn media_control_actions(
+        &mut self,
+        player_id: u32,
+        actions: impl Iterator<Item = (&'static str, MediaAction)>,
+    ) {
         let [mut left, mut primary, mut right] = [Vec::new(), Vec::new(), Vec::new()];
-        for (label, action) in media_actions(player) {
+        for (label, action) in actions {
             let group = match action {
                 MediaAction::Previous | MediaAction::Rewind | MediaAction::SeekBackward => {
                     &mut left
@@ -1968,8 +2070,12 @@ impl Rows {
                 MediaAction::Play | MediaAction::Pause => &mut primary,
                 _ => &mut right,
             };
-            group.push((label, Field::Media(player.id, action)));
+            group.push((label, Some(Field::Media(player_id, action))));
         }
+        self.media_control_groups([left, primary, right]);
+    }
+
+    fn media_control_groups(&mut self, [left, primary, right]: [Vec<(&'static str, Option<Field>)>; 3]) {
         if left.is_empty() && primary.is_empty() && right.is_empty() {
             return;
         }
@@ -2022,11 +2128,13 @@ impl Rows {
                         ),
                         style,
                     ));
-                    targets.push(RowTarget {
-                        hit: Hit::Field(field),
-                        start: start as u16,
-                        width: width as u16,
-                    });
+                    if let Some(field) = field {
+                        targets.push(RowTarget {
+                            hit: Hit::Field(field),
+                            start: start as u16,
+                            width: width as u16,
+                        });
+                    }
                     used = start + width;
                 }
             }
@@ -2039,7 +2147,7 @@ impl Rows {
         }
     }
 
-    fn compact_media_controls(&mut self, mut actions: &[(&str, Field)]) {
+    fn compact_media_controls(&mut self, mut actions: &[(&str, Option<Field>)]) {
         let minimum_target = 3.min(self.width);
         let button_width = |label: &str| label.width().max(minimum_target);
         while let Some(&(first, field)) = actions.first() {
@@ -2056,7 +2164,11 @@ impl Rows {
                 })
                 .count();
             if count == 0 {
-                self.action(first, Hit::Field(field), false, false);
+                if let Some(field) = field {
+                    self.action(first, Hit::Field(field), false, false);
+                } else {
+                    self.note(first, self.theme.dim);
+                }
                 actions = &actions[1..];
                 continue;
             }
@@ -2068,7 +2180,8 @@ impl Rows {
                 let width = button_width(label);
                 let spare = width - label.width();
                 let style = match field {
-                    Field::Media(_, MediaAction::Play | MediaAction::Pause) => self.theme.primary,
+                    Some(Field::Media(_, MediaAction::Play | MediaAction::Pause)) => self.theme.primary,
+                    None if matches!(label, "▶" | "Ⅱ") => self.theme.primary,
                     _ => self.theme.button,
                 };
                 spans.push(Span::styled(
@@ -2080,11 +2193,13 @@ impl Rows {
                     style,
                 ));
                 spans.push(Span::raw(" "));
-                targets.push(RowTarget {
-                    hit: Hit::Field(field),
-                    start: start as u16,
-                    width: width as u16,
-                });
+                if let Some(field) = field {
+                    targets.push(RowTarget {
+                        hit: Hit::Field(field),
+                        start: start as u16,
+                        width: width as u16,
+                    });
+                }
                 start += width + 1;
             }
             spans.pop();
@@ -3062,6 +3177,177 @@ mod tests {
     }
 
     #[test]
+    fn persistent_reconnecting_media_rows_stay_readonly_through_retries_loading_and_inventory() {
+        let now = Instant::now();
+        for width in [27, 88] {
+            let mut player = media_fixture();
+            player.name = "Music".into();
+            player.title = Some("Track".into());
+            player.seek_token = Some(91);
+            let known = connected_media_state(vec![player]);
+            let peer = known.live.as_ref().unwrap().peer.clone().unwrap();
+            let mut value = serde_json::to_value(&known).unwrap();
+            value["selected"] = serde_json::json!({"id": "link", "peer": peer, "audio_warning": null});
+            let known: crate::app::DaemonSnapshot = serde_json::from_value(value.clone()).unwrap();
+            let mut app = App::new();
+            app.apply_snapshot_at(known.clone(), now);
+            let mut view = View::with_motion(false, false);
+            let mut terminal = Terminal::new(TestBackend::new(width, 60)).unwrap();
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), now)).unwrap();
+            assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
+            value["live"]["stats"]["peer"] = serde_json::Value::Null;
+            value["recovering"] = value["selected"].take();
+            let loss: crate::app::DaemonSnapshot = serde_json::from_value(value.clone()).unwrap();
+            let loss_at = now + Duration::from_millis(500);
+            app.apply_snapshot_at(loss, loss_at);
+            let rows = app.recovery_media_rows().unwrap();
+            let mut shapes = Rows::new(23, Theme::new());
+            shapes.recovery_media_player(&rows[0]);
+            assert!(shapes.rows.iter().all(|row| row.targets.is_empty() && row.next_update.is_none()));
+            let mut original_shapes = Rows::new(23, Theme::new());
+            let known_player = &known.live.as_ref().unwrap().media.players[0];
+            original_shapes.media_player(known_player, known_player.position_ms, None);
+            assert_eq!(shapes.rows.iter().map(row_text).collect::<Vec<_>>(),
+                original_shapes.rows.iter().map(row_text).collect::<Vec<_>>());
+            let mut original_glyph_cells = None;
+            for (attempt, elapsed) in [0, 1_000, 4_000, 8_000, 15_000].into_iter().enumerate() {
+                let at = loss_at + Duration::from_millis(elapsed);
+                if elapsed > 0 {
+                    value["live"] = serde_json::Value::Null;
+                    value["approved"] = serde_json::json!(true);
+                    value["pending"] = serde_json::json!({
+                        "id": format!("retry-{attempt}"), "device": known.live.as_ref().unwrap().peer.clone(),
+                        "direction": if attempt % 2 == 0 { "Incoming" } else { "Outgoing" },
+                    });
+                    app.apply_snapshot_at(serde_json::from_value(value.clone()).unwrap(), at);
+                }
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), at)).unwrap();
+                let buffer = terminal.backend().buffer();
+                for text in ["Reconnecting", "Music", "0:12", "▶"] { assert!(buffer_contains(buffer, text)); }
+                assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+                assert!(view.seek_offset(17, 12).is_none());
+                let glyph_cells: Vec<_> = buffer.content().iter().enumerate()
+                    .filter(|(_, cell)| matches!(cell.symbol(), "▶" | "⏮" | "⏭" | "↶"))
+                    .map(|(index, cell)| (index, cell.symbol().to_owned(), cell.modifier)).collect();
+                assert!(glyph_cells.iter().all(|(_, _, style)| style.contains(Modifier::DIM)));
+                if let Some(original) = &original_glyph_cells { assert_eq!(&glyph_cells, original); }
+                else { original_glyph_cells = Some(glyph_cells); }
+                assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+            }
+            let mut loading = serde_json::to_value(&known).unwrap();
+            loading["live"]["session_id"] = serde_json::json!("new-active-loading");
+            loading["live"]["media"] = serde_json::json!({"supported": false, "players": []});
+            for elapsed in [16, 30] {
+                let at = loss_at + Duration::from_secs(elapsed);
+                app.apply_snapshot_at(serde_json::from_value(loading.clone()).unwrap(), at);
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), at)).unwrap();
+                assert!(app.active_live().is_some());
+                let buffer = terminal.backend().buffer();
+                for text in ["Music", "Track", "0:12", "▶"] { assert!(buffer_contains(buffer, text)); }
+                assert!(buffer.content().iter().find(|cell| cell.symbol() == "▶").unwrap().modifier.contains(Modifier::DIM));
+                assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+                assert!(view.seek_offset(17, 12).is_none());
+                assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+            }
+            let mut fresh = loading.clone();
+            fresh["live"]["media"] = serde_json::to_value(&known.live.as_ref().unwrap().media).unwrap();
+            app.apply_snapshot_at(serde_json::from_value(fresh.clone()).unwrap(), loss_at + Duration::from_secs(31));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(31))).unwrap();
+            assert!(app.recovery_media_rows().is_none());
+            assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
+            let mut unknown = fresh.clone();
+            let row = &mut unknown["live"]["media"]["players"][0];
+            row["playback"] = serde_json::json!("Unknown");
+            row["title"] = serde_json::json!("New item");
+            row["can_play"] = serde_json::json!(false);
+            for key in ["position_ms", "duration_ms", "seek_token"] { row[key] = serde_json::Value::Null; }
+            app.apply_snapshot_at(serde_json::from_value(unknown.clone()).unwrap(), loss_at + Duration::from_secs(32));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(32))).unwrap();
+            assert!(buffer_contains(terminal.backend().buffer(), "New item"));
+            assert!(!buffer_contains(terminal.backend().buffer(), "Track"));
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            let mut lost_unknown = unknown.clone();
+            lost_unknown["live"]["stats"]["peer"] = serde_json::Value::Null;
+            lost_unknown["recovering"] = lost_unknown["selected"].take();
+            app.apply_snapshot_at(serde_json::from_value(lost_unknown).unwrap(), loss_at + Duration::from_secs(33));
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(33))).unwrap();
+            assert!(buffer_contains(terminal.backend().buffer(), "New item"));
+            assert!(!buffer_contains(terminal.backend().buffer(), "▶"));
+            unknown["live"]["media"]["players"] = serde_json::json!([]);
+            for (offset, state) in [(34, unknown), (35, loading)] {
+                app.apply_snapshot_at(serde_json::from_value(state).unwrap(), loss_at + Duration::from_secs(offset));
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(offset))).unwrap();
+                assert!(!buffer_contains(terminal.backend().buffer(), "Music"));
+            }
+            app.apply_snapshot_at(serde_json::from_value(fresh.clone()).unwrap(), loss_at + Duration::from_secs(36));
+            fresh["live"]["stats"]["peer"] = serde_json::Value::Null;
+            fresh["recovering"] = fresh["selected"].take();
+            app.apply_snapshot_at(serde_json::from_value(fresh).unwrap(), loss_at + Duration::from_secs(37));
+            app.activate(Field::Disconnect);
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &ServiceStatus::default(), loss_at + Duration::from_secs(37))).unwrap();
+            assert!(!buffer_contains(terminal.backend().buffer(), "Music"));
+        }
+    }
+
+    #[test]
+    fn unknown_media_retains_disabled_control_geometry_without_hits_or_animation() {
+        for width in [27, 88] {
+            let mut player = media_fixture();
+            player.seek_token = Some(91);
+            let known = connected_media_state(vec![player]);
+            let mut app = App::new();
+            app.apply_snapshot(known.clone());
+            let mut view = View::with_motion(false, false);
+            let mut terminal = Terminal::new(TestBackend::new(width, 60)).unwrap();
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            let before = terminal.backend().buffer().clone();
+            let controls: Vec<_> = view.hits.iter().copied().filter(|(_, hit)| {
+                matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))
+            }).collect();
+            assert!(!controls.is_empty());
+            let mut unavailable = known.clone();
+            let player = &mut unavailable.live.as_mut().unwrap().media.players[0];
+            player.playback = MediaPlayback::Unknown;
+            player.can_play = false;
+            player.can_previous = false;
+            player.can_next = false;
+            player.can_seek_backward = false;
+            player.position_ms = None;
+            player.duration_ms = None;
+            player.seek_token = None;
+            app.apply_snapshot(unavailable);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            let after = terminal.backend().buffer();
+            for (rect, _) in controls {
+                assert!(view.hit_at(rect.x, rect.y).is_none());
+                for y in rect.y..rect.bottom() {
+                    for x in rect.x..rect.right() {
+                        assert_eq!(before[(x, y)].symbol(), after[(x, y)].symbol(), "{width} columns at{x},{y}");
+                        assert!(after[(x, y)].modifier.contains(Modifier::DIM));
+                    }
+                }
+            }
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            assert!(view.seek_offset(17, 12).is_none());
+            let live = app.active_live().unwrap();
+            let player = &live.media.players[0];
+            let mut rows = Rows::new(23, Theme::new());
+            rows.unavailable_media_player(player, app.unavailable_media_layout(player).unwrap());
+            assert!(rows.rows.iter().all(|row| row.targets.is_empty() && row.next_update.is_none()));
+            drop(view);
+            assert!(app.unavailable_media_layout(player).is_none());
+            let mut view = View::with_motion(false, false);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            assert!(!buffer_contains(terminal.backend().buffer(), "▶"));
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            app.apply_snapshot(known);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
+            assert!(view.seek_offset(17, 12).is_some());
+        }
+    }
+
+    #[test]
     fn home_keeps_both_media_rows_and_scoped_controls_during_a_status_gap() {
         use std::io;
 
@@ -3100,12 +3386,30 @@ mod tests {
                 let mut view = View::with_motion(false, false);
                 let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
                 let service = ServiceStatus::default();
-                let mut render = |app: &mut App, at, attached| {
+                let mut render = |app: &mut App, at, phase: &str, attached, stale, rejected| {
                     terminal
                         .draw(|frame| view.draw_at(frame, app, &service, at))
                         .unwrap();
                     let buffer = terminal.backend().buffer();
                     let targets = [Field::PeerAudio, Field::Disconnect, first_play, second_play];
+                    assert_eq!(app.status_is_stale(), stale, "{width} columns, {phase}");
+                    assert_eq!(
+                        app.peer_notices().any(|notice| matches!(&notice.message,
+                            Notice::Error(text) if text == "Rejected")),
+                        rejected,
+                        "{width} columns, {phase}: wrong peer rejection state",
+                    );
+                    assert_eq!(buffer_contains(buffer, "Rejected"), rejected,
+                        "{width} columns, {phase}: wrong rendered rejection state");
+                    if stale {
+                        assert!(matches!(app.visible_notice(), Some(Notice::Error(text))
+                            if text.contains("Showing last known status.")),
+                            "{width} columns, {phase}: missing stale notice");
+                        if width == 76 {
+                            assert!(buffer_contains(buffer, "Showing last known status."),
+                                "{width} columns, {phase}: stale notice did not render");
+                        }
+                    }
                     if attached {
                         let row = |text: &str| {
                             let mut matches = buffer
@@ -3119,35 +3423,41 @@ mod tests {
                                         .collect::<String>()
                                         .contains(text)
                                 });
-                            let (y, _) = matches.next().unwrap_or_else(|| panic!("Missing {text}"));
-                            assert!(matches.next().is_none(), "Repeated {text}");
+                            let (y, _) = matches.next().unwrap_or_else(|| panic!("{width} columns, {phase}: missing {text}"));
+                            assert!(matches.next().is_none(), "{width} columns, {phase}: repeated {text}");
                             y as u16
                         };
-                        let [phone, warning, music, radio, tablet] =
-                            ["Phone", "Rejected", "Music", "Radio", "Tablet"].map(row);
-                        assert!(
-                            phone < warning && warning < music && music < radio && radio < tablet
-                        );
+                        let [phone, music, radio, tablet] =
+                            ["Phone", "Music", "Radio", "Tablet"].map(row);
+                        assert!(phone < music && music < radio && radio < tablet);
+                        let controls_end = if rejected {
+                            let warning = row("Rejected");
+                            assert!(phone < warning && warning < music);
+                            warning
+                        } else {
+                            music
+                        };
                         let [audio, disconnect, play_music, play_radio] = targets.map(|field| {
                             let (rect, _) = view
                                 .hits
                                 .iter()
                                 .find(|(_, hit)| *hit == Hit::Field(field))
-                                .unwrap_or_else(|| panic!("Missing {field:?}"));
+                                .unwrap_or_else(|| panic!("{width} columns, {phase}: missing {field:?}"));
                             assert!(view.hit_at(rect.x, rect.y) == Some(Hit::Field(field)));
                             rect.y
                         });
-                        assert!((phone..warning).contains(&audio));
-                        assert!((phone..warning).contains(&disconnect));
+                        assert!((phone..controls_end).contains(&audio));
+                        assert!((phone..controls_end).contains(&disconnect));
                         assert!((music + 1..radio).contains(&play_music));
                         assert!((radio + 1..tablet).contains(&play_radio));
                     } else {
                         for text in ["Music", "Radio", "Rejected"] {
-                            assert!(!buffer_contains(buffer, text));
+                            assert!(!buffer_contains(buffer, text), "{width} columns, {phase}: retained {text}");
                         }
-                        assert!(targets.iter().all(|&field| {
-                            !view.hits.iter().any(|(_, hit)| *hit == Hit::Field(field))
-                        }));
+                        for field in targets {
+                            assert!(!view.hits.iter().any(|(_, hit)| *hit == Hit::Field(field)),
+                                "{width} columns, {phase}: retained {field:?} hitbox");
+                        }
                     }
                 };
 
@@ -3156,6 +3466,15 @@ mod tests {
                 let mut actions = app.take_actions();
                 assert_eq!(actions.len(), 1);
                 let action = actions.pop().unwrap();
+                assert_eq!(
+                    action.command,
+                    DaemonCommand::MediaAction {
+                        session_id: "media-layout".into(),
+                        player_id: 17,
+                        action: MediaAction::PlayPause,
+                    },
+                    "{width} columns: fresh click must dispatch a scoped toggle"
+                );
                 daemon.tick(
                     &mut app,
                     Some(true),
@@ -3163,19 +3482,19 @@ mod tests {
                     vec![Update::Action(action, Err(io::Error::other("Rejected")))],
                     now,
                 );
-                render(&mut app, now, true);
+                render(&mut app, now, "initial rejection", true, false, true);
 
                 let first_miss = now + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], first_miss);
                 let grace_elapsed = first_miss + DAEMON_STATUS_GRACE;
                 for at in [grace_elapsed, grace_elapsed + UI_POLL_INTERVAL] {
                     daemon.tick(&mut app, Some(true), false, vec![], at);
-                    render(&mut app, at, true);
+                    render(&mut app, at, "single missed poll", true, false, true);
                 }
 
                 let recovered = grace_elapsed + 2 * UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![connected()], recovered);
-                render(&mut app, recovered, true);
+                render(&mut app, recovered, "fresh status", true, false, true);
 
                 let next_miss = recovered + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], next_miss);
@@ -3185,7 +3504,29 @@ mod tests {
                     (true, vec![retry()], next_miss + DAEMON_STATUS_GRACE)
                 };
                 daemon.tick(&mut app, Some(running), false, updates, at);
-                render(&mut app, at, false);
+                if manager_stopped {
+                    render(&mut app, at, "confirmed stop", false, false, false);
+                    assert!(app.take_actions().is_empty(), "{width} columns: stop retained commands");
+                } else {
+                    render(&mut app, at, "repeated status timeout", true, true, true);
+                    assert!(app.take_actions().is_empty(), "{width} columns: timeout replayed a command");
+                    app.activate(first_play);
+                    render(&mut app, at, "new stale click", true, true, false);
+                    let actions = app.take_actions();
+                    assert_eq!(actions.len(), 1, "{width} columns: stale click must dispatch once");
+                    assert_eq!(
+                        actions[0].command,
+                        DaemonCommand::MediaAction {
+                            session_id: "media-layout".into(),
+                            player_id: 17,
+                            action: MediaAction::Play,
+                        },
+                        "{width} columns: stale click must dispatch scoped explicit Play"
+                    );
+                    daemon.tick(&mut app, Some(true), false, vec![connected()], at + UI_POLL_INTERVAL);
+                    render(&mut app, at + UI_POLL_INTERVAL, "status recovered from stale", true, false, false);
+                    assert!(app.take_actions().is_empty(), "{width} columns: recovery replayed a command");
+                }
             }
         }
     }
@@ -3897,6 +4238,41 @@ mod tests {
                     action: MediaAction::PlayPause,
                 },
             );
+        }
+    }
+
+    #[test]
+    fn retained_picker_keeps_stale_status_visible_until_refresh() {
+        for (width, height) in [(64, 16), (27, 6)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut app = App::default();
+            let snapshot = DaemonSnapshot::default();
+            app.apply_snapshot(snapshot.clone());
+            app.activate(Field::Settings);
+            app.activate(Field::Output);
+            assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
+            app.daemon_status_unavailable(None);
+            let mut view = View::with_motion(false, false);
+            terminal
+                .draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default()))
+                .unwrap();
+            assert!(buffer_contains(
+                terminal.backend().buffer(),
+                "Last known status"
+            ));
+            assert!(view
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::Choice(_))));
+            app.apply_status(snapshot, Instant::now());
+            terminal
+                .draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default()))
+                .unwrap();
+            assert!(!buffer_contains(
+                terminal.backend().buffer(),
+                "Last known status"
+            ));
+            assert!(matches!(app.overlay, Some(Overlay::Picker(_))));
         }
     }
 

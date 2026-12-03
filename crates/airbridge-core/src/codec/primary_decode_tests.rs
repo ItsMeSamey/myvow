@@ -220,8 +220,7 @@ fn a_damaged_lc3_half_counts_only_its_good_sibling_and_advances_once() {
 #[test]
 fn partial_lc3_packet_keeps_only_the_timestamp_of_a_decoded_slot() {
     use crate::codec::{typed_header, Arrival, Playback, FRAME_TIME, JITTER_HOLD};
-    use crate::codec::AudioTag;
-    use crate::latency::CaptureTiming;
+    use crate::latency::{AudioTag, CaptureTiming};
     use std::time::Instant;
 
     let packets = stereo_packets();
@@ -255,7 +254,6 @@ fn partial_lc3_packet_keeps_only_the_timestamp_of_a_decoded_slot() {
             );
 
             let tag = AudioTag {
-                commitment: Some(crate::latency::PresentationCommitment::for_test()),
                 frame: marked * advance + 17,
                 timing: CaptureTiming {
                     time_ns: 99_000_000,

@@ -1,0 +1,521 @@
+package app.smallthings.airbridge
+
+import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSession
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Binder
+import android.os.IInterface
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.SQLiteMode
+import org.robolectric.util.ReflectionHelpers
+import java.lang.reflect.Proxy
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class,
+    shadows = [FrameworkMediaSession::class, FrameworkMediaController::class])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ArtworkCrossLayerFixture {
+    @Test
+    fun authenticatedTranscriptReachesNotificationWithoutInventedBitmaps() {
+        val file = java.io.File(requireNotNull(System.getProperty("vow.artwork.transcript")))
+        val lines = file.readLines()
+        assertEquals("VOW_ARTWORK_CROSS_LAYER_V2", lines.first())
+        val records = lines.drop(1).map { it.split('\t') }
+        assertEquals(listOf("complete", "identical", "new_item", "stale_rejected", "late_complete",
+            "rebind_waiting_descriptor", "cached_rebind", "cached_identical"), records.map { it[0] })
+        assertTrue(records.all { it.size == 13 })
+        val app = RuntimeEnvironment.getApplication()
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Synthetic artwork", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        var now = 0L
+        val cache = RemoteArtworkCache<Bitmap> { now }
+        var fetches = 0
+        var decodes = 0
+        fun payload(row: List<String>): ByteArray? = row[12].takeIf { it.isNotEmpty() }?.let { hex ->
+            assertEquals(0, hex.length % 2)
+            hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        }
+        lateinit var link: RemoteMediaLink
+        fun nativeRead(row: List<String>, miss: Boolean = false): RemoteMediaPlayer {
+            val (supported, players) = requireNotNull(link.parseRemoteRows(
+                row.subList(1, 12).toTypedArray(),
+            ) { key ->
+                assertEquals(row[2].toLong(), key.id)
+                assertEquals(row[11].toLong(), key.generation)
+                cache.get(key, {
+                    fetches++
+                    if (miss) null else payload(row)
+                }) { bytes -> decodes++; decodeRemoteCover(bytes) }
+            })
+            assertTrue(supported)
+            return players.single()
+        }
+        LocalSessionService(app).use {
+            link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+            val previousOwner = BridgeRuntime.mediaLink
+            BridgeRuntime.mediaLink = link
+            try {
+                BridgeMediaSession(app).use { media ->
+                    var expectedChange = false
+                    var posts = 0
+                    lateinit var publication: SystemMediaPublication
+                    publication = SystemMediaPublication(
+                        update = { snapshot -> media.update(snapshot).also { assertEquals(expectedChange, it) } },
+                        discard = { media.close() },
+                        reportFailure = { throw AssertionError("Unexpected media publication failure") },
+                        now = { now },
+                        refreshNotification = {
+                            publication.postNotification {
+                                val result = publication.notificationBuilder(base = {
+                                    Notification.Builder(app, CHANNEL)
+                                        .setSmallIcon(android.R.drawable.ic_media_play)
+                                        .setContentTitle("Idle fixture").setContentIntent(open)
+                                }, decorate = { media.decorate(it, open) })
+                                notifications.notify(NOTIFICATION_ID, result.value.build())
+                                posts++
+                                result.complete
+                            }
+                        },
+                    )
+                    fun publish(row: List<String>, value: RemoteMediaPlayer, changed: Boolean, covered: Boolean) {
+                        expectedChange = changed
+                        val before = posts
+                        publication.publish(snapshot(link, value))
+                        assertEquals(before + if (changed) 1 else 0, posts)
+                        val note = notifications.activeNotifications.single { it.id == NOTIFICATION_ID }.notification
+                        val expected = if (!covered) null else requireNotNull(android.graphics.BitmapFactory.decodeByteArray(
+                            requireNotNull(payload(row)), 0, requireNotNull(payload(row)).size))
+                        assertEquals(covered, value.artwork != null)
+                        assertPublished(app, row[0], note, MediaController(app, token(note)), value.title, expected)
+                    }
+                    // Inject only an absent native lookup, not fabricated image/descriptor data.
+                    val first = records[0]
+                    publish(first, nativeRead(first, miss = true), true, false)
+                    assertEquals(1, fetches)
+                    now = 999
+                    publish(first, nativeRead(first), false, false)
+                    assertEquals(1, fetches)
+                    now = 1000
+                    publish(first, nativeRead(first), true, true)
+                    assertEquals(2, fetches)
+                    assertEquals(1, decodes)
+                    publish(records[1], nativeRead(records[1]), false, true)
+                    assertEquals(2, fetches)
+                    publish(records[2], nativeRead(records[2]), true, false)
+                    publish(records[3], nativeRead(records[3]), false, false)
+                    val late = records[4]
+                    publish(late, nativeRead(late), true, true)
+                    assertEquals(2, decodes)
+                    // Receiver association is genuinely empty until the new authenticated descriptor.
+                    // Its inert native content cache is not an Android presentation bitmap.
+                    publish(records[5], nativeRead(records[5]), true, false)
+                    assertEquals(3, fetches)
+                    assertEquals(2, decodes)
+                    val rebound = records[6]
+                    publish(rebound, nativeRead(rebound), true, true)
+                    assertEquals(4, fetches)
+                    assertEquals(3, decodes)
+                    publish(records[7], nativeRead(records[7]), false, true)
+                    assertEquals(4, fetches)
+                    assertEquals(3, decodes)
+                    // Losing the presentation cache must still decode the actual cached native JPEG.
+                    cache.clear()
+                    publish(rebound, nativeRead(rebound), true, true)
+                    assertEquals(5, fetches)
+                    assertEquals(4, decodes)
+                }
+            } finally {
+                notifications.cancel(NOTIFICATION_ID)
+                BridgeRuntime.mediaLink = previousOwner
+                link.close()
+            }
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @SQLiteMode(SQLiteMode.Mode.LEGACY)
+    fun failedFrameworkPublicationRestoresOnlyThePreviouslyPresentedPausedPlayer() {
+        val app = RuntimeEnvironment.getApplication()
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val replacement = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val previousOwner = BridgeRuntime.mediaLink
+        val playing = RemoteMediaPlayer(17, "Music", "First title", true, false, true,
+            true, false, false, false, false, false, null, null, null)
+        val paused = playing.copy(playing = false, canPlay = true, canPause = false, title = "Fresh title")
+        val requests = mutableListOf<Triple<RemoteMediaLink, Long, RemoteMediaCommand>>()
+        var packets = 0L
+        fun current(owner: RemoteMediaLink, vararg players: RemoteMediaPlayer): BridgeSnapshot {
+            // Confirm received packets without arming the anonymous recent-signal fallback.
+            packets++
+            return snapshot(owner, *players, receivedPackets = packets, receivedSignalPackets = 0)
+        }
+        try {
+            BridgeRuntime.mediaLink = link
+            LocalSessionService(app).use { framework ->
+                BridgeMediaSession(app, request = { owner, id, command -> requests += Triple(owner, id, command) }).use { media ->
+                    var failures = 0
+                    val publication = SystemMediaPublication(
+                        update = media::update, discard = media::discardPresentation, reportFailure = { failures++ },
+                    )
+                    fun note(): Notification = Notification.Builder(app, CHANNEL).apply {
+                        setSmallIcon(android.R.drawable.ic_media_play)
+                        media.decorate(this, open)
+                    }.build()
+                    fun callback(): MediaSession.Callback {
+                        val session = ReflectionHelpers.getField<MediaSession>(media, "session")
+                        val handler = ReflectionHelpers.getField<Any>(session, "mCallback")
+                        return ReflectionHelpers.getField(handler, "mCallback")
+                    }
+                    fun assertWithdrawn() = assertFalse(note().extras.containsKey(Notification.EXTRA_MEDIA_SESSION))
+                    fun failPause() {
+                        framework.failNextPlaybackState = true
+                        // The old callback scope still matches until the framework operation fails.
+                        publication.publish(current(link, paused.copy(title = playing.title)))
+                        assertFalse(framework.failNextPlaybackState)
+                        assertWithdrawn()
+                    }
+
+                    publication.publish(current(link, paused))
+                    assertWithdrawn()
+                    publication.publish(current(link, playing))
+                    val old = note()
+                    val oldCallback = callback()
+                    val oldNext = shadowOf(old.actions.single { it.title == "Next" }.actionIntent).savedIntent
+                    failPause()
+                    oldCallback.onPlay()
+                    media.handle(oldNext)
+                    assertTrue(requests.isEmpty())
+                    publication.publish(current(link, paused))
+                    val fresh = note()
+                    assertEquals("Fresh title", fresh.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+                    val freshPlay = fresh.actions.single { it.title == "Play" }
+                    assertNotEquals(token(old), token(fresh))
+                    oldCallback.onPlay()
+                    media.handle(oldNext)
+                    assertTrue(requests.isEmpty())
+                    media.handle(shadowOf(freshPlay.actionIntent).savedIntent)
+                    assertEquals(listOf(Triple(link, 17L, RemoteMediaCommand.PLAY)), requests)
+                    assertEquals(1, failures)
+
+                    // Each authoritative withdrawal invalidates the retry hint, even
+                    // when the same owner and player ID appear again on the next read.
+                    publication.publish(current(link, playing))
+                    failPause()
+                    publication.publish(current(link))
+                    publication.publish(current(link, paused))
+                    assertWithdrawn()
+                    publication.publish(current(link, playing))
+                    failPause()
+                    publication.publish(current(link, paused).copy(plan = SessionPlan(null, false, "Synthetic peer")))
+                    publication.publish(current(link, paused))
+                    assertWithdrawn()
+                    publication.publish(current(link, playing))
+                    failPause()
+                    BridgeRuntime.mediaLink = replacement
+                    publication.publish(current(replacement, paused))
+                    assertWithdrawn()
+                    BridgeRuntime.mediaLink = link
+                    publication.publish(current(link, paused))
+                    assertWithdrawn()
+                    framework.failNextPlaybackState = true
+                    publication.publish(current(link, playing))
+                    assertFalse(framework.failNextPlaybackState)
+                    publication.publish(current(link, paused))
+                    assertWithdrawn()
+                    assertEquals(1, requests.size)
+                }
+            }
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            replacement.close()
+            link.close()
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @SQLiteMode(SQLiteMode.Mode.LEGACY)
+    fun unknownPlaybackKeepsTheRemoteRowAndWithdrawsThePreviouslySelectedSystemCard() {
+        val app = RuntimeEnvironment.getApplication()
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val previousOwner = BridgeRuntime.mediaLink
+        // Isolate named selection from the independent recent-audio fallback.
+        fun nativeRow(playback: String, capabilities: String = "0"): BridgeSnapshot {
+            val (supported, players) = requireNotNull(link.parseRemoteRows(
+                arrayOf("1", "17", "Music", "Current track", playback, capabilities, "", "30000", "", "Artist", "0"),
+            ) { null })
+            assertTrue(supported)
+            return snapshot(link, players.single(), receivedSignalPackets = 0)
+        }
+
+        try {
+            BridgeRuntime.mediaLink = link
+            LocalSessionService(app).use {
+                BridgeMediaSession(app).use { media ->
+                    val cards = mutableListOf<Notification>()
+                    lateinit var publication: SystemMediaPublication
+                    publication = SystemMediaPublication(
+                        update = media::update,
+                        discard = media::discardPresentation,
+                        reportFailure = { throw AssertionError("Unexpected media publication failure") },
+                        refreshNotification = {
+                            publication.postNotification {
+                                cards += Notification.Builder(app, CHANNEL)
+                                    .setSmallIcon(android.R.drawable.ic_media_play)
+                                    .setContentTitle("Idle fixture")
+                                    .also { media.decorate(it, open) }.build()
+                                true
+                            }
+                        },
+                    )
+                    fun state(): PlaybackState =
+                        requireNotNull(MediaController(app, token(cards.last())).playbackState)
+
+                    publication.publish(nativeRow("1", "2"))
+                    assertEquals(PlaybackState.STATE_PLAYING, state().state)
+                    val unknown = nativeRow("3")
+                    val row = unknown.remoteMedia.players.single()
+                    assertEquals(17L, row.id)
+                    assertEquals(listOf("Music", "Current track", "Artist"), listOf(row.label, row.title, row.artist))
+                    assertEquals(30_000L, row.displayedDurationMs)
+                    assertNull(row.displayedPositionMs)
+                    assertNull(row.seekToken)
+                    assertFalse(RemoteMediaCommand.entries.any(row::showsControl))
+                    publication.publish(unknown)
+                    assertEquals(2, cards.size)
+                    assertFalse(cards.last().extras.containsKey(Notification.EXTRA_MEDIA_SESSION))
+                    assertEquals("Idle fixture", cards.last().extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+
+                    publication.publish(nativeRow("0"))
+                    assertEquals("Unknown playback retires the named selection", 2, cards.size)
+                    publication.publish(nativeRow("1", "2"))
+                    publication.publish(nativeRow("0"))
+                    assertEquals(4, cards.size)
+                    assertEquals("Current track", cards.last().extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+                    assertEquals(PlaybackState.STATE_PAUSED, state().state)
+                    assertEquals(0L, state().actions)
+                }
+            }
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            link.close()
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @SQLiteMode(SQLiteMode.Mode.LEGACY)
+    fun controlUpdatesKeepPublishedMetadataUntilItsDisplayedFieldsChange() {
+        val app = RuntimeEnvironment.getApplication()
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val previousOwner = BridgeRuntime.mediaLink
+        val first = RemoteMediaPlayer(17, "Music", null, true, false, true,
+            true, false, false, false, false, false, 0L, 6_000L, null, "Artist",
+            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        try {
+            BridgeRuntime.mediaLink = link
+            LocalSessionService(app).use { framework ->
+                BridgeMediaSession(app).use { media ->
+                    fun card() = Notification.Builder(app, CHANNEL).apply {
+                        setSmallIcon(android.R.drawable.ic_media_play)
+                        media.decorate(this, open)
+                    }.build()
+                    assertTrue(media.update(snapshot(link, first)))
+                    val initial = card()
+                    assertTrue(initial.actions.any { it.title == "Next" })
+                    val controller = MediaController(app, token(initial))
+                    fun metadata() = requireNotNull(controller.metadata)
+                    assertEquals("Music", metadata().getString(MediaMetadata.METADATA_KEY_TITLE))
+                    assertEquals(1, framework.metadataWrites)
+
+                    val noNext = first.copy(canNext = false)
+                    assertTrue(media.update(snapshot(link, noNext)))
+                    assertEquals(0L, requireNotNull(controller.playbackState).actions and PlaybackState.ACTION_SKIP_TO_NEXT)
+                    assertFalse(card().actions.any { it.title == "Next" })
+                    val paused = noNext.copy(playing = false, canPlay = true, canPause = false)
+                    assertTrue(media.update(snapshot(link, paused)))
+                    assertEquals(PlaybackState.STATE_PAUSED, requireNotNull(controller.playbackState).state)
+                    assertTrue(card().actions.any { it.title == "Play" })
+                    assertEquals(1, framework.metadataWrites)
+
+                    val cover = paused.copy(artwork = Bitmap.createBitmap(2, 1, Bitmap.Config.ARGB_8888))
+                    assertTrue(media.update(snapshot(link, cover)))
+                    assertEquals(2, framework.metadataWrites)
+                    assertEquals(2, metadata().getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)?.width)
+                    assertFalse(media.update(snapshot(link, cover.copy(positionMs = 10L))))
+                    assertEquals(2, framework.metadataWrites)
+
+                    val resumed = first.copy(artwork = cover.artwork)
+                    val other = first.copy(id = 99)
+                    assertTrue(media.update(snapshot(link, resumed, other)))
+                    assertEquals("Artist · Music +1", metadata().getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+                    assertEquals(3, framework.metadataWrites)
+                    val longer = resumed.copy(durationMs = 9_000L)
+                    assertTrue(media.update(snapshot(link, longer, other)))
+                    assertEquals(9_000L, metadata().getLong(MediaMetadata.METADATA_KEY_DURATION))
+                    assertEquals(4, framework.metadataWrites)
+
+                    media.discardPresentation()
+                    assertTrue(media.update(snapshot(link, longer, other)))
+                    val rebuilt = MediaController(app, token(card()))
+                    assertEquals("Music", requireNotNull(rebuilt.metadata).getString(MediaMetadata.METADATA_KEY_TITLE))
+                    assertEquals(2, requireNotNull(rebuilt.metadata).getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)?.width)
+                    assertEquals(5, framework.metadataWrites)
+                }
+            }
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            link.close()
+        }
+    }
+
+    private fun assertPublished(app: Context, stage: String, note: Notification, controller: MediaController,
+        title: String?, expectedCover: Bitmap?) {
+        assertEquals("$stage notification title", title, note.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+        val metadata = controller.metadata
+        assertNotNull("$stage metadata visible to a controller using the notification's token", metadata)
+        val current = requireNotNull(metadata)
+        assertEquals("$stage metadata title", title, current.getString(MediaMetadata.METADATA_KEY_TITLE))
+        assertEquals("$stage display title", title, current.description.title?.toString())
+        assertBitmap("$stage album artwork", expectedCover, current.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART))
+        assertBitmap("$stage media description artwork", expectedCover, current.description.iconBitmap)
+        if (expectedCover == null) {
+            assertNull("$stage notification has no large icon", note.getLargeIcon())
+        } else {
+            val drawable = note.getLargeIcon()?.loadDrawable(app)
+            assertTrue("$stage notification large icon is a bitmap", drawable is BitmapDrawable)
+            assertBitmap("$stage notification large icon", expectedCover, (drawable as BitmapDrawable).bitmap)
+        }
+    }
+
+    private fun assertBitmap(surface: String, expected: Bitmap?, actual: Bitmap?) {
+        if (expected == null) {
+            assertNull(surface, actual)
+        } else {
+            assertNotNull(surface, actual)
+            assertTrue("$surface shows the current cover pixels", expected.sameAs(requireNotNull(actual)))
+        }
+    }
+
+    private fun token(note: Notification): MediaSession.Token =
+        requireNotNull(note.extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java))
+
+    private fun snapshot(link: RemoteMediaLink, vararg players: RemoteMediaPlayer,
+        receivedPackets: Long = 1L, receivedSignalPackets: Long = 1L,
+    ) = BridgeSnapshot(
+        phase = Phase.CONNECTED, plan = SessionPlan(null, true, "Synthetic peer"),
+        stats = NativeStats(peer = "host-fixture", sentPackets = 0, receivedPackets = receivedPackets,
+            sentSignalPackets = 0, receivedSignalPackets = receivedSignalPackets, lostPackets = 0, latePackets = 0,
+            playbackUnderruns = 0, queuedFrames = 0, deviceOutputBufferFrames = 0, rttMs = 1f,
+            audioErrorPermille = 0, remoteDisconnected = false, playbackFailed = false, microphoneFailed = false),
+        remoteMedia = RemoteMediaState(supported = true, players = players.toList()), remoteMediaOwner = link,
+    )
+
+    private companion object {
+        const val CHANNEL = "vow.synthetic.media.artwork"
+        const val NOTIFICATION_ID = 9
+    }
+}
+
+// These empty shadows let Android's framework classes use the Binder test double instead of
+// Robolectric's default MediaController metadata getter, which is disconnected from MediaSession.
+@Implements(MediaSession::class)
+class FrameworkMediaSession
+
+@Implements(MediaController::class)
+class FrameworkMediaController
+
+/** Supplies the host system-service boundary. Android still builds the token and publishes and reads metadata. */
+private class LocalSessionService(context: Context) : AutoCloseable {
+    var failNextPlaybackState = false
+    var metadataWrites = 0
+        private set
+    private val manager = context.getSystemService(MediaSessionManager::class.java)
+    private val original = ReflectionHelpers.getField<Any>(manager, "mService")
+
+    init {
+        ReflectionHelpers.setField(manager, "mService", endpoint("ISessionManager") { name, _ ->
+            require(name == "createSession") { "Unexpected manager call: $name" }
+            newSession()
+        })
+    }
+
+    private fun newSession(): IInterface {
+        var metadata: MediaMetadata? = null
+        var playback: PlaybackState? = null
+        val controller = endpoint("ISessionController") { name, _ ->
+            when (name) {
+                "getMetadata" -> metadata
+                "getPlaybackState" -> playback
+                else -> error("Unexpected controller call: $name")
+            }
+        }
+        return endpoint("ISession") { name, args ->
+            when (name) {
+                "getController" -> controller
+                "setMetadata" -> {
+                    metadata = args[0] as MediaMetadata?
+                    metadataWrites++
+                    null
+                }
+                "setPlaybackState" -> {
+                    if (failNextPlaybackState) {
+                        failNextPlaybackState = false
+                        throw IllegalStateException("Framework playback state unavailable")
+                    }
+                    playback = args[0] as PlaybackState?
+                    null
+                }
+                "destroySession", "setFlags", "setActive", "setLaunchPendingIntent" -> null
+                else -> error("Unexpected session call: $name")
+            }
+        }
+    }
+
+    private fun endpoint(name: String, call: (String, Array<out Any?>) -> Any?): IInterface {
+        val type = Class.forName("android.media.session.$name")
+        val binder = Binder()
+        val proxy = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { self, method, args ->
+            when (method.name) {
+                "asBinder" -> binder
+                "equals" -> self === args?.get(0)
+                "hashCode" -> System.identityHashCode(self)
+                "toString" -> "Local $name"
+                else -> call(method.name, args ?: emptyArray())
+            }
+        } as IInterface
+        binder.attachInterface(proxy, type.name)
+        return proxy
+    }
+
+    override fun close() = ReflectionHelpers.setField(manager, "mService", original)
+}
