@@ -2,7 +2,7 @@ use crate::evidence_time::{Stamp, Time};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use super::repair_budget::{RepairBudget, SecondCopyService};
+use super::repair_budget::RepairBudget;
 use crate::{Peer, Shared, wire};
 
 const SPACING: Duration = Duration::from_millis(3);
@@ -38,22 +38,11 @@ pub(crate) struct OpusRepeatCheck {
     pub(crate) due: Instant,
     pub(crate) expires: Instant,
     pub(crate) sent_age: Stamp,
-    second_service: Option<SecondCopyService>,
-}
-
-fn opus_age_is_live(now: Time, sent: Stamp, second: bool) -> bool {
-    if second {
-        now.fresh(sent, SECOND_EXPIRY)
-            && now.deadline_since(sent).is_some_and(|age| age < SECOND_EXPIRY)
-    } else {
-        now.fresh(sent, FIRST_EXPIRY)
-    }
 }
 impl OpusRepeatCheck {
     pub(crate) fn timely(self, now: Time) -> bool {
         now.active >= self.due && now.active < self.expires
-            && opus_age_is_live(now, self.sent_age, self.second_service.is_some())
-            && self.second_service.is_none_or(|service| service.fresh(now))
+            && now.fresh(self.sent_age, FIRST_EXPIRY)
     }
 }
 
@@ -244,7 +233,7 @@ impl PendingRepeat {
         // Opus also expires across suspend; LC3 retains its incumbent policy.
         for entry in &mut self.active {
             if entry.as_ref().is_some_and(|r| r.opus.is_some()
-                && r.sent_age.is_none_or(|stamp| !opus_age_is_live(now, stamp, r.is_second))) {
+                && r.sent_age.is_none_or(|stamp| !now.fresh(stamp, FIRST_EXPIRY))) {
                 self.deadline_expired += 1;
                 *entry = None;
             }
@@ -293,23 +282,7 @@ impl PendingRepeat {
             return false;
         }
         let mut r = self.active[selected].take().unwrap();
-        let proof = if let Some(permit) = r.opus {
-            let second_service = if r.is_second {
-                let Some(service) = budget.opus_second_service(now, r.wire_bytes) else { return false; };
-                Some(service)
-            } else {
-                None
-            };
-            Some(OpusRepeatCheck {
-                permit,
-                due: r.due,
-                expires: r.expires,
-                sent_age: r.sent_age.unwrap(),
-                second_service,
-            })
-        } else {
-            None
-        };
+        let proof = r.opus.map(|permit| OpusRepeatCheck { permit, due: r.due, expires: r.expires, sent_age: r.sent_age.unwrap() });
         let submitted = budget.spend_repeat(now, r.wire_bytes, || send(r.kind, &r.body[..r.len], proof));
         let completed = now.active.max(clock());
         // Pace attempts as well as successes to avoid a zero-time worker wake
@@ -318,8 +291,7 @@ impl PendingRepeat {
         if !submitted {
             return false;
         }
-        let second_enabled = r.opus.is_none_or(|permit| permit.settings.protection == 100);
-        if second_enabled && !r.is_second && budget.can_repeat_again(now, r.wire_bytes) {
+        if r.opus.is_none() && !r.is_second && budget.can_repeat_again(now, r.wire_bytes) {
             r.due = (r.due + NEXT_SPACING).max(completed + MIN_SEPARATION);
             r.expires -= FIRST_EXPIRY - SECOND_EXPIRY;
             if r.due < r.expires {

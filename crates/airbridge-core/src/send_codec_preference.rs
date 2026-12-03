@@ -173,21 +173,6 @@ pub(crate) struct RepeatSettings {
     pub(crate) protection: u8,
 }
 
-#[cfg(test)]
-impl RepeatSettings {
-    /// Isolated sender units exercise the already sampled policy without a Session.
-    pub(crate) fn opus_sender_fixture(protection: u8) -> Self {
-        let mut committed = crate::audio_preferences::PreferenceState::default().repeat_snapshot().unwrap();
-        committed.protection = protection;
-        Self {
-            local: SendCodecState::default().repeat_stamp().unwrap(),
-            committed,
-            preference: SendCodecPreference::preferred_default(),
-            protection,
-        }
-    }
-}
-
 impl Shared {
     pub(crate) fn repeat_settings(&self) -> Option<RepeatSettings> {
         let local = self.send_codec.repeat_stamp()?;

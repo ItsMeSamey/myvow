@@ -633,15 +633,17 @@ fn opus_optional_handoff_rechecks_profile_aba_fresh_source_and_expiry() {
 }
 
 #[test]
-fn below_max_opus_first_copy_and_suspend_bound_preserve_lc3_second() {
+fn opus_first_only_and_suspend_age_bound_preserve_funded_lc3_second_copy() {
     use codec::repair_repeat::{OpusPermit, PendingRepeat, Scope};
     use evidence_time::Stamp;
+    let session = paused_capture_sender();
+    let s = &session.inner;
     let start = Instant::now();
     let now = start + Duration::from_millis(770);
     let ms = Duration::from_millis;
     let scope = Scope { peer: Peer { addr: bind(), epoch: [3; 16] }, generation: 4, source: 9 };
     let permit = OpusPermit {
-        scope, input_source: 1, settings: send_codec_preference::RepeatSettings::opus_sender_fixture(99),
+        scope, input_source: 1, settings: s.repeat_settings().unwrap(),
         encoding: SentEncoding { generation: 4, source: 1, codec: SendCodec::Opus, bitrate: 96_000 },
         #[cfg(feature = "audio-latency")] native_route: 1,
         #[cfg(feature = "audio-latency")] capture_epoch: 1,
@@ -690,5 +692,3 @@ fn below_max_opus_first_copy_and_suspend_bound_preserve_lc3_second() {
     assert_eq!(pending.take_deadline_expired(), 1);
     assert!(b.can_repeat(now + ms(3), 132), "refused age never spends credit");
 }
-
-mod max_opus_repeat;

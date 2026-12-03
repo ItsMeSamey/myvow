@@ -17,22 +17,6 @@ struct Report {
     loss_permille: u16,
 }
 
-/// The measured service used to price a second Opus copy can expire during sealing.
-#[derive(Clone, Copy)]
-pub(super) struct SecondCopyService {
-    severe_report: Stamp,
-    capacity: Stamp,
-}
-
-impl SecondCopyService {
-    pub(super) fn fresh(self, now: Time) -> bool {
-        [(self.severe_report, 2 * super::FEEDBACK_INTERVAL), (self.capacity, REFERENCE_LIFETIME)]
-            .into_iter()
-            .all(|(at, limit)| now.fresh(at, limit)
-                && now.deadline_since(at).is_some_and(|age| age < limit))
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Capacity {
     bytes_per_sec: u64,
@@ -401,16 +385,6 @@ impl RepairBudget {
                 .observed
                 .allowance(now, Duration::ZERO)
                 .is_some_and(|credit| credit >= wire_bytes as i64)
-    }
-
-    pub(super) fn opus_second_service(&self, now: Time, wire_bytes: usize) -> Option<SecondCopyService> {
-        if !self.can_repeat_again(now, wire_bytes) {
-            return None;
-        }
-        Some(SecondCopyService {
-            severe_report: self.observed.report?.received_at,
-            capacity: self.observed.capacity?.at,
-        })
     }
 
     pub(crate) fn spend_repeat(
