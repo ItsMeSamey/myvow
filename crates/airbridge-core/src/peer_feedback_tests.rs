@@ -161,7 +161,7 @@ fn authenticated_keep_duplicates_and_reordering_preserve_the_original_timing_age
     let snapshot = relay.snapshot(1_270 * MS);
     let observation = snapshot.observation.expect("qualified initial sample");
     assert_eq!(observation.event.id, 1_250 * MS);
-    assert_eq!(observation.reading.expires_at_ns, 2_749 * MS);
+    assert_eq!(observation.reading.expires_at_ns, 1_249 * MS + 1_498_501_498);
 
     let reordered = relay.seal(Timing::Withdraw(7), 12);
     relay.send(Timing::Keep(7), 13, 1_500 * MS);
@@ -212,24 +212,28 @@ fn authenticated_withdrawal_is_terminal_and_malformed_timing_is_not() {
     let signed_partial = relay.raw(&encoded[..14]);
     relay.deliver(signed_partial, 1_625 * MS);
     assert_eq!(relay.loss(), 16);
-    let unavailable = relay.snapshot(1_625 * MS);
+    assert_eq!(relay.snapshot(1_625 * MS), live);
+    let old_length = relay.raw(&encoded[..37]);
+    relay.deliver(old_length, 1_626 * MS);
+    assert_eq!(relay.snapshot(1_626 * MS), live);
+    relay.send(Timing::Unavailable, 16, 1_627 * MS);
+    let unavailable = relay.snapshot(1_627 * MS);
     assert!(unavailable.observation.is_none());
     assert_ne!(unavailable.scope, live.scope);
-    relay.send(Timing::Unavailable, 16, 1_626 * MS);
-    assert_eq!(relay.snapshot(1_626 * MS), unavailable);
 
     relay.send(sample(8, 1_600), 17, 1_670 * MS);
     assert_eq!(
         relay.snapshot(1_670 * MS).observation.unwrap().event.id,
         1_650 * MS
     );
+    let previous = relay.snapshot(1_670 * MS);
     let mut unknown = [0; SAMPLE_BYTES];
     Timing::Keep(8).encode([18, 0, 83, 0], &mut unknown);
     unknown[METRIC_BYTES] = 255;
     let unknown = relay.raw(&unknown[..feedback_wire::SHORT_BYTES]);
     relay.deliver(unknown, 1_680 * MS);
     assert_eq!(relay.loss(), 18);
-    assert!(relay.snapshot(1_680 * MS).observation.is_none());
+    assert_eq!(relay.snapshot(1_680 * MS), previous);
     relay.send(sample(8, 1_650), 19, 1_720 * MS);
     assert!(relay.snapshot(1_720 * MS).observation.is_some());
 
@@ -352,7 +356,8 @@ fn reset_and_feedback_offer_observe_one_coherent_output_scope() {
     let device = DeviceFrameTime {
         frame_offset: 0,
         time_ns: 1_250 * MS,
-        uncertainty_ns: MS,
+        before_ns: MS,
+        after_ns: MS,
     };
     assert!(shared.latency.present(tag, device, 1_251 * MS).is_some());
     let (before_route, before, token) = shared.feedback_offer(binding, || 1_270 * MS);

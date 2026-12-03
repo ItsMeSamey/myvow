@@ -649,6 +649,14 @@ impl View {
             ("Tab Move", None),
             ("F1 Help", Some(Hit::Help)),
         ];
+        let media_feedback = (app.page == Page::Home)
+            .then(|| app.media_pending_feedback())
+            .flatten();
+        let media_segments = [
+            (media_feedback.unwrap_or_default(), None),
+            ("Tab Move", None),
+            ("F1 Help", Some(Hit::Help)),
+        ];
         let show_indicator = !indicator.is_empty() && area.width >= 12;
         let available = area.width - if show_indicator { 2 } else { 0 };
         let separator = "  ·  ";
@@ -710,6 +718,7 @@ impl View {
                 ("Esc Cancel", None),
             ],
             None if row_action.is_some() => &action_segments,
+            None if media_feedback.is_some() => &media_segments,
             None => &[
                 ("F1 Help", Some(Hit::Help)),
                 ("Tab Move", None),
@@ -4238,6 +4247,13 @@ mod tests {
                     action: MediaAction::PlayPause,
                 },
             );
+            terminal
+                .draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let footer: String = (0..width).map(|x| buffer[(x, height - 1)].symbol()).collect();
+            assert!(footer.contains("Sending player command…"));
+            assert!(view.hit_at(button.right() - 1, button.y) == Some(Hit::Field(pause)));
         }
     }
 

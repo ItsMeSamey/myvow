@@ -174,7 +174,8 @@ impl Pair {
                     airbridge_core::DeviceFrameTime {
                         frame_offset,
                         time_ns: airbridge_core::monotonic_ns(),
-                        uncertainty_ns: 100_000,
+                        before_ns: 100_000,
+                        after_ns: 100_000,
                     },
                 );
             }

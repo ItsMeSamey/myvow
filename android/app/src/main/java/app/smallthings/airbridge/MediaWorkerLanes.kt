@@ -6,15 +6,17 @@ import android.util.Log
 import java.util.ArrayDeque
 
 /**
- * The process owns one remote looper; each link owns its returned Handler and messages.
+ * The process owns the remote loopers; each link owns its Handlers and messages.
  * Provider workers retain their existing per-link lifecycle so a stuck old provider
  * does not prevent a replacement link from scanning. This remote worker is lazy and
  * does no periodic work without a link scheduling it.
  */
 internal object MediaWorkerLanes {
     private val remote by lazy { HandlerThread("VOW media remote").apply { start() } }
+    private val remoteArtwork by lazy { HandlerThread("VOW remote artwork").apply { start() } }
 
     fun remoteHandler(): Handler = Handler(remote.looper)
+    fun remoteArtworkHandler(): Handler = Handler(remoteArtwork.looper)
 }
 
 /**

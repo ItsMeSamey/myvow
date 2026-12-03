@@ -48,6 +48,201 @@ fn repeated_observations_and_a_continuously_growing_queue_do_not_raise_the_floor
 }
 
 #[test]
+fn a_bounded_elevated_rtt_holds_after_the_initial_and_peak_cuts() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 30_000)));
+    assert_eq!(control.rate.bitrate, 51_000);
+    control.observe(0, Some((700, 42_000)));
+    assert_eq!(control.rate.bitrate, 40_000);
+
+    for probe in 3..=160 {
+        let rtt = if probe % 2 == 0 { 42_000 } else { 30_000 };
+        control.observe(0, Some((350 * probe, rtt)));
+        assert_eq!(control.rate.bitrate, 40_000, "probe {probe}");
+    }
+
+    // A slow rise after the recurring peak still exhausts the rate budget.
+    for probe in 1..=80 {
+        control.observe(0, Some((350 * (160 + probe), 42_000 + 500 * probe)));
+    }
+    assert_eq!(control.rate.bitrate, MIN_RATE);
+}
+
+#[test]
+fn a_previous_spike_does_not_pay_for_a_longer_climb_below_it() {
+    let mut control = RateControl::default();
+    for (probe, (rtt, expected)) in [
+        (6_000, 64_000),
+        (30_000, 51_000),
+        (36_000, 40_000),
+        (150_000, 32_000), // the spike also pays for the second upward step
+        (30_000, 32_000),
+        (36_000, 32_000),
+        (42_000, 32_000), // another two-step climb is already paid
+        (48_000, 25_000), // the third step shows a longer climb
+        (54_000, 24_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        control.observe(0, Some((350 * probe as u64, rtt)));
+        assert_eq!(control.rate.bitrate, expected, "probe {probe}");
+    }
+}
+
+#[test]
+fn a_repeated_multistep_rise_below_a_paid_spike_stays_paid() {
+    let mut control = RateControl::default();
+    for (probe, (rtt, expected)) in [
+        (6_000, 64_000),
+        (150_000, 51_000),
+        (30_000, 51_000),
+        (36_000, 51_000),
+        (42_000, 40_000), // the first two-step climb is new evidence
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        control.observe(0, Some((350 * probe as u64, rtt)));
+        assert_eq!(control.rate.bitrate, expected, "probe {probe}");
+    }
+    for probe in 5..=160 {
+        let rtt = [30_000, 36_000, 42_000][(probe as usize - 5) % 3];
+        control.observe(0, Some((350 * probe, rtt)));
+        assert_eq!(control.rate.bitrate, 40_000, "probe {probe}");
+    }
+}
+
+#[test]
+fn a_slow_rtt_climb_below_a_paid_spike_still_cuts() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 150_000)));
+    assert_eq!(control.rate.bitrate, 51_000);
+    for probe in 0..=80 {
+        control.observe(0, Some((350 * (2 + probe), 30_000 + 500 * probe)));
+    }
+    assert_eq!(control.rate.bitrate, MIN_RATE);
+}
+
+#[test]
+fn small_peak_drift_does_not_count_as_multiple_material_rises() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 30_000)));
+    control.observe(0, Some((700, 34_100)));
+    assert_eq!(control.rate.bitrate, 40_000);
+    for wave in 1..=4 {
+        let low = 30_000 + 100 * wave;
+        let high = low + 4_100;
+        control.observe(0, Some((350 * (2 * wave + 1), low)));
+        control.observe(0, Some((350 * (2 * wave + 2), high)));
+        assert_eq!(control.rate.bitrate, 40_000, "wave {wave}");
+    }
+}
+
+#[test]
+fn a_higher_trough_cuts_without_forgetting_the_paid_peak() {
+    let mut control = RateControl::default();
+    for (probe, (rtt, expected)) in [
+        (6_000, 64_000),
+        (50_000, 51_000),
+        (30_000, 51_000),
+        (50_000, 51_000), // first complete swing measures the trough
+        (34_000, 51_000),
+        (50_000, 51_000), // exactly four milliseconds of trough growth
+        (35_000, 51_000),
+        (42_000, 40_000), // changed trough even with a lower peak
+        (30_000, 40_000),
+        (50_000, 40_000), // the same peak remains paid
+        (35_000, 40_000),
+        (50_000, 40_000), // the lower dip did not rearm the trough
+        (35_000, 40_000),
+        (54_000, 40_000), // exactly four milliseconds of peak growth
+        (35_000, 40_000),
+        (55_000, 32_000), // genuine higher peak
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        control.observe(0, Some((350 * probe as u64, rtt)));
+        assert_eq!(control.rate.bitrate, expected, "probe {probe}");
+    }
+}
+
+#[test]
+fn a_probe_gap_breaks_trough_evidence_and_keeps_paid_rate() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 30_000)));
+    control.observe(0, Some((700, 42_000)));
+    control.observe(0, Some((1_050, 30_000)));
+
+    for sample in [
+        Some((0, 6_000)),
+        Some((1_050, 6_000)),
+        Some((1_050, 30_000)),
+        None,
+    ] {
+        control.observe(0, sample);
+        assert_eq!(control.rate.bitrate, 40_000);
+    }
+
+    for (at, rtt, expected) in [
+        (2_100, 42_000, 40_000), // returning peak after a gap
+        (3_150, 36_000, 40_000),
+        (3_500, 42_000, 40_000), // elapsed gap obscures the preceding fall
+        (3_850, 36_000, 40_000),
+        (4_200, 42_000, 32_000), // fresh fall and rise establish the higher trough
+        (5_250, 48_000, 25_000), // a fresh higher peak still cuts after a gap
+    ] {
+        control.observe(0, Some((at, rtt)));
+        assert_eq!(control.rate.bitrate, expected, "probe at {at} ms");
+    }
+}
+
+#[test]
+fn fresh_loss_still_reduces_rate_when_feedback_reuses_paid_rtt() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 30_000)));
+    control.observe(0, Some((700, 42_000)));
+    control.observe(0, Some((1_050, 30_000)));
+    control.observe(0, Some((1_400, 42_000)));
+    assert_eq!(control.rate.bitrate, 40_000);
+
+    control.observe(100, Some((1_400, 42_000)));
+    assert_eq!(control.rate.bitrate, 32_000);
+    control.observe(0, Some((1_400, 42_000)));
+    assert_eq!(control.rate.bitrate, 32_000);
+    control.observe(0, Some((1_750, 42_000)));
+    assert_eq!(control.rate.bitrate, 25_000);
+}
+
+#[test]
+fn a_target_change_keeps_the_paid_delay_and_clear_rtt_rearms_it() {
+    let mut control = RateControl::default();
+    control.observe(0, Some((0, 6_000)));
+    control.observe(0, Some((350, 30_000)));
+    control.observe(0, Some((700, 42_000)));
+    assert_eq!(control.rate.bitrate, 40_000);
+
+    control.select_bitrate(30);
+    let reduced = control.rate.bitrate;
+    assert!(reduced < 40_000);
+    control.select_bitrate(160);
+    assert_eq!(control.rate.bitrate, reduced);
+    control.observe(0, Some((1_050, 30_000)));
+    control.observe(0, Some((1_400, 42_000)));
+    assert_eq!(control.rate.bitrate, reduced);
+
+    control.observe(0, Some((1_750, 6_000)));
+    control.observe(0, Some((2_100, 42_000)));
+    assert_eq!(control.rate.bitrate, 27_000);
+}
+
+#[test]
 fn stable_delay_cannot_override_sustained_real_media_loss() {
     for loss in [300, 750] {
         let mut control = RateControl::default();

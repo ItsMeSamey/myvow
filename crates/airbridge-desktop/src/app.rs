@@ -412,10 +412,29 @@ enum ActionTarget {
 pub struct QueuedAction {
     pub command: DaemonCommand,
     target: ActionTarget,
+    media_attempt: Option<u64>,
     seek_attempt: Option<u64>,
     direction_attempt: Option<u64>,
     preference_attempt: Option<u64>,
     codec_attempt: Option<u64>,
+}
+
+impl QueuedAction {
+    fn media_target(&self) -> Option<(&str, u32)> {
+        match &self.command {
+            DaemonCommand::MediaAction {
+                session_id,
+                player_id,
+                ..
+            }
+            | DaemonCommand::SeekMedia {
+                session_id,
+                player_id,
+                ..
+            } => Some((session_id, *player_id)),
+            _ => None,
+        }
+    }
 }
 
 struct PendingDirectionEdit {
@@ -1163,6 +1182,9 @@ pub struct App {
     next_preference_attempt: u64,
     codec_edits: BTreeMap<(String, bool), (u64, u64, SendCodecPreference)>,
     next_codec_attempt: u64,
+    // The daemon's snapshot carries the player result after local IPC admission.
+    pending_media_admissions: BTreeMap<u64, (String, u32)>,
+    next_media_attempt: u64,
     pending_seeks: BTreeMap<u32, PendingSeek>,
     next_seek_attempt: u64,
     direction_edits: Vec<PendingDirectionEdit>,
@@ -1204,6 +1226,8 @@ impl Default for App {
             next_preference_attempt: 0,
             codec_edits: BTreeMap::new(),
             next_codec_attempt: 0,
+            pending_media_admissions: BTreeMap::new(),
+            next_media_attempt: 0,
             pending_seeks: BTreeMap::new(),
             next_seek_attempt: 0,
             direction_edits: Vec::new(),
@@ -1297,6 +1321,7 @@ impl App {
         self.transport_notice = notice;
         if entered_stale {
             self.seek = None;
+            self.pending_media_admissions.clear();
             // Drop commands queued before status was known to be stale. Later
             // explicit clicks still dispatch once through the action channel.
             // Keep settings edits and Stop.
@@ -1344,6 +1369,7 @@ impl App {
         self.manual_refresh_until = None;
         self.overlay = None;
         self.help_return = None;
+        self.pending_media_admissions.clear();
         self.pending_seeks.clear();
         self.preference_edits.clear();
         self.codec_edits.clear();
@@ -1673,18 +1699,22 @@ impl App {
         }
         // A queued UI event must not survive an explicit unavailable row, removal,
         // or owner replacement. New input still consults current fields/capabilities.
-        self.actions.retain(|queued| {
-            let (session_id, player_id) = match &queued.command {
-                DaemonCommand::MediaAction { session_id, player_id, .. }
-                | DaemonCommand::SeekMedia { session_id, player_id, .. } => (session_id, player_id),
-                _ => return true,
-            };
-            same_owner && live.is_some_and(|live| {
-                &live.session_id == session_id && live.media.players.iter().any(|player| {
-                    player.id == *player_id && player.playback != MediaPlayback::Unknown
+        let media_target_current = |session_id: &str, player_id: u32| {
+            same_owner
+                && live.is_some_and(|live| {
+                    live.session_id == session_id
+                        && live.media.players.iter().any(|player| {
+                            player.id == player_id && player.playback != MediaPlayback::Unknown
+                        })
                 })
-            })
+        };
+        self.actions.retain(|queued| {
+            queued
+                .media_target()
+                .is_none_or(|(session_id, player_id)| media_target_current(session_id, player_id))
         });
+        self.pending_media_admissions
+            .retain(|_, (session_id, player_id)| media_target_current(session_id, *player_id));
         let Some(live) = live.filter(|_| !view_disposed) else {
             return;
         };
@@ -1742,6 +1772,21 @@ impl App {
             .then(|| self.media_control_layouts.get(&player.id))
             .flatten()
             .filter(|layout| layout.unavailable)
+    }
+
+    pub(crate) fn media_pending_feedback(&self) -> Option<&'static str> {
+        let live = self.active_live()?;
+        if self
+            .pending_media_admissions
+            .values()
+            .any(|(session_id, _)| session_id == &live.session_id)
+        {
+            Some("Sending player command…")
+        } else if !self.status_stale && live.media_action_status == MediaActionStatus::Pending {
+            Some("Waiting for the player…")
+        } else {
+            None
+        }
     }
 
     fn update_playback_clocks(&mut self, before: &DaemonSnapshot, now: Instant) {
@@ -2045,7 +2090,16 @@ impl App {
         self.direction_edits.len() != before
     }
 
+    pub(crate) fn finish_media_admission(&mut self, action: &QueuedAction) -> bool {
+        action
+            .media_attempt
+            .is_some_and(|attempt| self.pending_media_admissions.remove(&attempt).is_some())
+    }
+
     pub fn show_action_error(&mut self, action: QueuedAction, message: String) {
+        if action.media_attempt.is_some() && !self.finish_media_admission(&action) {
+            return;
+        }
         if action.codec_attempt.is_some() {
             if !self.finish_codec_edit(&action) {
                 return;
@@ -2178,6 +2232,7 @@ impl App {
                 return QueuedAction {
                     command,
                     target: ActionTarget::Global,
+                    media_attempt: None,
                     seek_attempt,
                     direction_attempt: None,
                     preference_attempt: None,
@@ -2188,6 +2243,7 @@ impl App {
         QueuedAction {
             command,
             target: ActionTarget::Peer(peer.cloned()),
+            media_attempt: None,
             seek_attempt,
             direction_attempt: None,
             preference_attempt: None,
@@ -2227,7 +2283,7 @@ impl App {
         }
     }
 
-    fn queue_action(&mut self, action: QueuedAction) -> bool {
+    fn queue_action(&mut self, mut action: QueuedAction) -> bool {
         if !self.attached {
             self.show_error("Start the VOW daemon to use this control.");
             return false;
@@ -2259,6 +2315,12 @@ impl App {
         }
         if let ActionTarget::Peer(Some(peer)) = &action.target {
             self.action_peer_notices.remove(&peer.id);
+        }
+        if let Some((session_id, player_id)) = action.media_target() {
+            self.next_media_attempt = self.next_media_attempt.wrapping_add(1);
+            self.pending_media_admissions
+                .insert(self.next_media_attempt, (session_id.to_owned(), player_id));
+            action.media_attempt = Some(self.next_media_attempt);
         }
         self.notice = None;
         self.actions.push(action);
@@ -7527,6 +7589,81 @@ mod tests {
         assert_eq!(app.seek_preview(17), Some(40_000));
         app.show_action_error(second, "latest request rejected".into());
         assert_eq!(app.seek_preview(17), None);
+    }
+
+    #[test]
+    fn media_feedback_follows_local_admission_then_native_confirmation() {
+        use crate::{ipc::Update, DaemonStatus};
+
+        let now = Instant::now();
+        let mut app = App::new();
+        let mut daemon = DaemonStatus::default();
+        let mut snapshot = seek_snapshot("media-link", Some(11));
+        snapshot.live.as_mut().unwrap().media.players[0].can_play = true;
+        app.apply_snapshot_at(snapshot.clone(), now);
+        app.activate(Field::Media(17, MediaAction::Play));
+        app.begin_pointer_seek(17, 3, 5);
+        app.finish_pointer_seek();
+        let mut actions = app.take_actions().into_iter();
+        let play = actions.next().unwrap();
+        let seek = actions.next().unwrap();
+        assert!(actions.next().is_none());
+        assert_eq!(app.media_pending_feedback(), Some("Sending player command…"));
+
+        snapshot.live.as_mut().unwrap().media_action_status = MediaActionStatus::Pending;
+        assert!(daemon.update(&mut app, Update::Action(play, Ok(snapshot.clone())), now));
+        assert_eq!(app.media_pending_feedback(), Some("Sending player command…"));
+        assert_eq!(app.seek_preview(17), Some(60_000));
+        assert!(daemon.update(
+            &mut app,
+            Update::Action(seek, Err(io::Error::other("Seek rejected."))),
+            now,
+        ));
+        assert_eq!(app.seek_preview(17), None);
+        assert_eq!(app.media_pending_feedback(), Some("Waiting for the player…"));
+
+        snapshot.live.as_mut().unwrap().media_action_status = MediaActionStatus::Applied;
+        assert!(daemon.update(&mut app, Update::Status(Ok(snapshot)), now));
+        assert_eq!(app.media_pending_feedback(), None);
+    }
+
+    #[test]
+    fn replaced_media_owner_discards_only_its_admission_feedback() {
+        let mut app = App::new();
+        let mut before = seek_snapshot("old-media", Some(11));
+        let live = before.live.as_mut().unwrap();
+        live.media.players[0].can_play = true;
+        live.peer = Some(Peer {
+            id: "phone".into(),
+            name: "Phone".into(),
+            kind: PeerKind::Android,
+        });
+        app.apply_snapshot(before.clone());
+        let play = Field::Media(17, MediaAction::Play);
+
+        app.activate(play);
+        let old = app.take_actions().pop().unwrap();
+        assert_eq!(app.media_pending_feedback(), Some("Sending player command…"));
+
+        let mut replacement = before;
+        replacement.live.as_mut().unwrap().session_id = "new-media".into();
+        app.apply_snapshot(replacement.clone());
+        assert_eq!(app.media_pending_feedback(), None);
+        assert!(app.pending_media_admissions.is_empty());
+        app.activate(play);
+        let current = app.take_actions().pop().unwrap();
+
+        app.show_action_error(old, "Old player command rejected.".into());
+        assert!(app.peer_notices().next().is_none());
+        assert_eq!(app.media_pending_feedback(), Some("Sending player command…"));
+        assert!(app.finish_media_admission(&current));
+        replacement.live.as_mut().unwrap().media_action_status = MediaActionStatus::Failed;
+        app.apply_snapshot(replacement);
+        assert_eq!(app.media_pending_feedback(), None);
+        assert_eq!(
+            app.active_live().unwrap().media_error(),
+            Some("The player could not perform that action."),
+        );
     }
 
     #[test]

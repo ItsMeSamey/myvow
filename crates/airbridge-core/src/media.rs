@@ -14,6 +14,8 @@ pub use artwork::{MAX_MEDIA_ARTWORK_BYTES, MAX_MEDIA_ARTWORK_EDGE};
 use snapshot::SnapshotDelivery;
 
 #[cfg(test)]
+mod command_retry_tests;
+#[cfg(test)]
 mod snapshot_tests;
 
 type ItemScopes = BTreeMap<u32, u64>;
@@ -641,6 +643,19 @@ struct Outbound {
     last_sent: Option<Instant>,
     retry_base: Duration,
     backoff: u32,
+    offer: CommandOffer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandOffer {
+    Ready,
+    InFlight,
+    RefusedUntil(Instant),
+}
+
+enum ControlToken {
+    Command { id: u64, first: bool },
+    Ack(u64),
 }
 
 struct PendingReply {
@@ -672,10 +687,16 @@ impl Outbound {
             last_sent: None,
             retry_base: COMMAND_RETRY,
             backoff: 1,
+            offer: CommandOffer::Ready,
         }
     }
 
     fn retry_at(&self) -> Instant {
+        match self.offer {
+            CommandOffer::InFlight => return self.service_until,
+            CommandOffer::RefusedUntil(at) => return at,
+            CommandOffer::Ready => {}
+        }
         let Some(sent) = self.last_sent else { return self.deadline - COMMAND_TIMEOUT };
         let delay = if self.backoff == 1 {
             // Reserve a retry even when the RTT is long or the first send ran late.
@@ -685,6 +706,10 @@ impl Outbound {
             (self.retry_base * self.backoff).min(self.retry_base.max(Duration::from_secs(1)))
         };
         sent + delay
+    }
+
+    fn may_have_reached_peer(&self) -> bool {
+        self.last_sent.is_some() || self.offer == CommandOffer::InFlight
     }
 }
 
@@ -1094,7 +1119,8 @@ impl MediaState {
             old.id == data.outgoing_id && old.absolute_playback && old.player_id == player_id && now < old.deadline
         });
         if let Some(old) = tail.filter(|old| replace && old.action == action) {
-            return if now < old.service_until && old.retry_at() < old.service_until {
+            return if now < old.service_until
+                && (old.offer == CommandOffer::InFlight || old.retry_at() < old.service_until) {
                 Ok(())
             } else {
                 Err(io::Error::new(io::ErrorKind::ResourceBusy,
@@ -1115,7 +1141,7 @@ impl MediaState {
             old.player_id == player_id && old.playback.is_some());
         if replace {
             let old = data.outbound.back_mut().unwrap();
-            request.superseded_sent_playback |= old.last_sent.is_some() || old.superseded_sent_playback;
+            request.superseded_sent_playback |= old.may_have_reached_peer() || old.superseded_sent_playback;
             *old = request;
         } else {
             data.outbound.push_back(request);
@@ -1322,7 +1348,7 @@ impl MediaState {
         now: Instant,
         mut send: impl FnMut(Kind, &[u8]) -> bool,
     ) {
-        let (packet, ack_token) = {
+        let (packet, control_token) = {
             let mut data = self.data.lock().unwrap();
             if !data.connected || data.dedup_epoch != Some(epoch) {
                 return;
@@ -1332,7 +1358,7 @@ impl MediaState {
             data.expire_commands(now);
             data.prune_saved_results(now);
             if let Some((packet, token)) = data.next_control(now) {
-                (Some(packet), token)
+                (Some(packet), Some(token))
             } else {
                 let packet = data.snapshot_receipt(now)
                     .map(|body| Packet::short(Kind::MediaSnapshotReceipt, body))
@@ -1347,7 +1373,10 @@ impl MediaState {
         };
         if let Some(packet) = packet {
             let sent = send(packet.kind, &packet.body[..packet.len]);
-            if let Some(token) = ack_token {
+            if let Some(ControlToken::Command { id, first }) = control_token {
+                let mut data = self.data.lock().unwrap();
+                data.finish_command_offer(id, first, sent, now);
+            } else if let Some(ControlToken::Ack(token)) = control_token {
                 let mut data = self.data.lock().unwrap();
                 if let Some((request, _)) = data.ack_records_mut(true)
                     .find(|(r, _)| r.token == token && r.in_flight)
@@ -1574,14 +1603,14 @@ impl MediaData {
 
     fn retire_command(&mut self, index: usize, now: Instant) {
         let active = self.outbound.remove(index).unwrap();
-        if active.last_sent.is_some() && target_playback(active.action).is_some() {
+        if active.may_have_reached_peer() && target_playback(active.action).is_some() {
             for pending in &mut self.outbound {
                 if pending.player_id == active.player_id {
                     pending.superseded_sent_playback = true;
                 }
             }
         }
-        if now < active.deadline && active.last_sent.is_some() {
+        if now < active.deadline && active.may_have_reached_peer() {
             // Yield the wire to the next ID. A reply already in flight still
             // resolves this request until its original deadline.
             self.waiting_for_ack.push(PendingReply {
@@ -1607,14 +1636,14 @@ impl MediaData {
         }
     }
 
-    fn next_control(&mut self, now: Instant) -> Option<(Packet, Option<u64>)> {
+    fn next_control(&mut self, now: Instant) -> Option<(Packet, ControlToken)> {
         let mut class = self.next_control_class;
         for _ in 0..3 {
             let selected = match class {
-                ControlClass::Command => self.next_command(now).map(|packet| (packet, None)),
+                ControlClass::Command => self.next_command(now),
                 ControlClass::FirstResult | ControlClass::ReplayResult => {
                     self.next_ack(now, matches!(class, ControlClass::ReplayResult))
-                        .map(|(body, token)| (Packet::short(Kind::MediaAck, body), Some(token)))
+                        .map(|(body, token)| (Packet::short(Kind::MediaAck, body), ControlToken::Ack(token)))
                 }
             };
             if selected.is_some() {
@@ -1628,7 +1657,7 @@ impl MediaData {
         None
     }
 
-    fn next_command(&mut self, now: Instant) -> Option<Packet> {
+    fn next_command(&mut self, now: Instant) -> Option<(Packet, ControlToken)> {
         // Choose the oldest due send across players. Newly admitted commands
         // cannot starve a retry, and a pending ACK cannot delay another player.
         let (index, _) = self.active_commands()
@@ -1649,13 +1678,34 @@ impl MediaData {
             packet.body[17..21].copy_from_slice(&(seek.position_ms as u32).to_le_bytes());
             packet.len = SEEK_COMMAND_BYTES;
         }
-        if command.last_sent.is_some() {
-            command.backoff = (command.backoff * 2).min(64);
-        } else {
+        let first = command.last_sent.is_none();
+        if first {
             command.retry_base = pacing.command;
         }
-        command.last_sent = Some(now);
-        Some(packet)
+        command.offer = CommandOffer::InFlight;
+        Some((packet, ControlToken::Command { id: command.id, first }))
+    }
+
+    fn finish_command_offer(&mut self, id: u64, first: bool, sent: bool, now: Instant) {
+        if let Some(command) = self.outbound.iter_mut().find(|r| r.id == id) {
+            if sent {
+                if !first {
+                    command.backoff = (command.backoff * 2).min(64);
+                }
+                command.last_sent = Some(now);
+                command.offer = CommandOffer::Ready;
+            } else {
+                let delay = command.retry_base.min(COMMAND_RETRY);
+                command.offer = CommandOffer::RefusedUntil((now + delay).min(command.service_until));
+            }
+        } else if first && !sent {
+            // Its lane may have yielded while the first offer was in flight.
+            // Once refused, that offer cannot produce a reply.
+            if let Some(index) = self.waiting_for_ack.iter().position(|r| r.id == id) {
+                self.waiting_for_ack.remove(index);
+                self.record_result(MediaActionStatus::TimedOut);
+            }
+        }
     }
 
     fn ingest_command(&mut self, payload: &[u8], now: Instant) {
@@ -1824,7 +1874,7 @@ impl MediaData {
             self.record_result(result.into());
             return;
         }
-        let Some(index) = self.outbound.iter().position(|r| r.id == id && r.last_sent.is_some()) else {
+        let Some(index) = self.outbound.iter().position(|r| r.id == id && r.may_have_reached_peer()) else {
             return;
         };
         if now >= self.outbound[index].deadline {

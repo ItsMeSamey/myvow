@@ -718,7 +718,8 @@ fn decoded_marker_requires_the_matching_presented_frame_and_live_route() {
             let device = DeviceFrameTime {
                 frame_offset: frame,
                 time_ns: monotonic_ns(),
-                uncertainty_ns: 100_000,
+                before_ns: 100_000,
+                after_ns: 100_000,
             };
             assert!(receiver
                 .presentation_latency(

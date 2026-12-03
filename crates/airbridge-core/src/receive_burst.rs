@@ -1145,7 +1145,7 @@ mod tests {
                 generation,
                 tag,
                 stamp + 50_000,
-                20,
+                [20; 2],
                 LatencyBounds {
                     lower_ns: 65_000,
                     upper_ns: 75_000,

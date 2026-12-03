@@ -1637,7 +1637,7 @@ impl Session {
                 generation,
                 stage.tag,
                 presentation_ns,
-                stage.device.uncertainty_ns,
+                [stage.device.before_ns, stage.device.after_ns],
                 stage.bounds,
                 (stage.evidence_epoch, stage.handoff_generation),
             );
@@ -4974,8 +4974,9 @@ impl Receiver {
                                 .as_nanos()
                                 .min(u128::from(u64::MAX)) as u64
                         });
-                        let timing = feedback_wire::Timing::decode(frame.payload);
-                        s.latency.record_feedback_timing(binding, timing, now);
+                        if let Some(timing) = feedback_wire::Timing::decode(frame.payload) {
+                            s.latency.record_feedback_timing(binding, timing, now);
+                        }
                     }
                 }
                 Kind::Ping => {

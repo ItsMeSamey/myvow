@@ -308,20 +308,20 @@ mod tests {
 
     #[test]
     fn feedback_requires_authentication_and_only_canonical_bodies_supply_timing() {
-        use feedback_wire::{Timing, SAMPLE_BYTES, SHORT_BYTES};
+        use feedback_wire::{Timing, RECEIPT_BYTES, SAMPLE_BYTES, SHORT_BYTES};
         let key = PairingKey([42; 32]);
         let join = Wire::new(&key, false).unwrap();
         let host = Wire::new(&key, true).unwrap();
         let metrics = [50, 0, 70, 0];
         let mut body = [0; SAMPLE_BYTES];
         let mut packet = [0; MAX_FRAME];
-        for timing in [Timing::Unavailable, Timing::Keep(4), Timing::Withdraw(4), Timing::Sample(4, [7; 24])] {
+        for timing in [Timing::Unavailable, Timing::Keep(4), Timing::Withdraw(4), Timing::Sample(4, [7; RECEIPT_BYTES])] {
             let payload = timing.encode(metrics, &mut body);
             let wire = join.seal(Kind::AudioFeedback, payload, &mut packet).unwrap();
             let mut received = wire.to_vec();
             let frame = host.open(&mut received).unwrap();
             assert_eq!(&frame.payload[..4], &metrics);
-            assert_eq!(Timing::decode(frame.payload), timing);
+            assert_eq!(Timing::decode(frame.payload), Some(timing));
             if payload.len() == SAMPLE_BYTES {
                 assert!(host.open(&mut wire[..OVERHEAD + SHORT_BYTES].to_vec()).is_none());
             }
@@ -329,14 +329,14 @@ mod tests {
         for length in [4, SHORT_BYTES - 1, SAMPLE_BYTES + 1] {
             assert_eq!(Kind::decode(14, length), None);
         }
-        for length in [SHORT_BYTES, SHORT_BYTES + 1, 28, SAMPLE_BYTES - 1] {
-            let canonical = Timing::Sample(4, [7; 24]).encode(metrics, &mut body);
+        for length in [SHORT_BYTES, SHORT_BYTES + 1, 28, 37, SAMPLE_BYTES - 1] {
+            let canonical = Timing::Sample(4, [7; RECEIPT_BYTES]).encode(metrics, &mut body);
             let payload = &canonical[..length];
             let wire = join.seal(Kind::AudioFeedback, payload, &mut packet).unwrap();
             let mut received = wire.to_vec();
             let frame = host.open(&mut received).unwrap();
             assert_eq!(&frame.payload[..4], &metrics);
-            assert_eq!(Timing::decode(frame.payload), Timing::Unavailable);
+            assert_eq!(Timing::decode(frame.payload), None);
         }
         assert_eq!(Kind::decode(20, 28), None);
         assert!(feedback_wire::valid_metrics(metrics));

@@ -419,7 +419,7 @@ impl OutputTiming {
         self.diagnostics.record(
             match stamp {
                 TimestampPoll::Confirmed(_) => TimingEvent::Confirmed,
-                TimestampPoll::Miss => TimingEvent::Miss,
+                TimestampPoll::Miss | TimestampPoll::MissWithUnconfirmedWrite => TimingEvent::Miss,
                 TimestampPoll::BufferInFlight => TimingEvent::InFlight,
                 TimestampPoll::Unavailable | TimestampPoll::MissWithUnknownXruns => {
                     TimingEvent::Unavailable
@@ -438,7 +438,7 @@ impl OutputTiming {
         stamp: TimestampPoll,
         now_ns: u64,
     ) {
-        if matches!(stamp, TimestampPoll::Miss | TimestampPoll::BufferInFlight) {
+        if matches!(stamp, TimestampPoll::Miss | TimestampPoll::MissWithUnconfirmedWrite | TimestampPoll::BufferInFlight) {
             // Neither early-return path can prove an expired marker on this poll.
             self.pending.retain(|(_, observed_ns)| {
                 let keep = *observed_ns != 0
@@ -461,8 +461,12 @@ impl OutputTiming {
                 callback.output_xruns.store(-1, Ordering::Release);
                 self.clock.observe(None, now_ns)
             }
-            TimestampPoll::Miss => {
-                self.clock.miss();
+            TimestampPoll::Miss | TimestampPoll::MissWithUnconfirmedWrite => {
+                if matches!(stamp, TimestampPoll::Miss) {
+                    self.clock.confirmed_counter_miss();
+                } else {
+                    self.clock.miss();
+                }
                 // Keep queued frames until the device can identify their presentation.
                 self.collect_marker(callback, now_ns);
                 return;
@@ -520,10 +524,7 @@ impl OutputTiming {
                     false
                 }
                 (
-                    Presented::At {
-                        time_ns,
-                        uncertainty_ns,
-                    },
+                    Presented::At { time_ns, before_ns, after_ns },
                     _,
                 ) => {
                     let qualified = session
@@ -532,7 +533,8 @@ impl OutputTiming {
                             DeviceFrameTime {
                                 frame_offset: marker.frame_offset,
                                 time_ns,
-                                uncertainty_ns,
+                                before_ns,
+                                after_ns,
                             },
                         )
                         .is_some();

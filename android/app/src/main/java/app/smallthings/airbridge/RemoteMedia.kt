@@ -175,12 +175,23 @@ internal class RecoveringMediaPresentation private constructor(
     }
 }
 
+internal class RemoteMediaNative(
+    val rows: (Long) -> Array<String> = NativeMedia::remote,
+    val status: (Long) -> Int = NativeMedia::actionStatus,
+    val requestAction: (Long, Long, Int) -> Unit = NativeMedia::requestAction,
+    val requestSeek: (Long, Long, Long, Long) -> Unit = NativeMedia::requestSeek,
+    val artwork: (Long, RemoteArtworkKey) -> ByteArray? = { handle, key ->
+        NativeMedia.remoteArtwork(handle, key.id, key.title, key.seekToken ?: 0, key.artist, key.generation)
+    },
+)
+
 /** Each link owns its provider worker; remote controls use a separate shared lane. */
 internal class RemoteMediaLink(
     private val context: Context,
     private val handle: Long,
     private val connectionActive: () -> Boolean,
     private val coverEvent: (DiagnosticEvent) -> Unit = {},
+    private val remoteNative: RemoteMediaNative = RemoteMediaNative(),
     private val onState: (RemoteMediaLink, RemoteMediaState, Long) -> Unit,
 ) : AutoCloseable {
     private class Player(
@@ -276,8 +287,14 @@ internal class RemoteMediaLink(
         val until: Long, val playing: Boolean?, val position: Long?, val track: SeekTrack?,
     )
 
-    // This cache belongs to one native peer link and is used only on its remote metadata lane.
+    private data class RemoteArtworkRead(val key: RemoteArtworkKey, val image: Bitmap?, val retry: Boolean)
+
+    // The remote handler owns visible keys and the cache. Fetching and decoding use the artwork handler.
     private val artworkCache = RemoteArtworkCache<Bitmap>()
+    private var remoteArtworkGeneration = -1L
+    private var remoteArtworkTracks = emptySet<RemoteArtworkKey>()
+    private val remoteArtworkInFlight = AtomicBoolean(false)
+    private val remoteArtworkHandler = lazy(MediaWorkerLanes::remoteArtworkHandler)
 
     private val manager = context.getSystemService(MediaSessionManager::class.java)
     private val thread = HandlerThread("VOW media").apply { start() }
@@ -487,7 +504,7 @@ internal class RemoteMediaLink(
         if (!active) return@Runnable
         remoteHandler.removeCallbacks(remotePoll)
         remote = null
-        artworkCache.clear()
+        clearRemoteArtwork()
         remoteRetryDelay = 0L
         nextRemotePoll = 0L
         val visible = BridgeRuntime.observesRemoteMedia
@@ -509,11 +526,11 @@ internal class RemoteMediaLink(
     }
 
     fun request(playerId: Long, command: RemoteMediaCommand) = enqueueRequest {
-        NativeMedia.requestAction(handle, playerId, command.wire)
+        remoteNative.requestAction(handle, playerId, command.wire)
     }
 
     fun requestSeek(playerId: Long, trackToken: Long, positionMs: Long, onRejected: () -> Unit) =
-        enqueueRequest(onRejected) { NativeMedia.requestSeek(handle, playerId, trackToken, positionMs) }
+        enqueueRequest(onRejected) { remoteNative.requestSeek(handle, playerId, trackToken, positionMs) }
 
     private fun enqueueRequest(onRejected: () -> Unit = {}, send: () -> Unit) {
         val generation = BridgeRuntime.mediaPresentationGeneration
@@ -583,7 +600,7 @@ internal class RemoteMediaLink(
                 updatePresentationInterest(visible)
                 if (!visible) {
                     remote = null
-                    artworkCache.clear()
+                    clearRemoteArtwork()
                     remoteRetryDelay = 0L
                     nextRemotePoll = 0L
                 } else if (now >= nextRemotePoll || remoteRetryDelay == 0L && remote?.status == RemoteMediaStatus.PENDING) {
@@ -1177,22 +1194,78 @@ internal class RemoteMediaLink(
         nextRemotePoll = SystemClock.elapsedRealtime() + if (complete) interval else remoteRetryDelay
     }
 
-    private fun remoteArtwork(track: RemoteArtworkKey): Bitmap? = artworkCache.get(track, fetch = { firstLookup ->
-        if (firstLookup) coverEvent(DiagnosticEvent.COVER_COMPLETE)
-        val bytes = NativeMedia.remoteArtwork(handle, track.id, track.title, track.seekToken ?: 0,
-            track.artist, track.generation)
-        if (firstLookup && bytes == null) coverEvent(DiagnosticEvent.COVER_LOOKUP_MISSED)
-        bytes
-    }, decode = { bytes ->
-        val bitmap = decodeRemoteCover(bytes)
-        coverEvent(if (bitmap == null) DiagnosticEvent.COVER_DECODE_REJECTED else DiagnosticEvent.COVER_DECODED)
-        bitmap
-    })
+    private fun readRemoteArtwork(lookup: RemoteArtworkCache.Lookup): RemoteArtworkRead {
+        val track = lookup.key
+        return try {
+            if (lookup.first) coverEvent(DiagnosticEvent.COVER_COMPLETE)
+            val bytes = remoteNative.artwork(handle, track)
+            if (lookup.first && bytes == null) coverEvent(DiagnosticEvent.COVER_LOOKUP_MISSED)
+            val image = bytes?.let(::decodeRemoteCover)
+            if (bytes != null) {
+                coverEvent(if (image == null) DiagnosticEvent.COVER_DECODE_REJECTED else DiagnosticEvent.COVER_DECODED)
+            }
+            RemoteArtworkRead(track, image, retry = bytes == null)
+        } catch (_: RuntimeException) {
+            RemoteArtworkRead(track, null, retry = true)
+        } catch (_: LinkageError) {
+            RemoteArtworkRead(track, null, retry = true)
+        }
+    }
+
+    private fun scheduleRemoteArtwork(generation: Long) {
+        if (remoteArtworkInFlight.get()) return
+        val lookups = remoteArtworkTracks.mapNotNull(artworkCache::lookup)
+        if (lookups.isEmpty() || !remoteArtworkInFlight.compareAndSet(false, true)) return
+        val posted = try {
+            remoteArtworkHandler.value.post { loadRemoteArtwork(generation, lookups) }
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (!posted) remoteArtworkInFlight.set(false)
+    }
+
+    private fun loadRemoteArtwork(generation: Long, lookups: List<RemoteArtworkCache.Lookup>) {
+        val results = ArrayList<RemoteArtworkRead>(lookups.size)
+        try {
+            for (lookup in lookups) {
+                if (!active || BridgeRuntime.mediaPresentationGeneration != generation) break
+                results.add(readRemoteArtwork(lookup))
+            }
+        } finally {
+            val posted = try {
+                remoteHandler.post { finishRemoteArtwork(generation, results) }
+            } catch (_: RuntimeException) {
+                false
+            }
+            if (!posted) remoteArtworkInFlight.set(false)
+        }
+    }
+
+    private fun finishRemoteArtwork(generation: Long, results: List<RemoteArtworkRead>) {
+        remoteArtworkInFlight.set(false)
+        val currentGeneration = BridgeRuntime.mediaPresentationGeneration
+        if (!active || !BridgeRuntime.observesRemoteMedia || remoteArtworkGeneration != currentGeneration) return
+        var changed = false
+        if (generation == currentGeneration) {
+            for (result in results) {
+                if (result.key !in remoteArtworkTracks) continue
+                artworkCache.record(result.key, result.image, result.retry)
+                changed = changed || result.image != null
+            }
+        }
+        if (changed) refreshRemote() else scheduleRemoteArtwork(currentGeneration)
+    }
+
+    private fun clearRemoteArtwork() {
+        remoteArtworkGeneration = -1L
+        remoteArtworkTracks = emptySet()
+        artworkCache.clear()
+    }
 
     // Keep native field validation shared with the offline native-read boundary fixture.
     internal fun parseRemoteRows(
         rows: Array<String>,
-        artwork: (RemoteArtworkKey) -> Bitmap? = ::remoteArtwork,
+        artwork: (RemoteArtworkKey) -> Bitmap?,
     ): Pair<Boolean, List<RemoteMediaPlayer>>? {
         val supported = when (rows.firstOrNull()) {
             "1" -> true
@@ -1242,8 +1315,14 @@ internal class RemoteMediaLink(
 
     private fun publishRemote(): Boolean {
         val generation = BridgeRuntime.mediaPresentationGeneration
-        val rows = NativeMedia.remote(handle)
-        val (supported, parsed) = parseRemoteRows(rows) ?: return false
+        val rows = remoteNative.rows(handle)
+        val tracks = mutableSetOf<RemoteArtworkKey>()
+        val (supported, parsed) = parseRemoteRows(rows) { track ->
+            tracks.add(track)
+            artworkCache.cached(track)
+        } ?: return false
+        remoteArtworkGeneration = generation
+        remoteArtworkTracks = tracks
         artworkCache.retain(parsed.mapTo(mutableSetOf()) { it.id })
         val status = try {
             actionStatus()
@@ -1251,11 +1330,14 @@ internal class RemoteMediaLink(
             null
         }
         publishState(RemoteMediaState(supported, parsed, status ?: remote?.status ?: RemoteMediaStatus.IDLE), generation)
+        if (active && BridgeRuntime.observesRemoteMedia && BridgeRuntime.mediaPresentationGeneration == generation) {
+            scheduleRemoteArtwork(generation)
+        }
         return status != null
     }
 
     private fun actionStatus() =
-        RemoteMediaStatus.entries.getOrElse(NativeMedia.actionStatus(handle)) { RemoteMediaStatus.FAILED }
+        RemoteMediaStatus.entries.getOrElse(remoteNative.status(handle)) { RemoteMediaStatus.FAILED }
 
     private fun publishState(state: RemoteMediaState, generation: Long) {
         if (!active || !BridgeRuntime.observesRemoteMedia || BridgeRuntime.mediaPresentationGeneration != generation ||
@@ -1298,13 +1380,14 @@ internal class RemoteMediaLink(
         }
         handler.removeCallbacksAndMessages(null)
         remoteHandler.removeCallbacksAndMessages(null)
+        if (remoteArtworkHandler.isInitialized()) remoteArtworkHandler.value.removeCallbacksAndMessages(null)
         pendingLocalEvents = 0
         pendingRemoteEvents = 0
         remoteFailureGeneration = null
         remoteResetQueued.set(false)
         remoteHandler.post {
             remote = null
-            artworkCache.clear()
+            clearRemoteArtwork()
             remoteGeneration = -1L
         }
         handler.post {

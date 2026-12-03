@@ -198,6 +198,7 @@ impl DaemonStatus {
                 app.finish_direction_edit(&action)
                     | app.finish_preference_edit(&action)
                     | app.finish_codec_edit(&action)
+                    | app.finish_media_admission(&action)
                     | app.apply_snapshot_at(snapshot, now)
             }
             ipc::Update::Status(Err(error)) => {

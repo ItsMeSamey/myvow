@@ -3351,7 +3351,8 @@ mod tests {
                         let stamp = DeviceFrameTime {
                             frame_offset,
                             time_ns: monotonic_ns(),
-                            uncertainty_ns: 0,
+                            before_ns: 0,
+                            after_ns: 0,
                         };
                         captured_by_linux = peer
                             .presentation_latency(timing, stamp)

@@ -15,6 +15,11 @@ const MAX_SAMPLE_AGE_NS: u64 = 2_000_000_000;
 const MAX_INTERVAL_NS: i128 = 100_000_000;
 const TIMESTAMP_ERROR_NS: i128 = 1_000;
 const RELATIVE_DRIFT_PPM: i128 = 1_000;
+// The remote clock may run faster than the local one.
+const fn minimum_local_span(remote_ns: u64) -> u64 {
+    (remote_ns as i128 * 1_000_000 / (1_000_000 + RELATIVE_DRIFT_PPM)) as u64
+}
+const MIRRORED_LIFETIME_NS: u64 = minimum_local_span(MAX_ANCHOR_AGE_NS);
 const EXCHANGES: usize = 8;
 // Marks normally begin at least 200 ms apart. Eight span the existing
 // 1.5-second lifetime without allocating on either audio worker.
@@ -39,7 +44,19 @@ pub struct CaptureTiming {
 pub struct DeviceFrameTime {
     pub frame_offset: usize,
     pub time_ns: u64,
-    pub uncertainty_ns: u64,
+    /// Distance from the nominal coordinate to the earliest supported device time.
+    pub before_ns: u64,
+    /// Distance from the nominal coordinate to the latest supported device time.
+    pub after_ns: u64,
+}
+
+impl DeviceFrameTime {
+    fn earliest(self) -> Option<u64> { self.time_ns.checked_sub(self.before_ns) }
+    fn latest(self) -> Option<u64> { self.time_ns.checked_add(self.after_ns) }
+
+    fn is_fresh(self, now: u64) -> bool {
+        self.time_ns <= now && self.earliest().is_some_and(|earliest| now - earliest < MAX_ANCHOR_AGE_NS)
+    }
 }
 
 impl CaptureTiming {
@@ -72,7 +89,7 @@ pub(crate) fn join_enqueue_timing(
     enqueue_before_ns: u64,
     enqueue_after_ns: u64,
     presentation_ns: u64,
-    presentation_uncertainty_ns: u64,
+    presentation_errors: [u64; 2],
     total: LatencyBounds,
 ) -> Option<JoinedTimingRow> {
     if enqueue_before_ns > enqueue_after_ns
@@ -85,8 +102,8 @@ pub(crate) fn join_enqueue_timing(
     let drift = RELATIVE_DRIFT_PPM as u128;
     let lower = (u128::from(total.lower_ns) * SCALE / (SCALE + drift)) as u64;
     let upper = (u128::from(total.upper_ns) * SCALE).div_ceil(SCALE - drift) as u64;
-    let earliest = presentation_ns.checked_sub(presentation_uncertainty_ns)?;
-    let latest = presentation_ns.checked_add(presentation_uncertainty_ns)?;
+    let earliest = presentation_ns.checked_sub(presentation_errors[0])?;
+    let latest = presentation_ns.checked_add(presentation_errors[1])?;
     let after_enqueue = LatencyBounds {
         lower_ns: earliest.saturating_sub(enqueue_after_ns),
         upper_ns: latest.checked_sub(enqueue_before_ns)?.min(upper),
@@ -585,14 +602,10 @@ impl Exchange {
         self.local_receive.saturating_sub(self.local_send) <= SHORT_EXCHANGE_NS
     }
 
-    fn offset_at(self, local_time: u64, event_error: u64) -> Option<(i128, i128)> {
+    fn offset_at(self, earliest: u64, latest: u64) -> Option<(i128, i128)> {
         let duration = self.local_receive.checked_sub(self.local_send)?;
         let remote_duration = self.remote_send.checked_sub(self.remote_receive)?;
-        let age = self
-            .local_receive
-            .abs_diff(local_time)
-            .max(self.local_send.abs_diff(local_time))
-            .checked_add(event_error)?;
+        let age = self.local_receive.abs_diff(earliest).max(self.local_send.abs_diff(latest));
         if duration == 0 || duration > MAX_PROBE_SPAN_NS || age > MAX_ANCHOR_AGE_NS {
             return None;
         }
@@ -626,24 +639,21 @@ struct OffsetHistory {
 }
 
 impl OffsetHistory {
-    fn project(self, time: u64, uncertainty: u64) -> Option<(i128, i128)> {
-        let age = self
-            .probe
-            .local_receive
-            .abs_diff(time)
-            .checked_add(uncertainty)?;
-        if time.checked_sub(uncertainty)? < self.since || age > MAX_ANCHOR_AGE_NS {
+    fn project(self, earliest: u64, latest: u64) -> Option<(i128, i128)> {
+        let at = self.probe.local_receive;
+        let age = at.abs_diff(earliest).max(at.abs_diff(latest));
+        if earliest < self.since || age > MAX_ANCHOR_AGE_NS {
             return None;
         }
         let drift = drift_allowance(age);
         Some((self.bounds.0 - drift, self.bounds.1 + drift))
     }
 
-    fn offset_at(self, time: u64, uncertainty: u64) -> Option<(i128, i128)> {
+    fn offset_at(self, earliest: u64, latest: u64) -> Option<(i128, i128)> {
         // The exchange itself still gates freshness. Retaining each recent
         // exchange also exposes disagreements when a propagated bound breaks.
-        let (lower, upper) = self.probe.offset_at(time, uncertainty)?;
-        Some(match self.project(time, uncertainty) {
+        let (lower, upper) = self.probe.offset_at(earliest, latest)?;
+        Some(match self.project(earliest, latest) {
             Some((lo, hi)) => (lower.max(lo), upper.min(hi)),
             None => (lower, upper),
         })
@@ -664,7 +674,7 @@ impl OffsetHistory {
         }) else {
             return next;
         };
-        let Some((lower, upper)) = old.project(probe.local_receive, 0) else {
+        let Some((lower, upper)) = old.project(probe.local_receive, probe.local_receive) else {
             return next;
         };
         let intersection = (lower.max(bounds.0), upper.min(bounds.1));
@@ -690,6 +700,7 @@ struct Presented {
     evidence_epoch: u64,
     output_witness: Option<u64>,
     local_time: u64,
+    earliest_device_time: u64,
     latest_device_time: u64,
     proof_probe_send: u64,
     source_time: u64,
@@ -698,7 +709,7 @@ struct Presented {
 
 impl Presented {
     fn receipt(self, route: u64, now: u64) -> Option<[u8; RECEIPT_BYTES]> {
-        if self.route != route || now.checked_sub(self.local_time)? >= MAX_ANCHOR_AGE_NS {
+        if self.route != route || now < self.local_time || now.checked_sub(self.earliest_device_time)? >= MAX_ANCHOR_AGE_NS {
             return None;
         }
         let mut bytes = [0; RECEIPT_BYTES];
@@ -706,6 +717,8 @@ impl Presented {
         bytes[8..16].copy_from_slice(&self.source_time.to_le_bytes());
         bytes[16..20].copy_from_slice(&u32::try_from(self.bounds.lower_ns).ok()?.to_le_bytes());
         bytes[20..24].copy_from_slice(&u32::try_from(self.bounds.upper_ns).ok()?.to_le_bytes());
+        bytes[24..28].copy_from_slice(&u32::try_from(self.local_time - self.earliest_device_time).ok()?.to_le_bytes());
+        bytes[28..32].copy_from_slice(&u32::try_from(self.latest_device_time - self.local_time).ok()?.to_le_bytes());
         Some(bytes)
     }
 }
@@ -745,6 +758,7 @@ struct PeerPresented {
     observed: u64,
     source_time: u64,
     received_at: u64,
+    earliest_local: i128,
     proof_probe_send: u64,
     reading: LatencyReading,
 }
@@ -851,8 +865,11 @@ impl Clock {
 
     fn qualify(&mut self, frame: &mut ObservedPresentation, now: u64) -> Qualification {
         let device = frame.device;
+        let (Some(earliest), Some(latest)) = (device.earliest(), device.latest()) else {
+            return Qualification::Rejected;
+        };
         if self.clock_boundary.as_ref().is_some_and(|cut| {
-            device.time_ns.saturating_sub(device.uncertainty_ns) <= cut.local
+            earliest <= cut.local
                 || frame
                     .source
                     .time_ns
@@ -863,24 +880,23 @@ impl Clock {
         }
         if self
             .invalidated_at
-            .is_some_and(|cutoff| device.time_ns.saturating_sub(device.uncertainty_ns) <= cutoff)
+            .is_some_and(|cutoff| earliest <= cutoff)
         {
             return Qualification::Rejected;
         }
-        if now
-            .checked_sub(device.time_ns)
-            .is_none_or(|age| age >= MAX_ANCHOR_AGE_NS)
+        if !device.is_fresh(now)
             || self
                 .last_presentation_time
                 .is_some_and(|last| last >= device.time_ns)
         {
             return Qualification::Rejected;
         }
-        let error = i128::from(frame.source.uncertainty_ns) + i128::from(device.uncertainty_ns);
-        if 2 * error > MAX_INTERVAL_NS {
+        let before = i128::from(frame.source.uncertainty_ns) + i128::from(device.before_ns);
+        let after = i128::from(frame.source.uncertainty_ns) + i128::from(device.after_ns);
+        if before + after > MAX_INTERVAL_NS {
             return Qualification::Rejected;
         }
-        let Some((mut lower, mut upper)) = self.offset_at(device.time_ns, device.uncertainty_ns)
+        let Some((mut lower, mut upper)) = self.offset_at(earliest, latest)
         else {
             return Qualification::WaitingForClock;
         };
@@ -891,13 +907,13 @@ impl Clock {
             upper = upper.min(old_upper);
         }
         let difference = i128::from(device.time_ns) - i128::from(frame.source.time_ns);
-        let min = difference + lower - error;
-        let max = difference + upper + error;
+        let min = difference + lower - before;
+        let max = difference + upper + after;
         if lower > upper || max < 0 || min > i128::from(MAX_SAMPLE_AGE_NS) {
             return Qualification::Rejected;
         }
         frame.offsets = Some((lower, upper));
-        if upper - lower + 2 * error > MAX_INTERVAL_NS || max > i128::from(MAX_SAMPLE_AGE_NS) {
+        if upper - lower + before + after > MAX_INTERVAL_NS || max > i128::from(MAX_SAMPLE_AGE_NS) {
             return Qualification::WaitingForClock;
         }
         let bounds = LatencyBounds {
@@ -929,7 +945,8 @@ impl Clock {
             output_witness: (feedback_route && self.output_witness_live)
                 .then_some(self.output_witness),
             local_time: device.time_ns,
-            latest_device_time: device.time_ns.saturating_add(device.uncertainty_ns),
+            earliest_device_time: earliest,
+            latest_device_time: latest,
             proof_probe_send: self.latest_probe_send,
             source_time: frame.source.time_ns,
             bounds,
@@ -976,12 +993,12 @@ impl Clock {
         }
     }
 
-    fn offset_at(&self, time: u64, uncertainty: u64) -> Option<(i128, i128)> {
+    fn offset_at(&self, earliest: u64, latest: u64) -> Option<(i128, i128)> {
         let mut offsets = self
             .exchanges
             .iter()
             .flatten()
-            .filter_map(|probe| probe.offset_at(time, uncertainty));
+            .filter_map(|probe| probe.offset_at(earliest, latest));
         let (mut lower, mut upper) = offsets.next()?;
         for (next_lower, next_upper) in offsets {
             lower = lower.max(next_lower);
@@ -1060,11 +1077,8 @@ impl PresentationHandoff {
             }
             if slot.is_none_or(|old| {
                 old.token != held.token
-                    || held
-                        .frame
-                        .observed_at
-                        .saturating_sub(old.frame.device.time_ns)
-                        >= MAX_ANCHOR_AGE_NS
+                    || (held.frame.observed_at >= old.frame.device.time_ns
+                        && !old.frame.device.is_fresh(held.frame.observed_at))
             }) {
                 *slot = Some(held);
                 self.available.store(true, Release);
@@ -1096,7 +1110,7 @@ impl PresentationHandoff {
                 || clock
                     .playback_route
                     .is_some_and(|current| current != held.frame.route)
-                || now.saturating_sub(held.frame.device.time_ns) >= MAX_ANCHOR_AGE_NS
+                || (now >= held.frame.device.time_ns && !held.frame.device.is_fresh(now))
             {
                 *slot = None;
             } else if held.frame.observed_at > now || held.frame.route != route {
@@ -1230,7 +1244,7 @@ impl Measurement {
             remote_receive,
             remote_send,
         };
-        if let Some(bounds) = exchange.offset_at(local_receive, 0) {
+        if let Some(bounds) = exchange.offset_at(local_receive, local_receive) {
             let index = clock.cursor;
             let last = (index + EXCHANGES - 1) % EXCHANGES;
             let previous = clock.exchanges[last];
@@ -1252,7 +1266,7 @@ impl Measurement {
                 let drift = drift_allowance(local_receive.abs_diff(old.probe.local_receive));
                 let linked = (old.bounds.0 - drift, old.bounds.1 + drift);
                 clock
-                    .offset_at(local_receive, 0)
+                    .offset_at(local_receive, local_receive)
                     .map_or(linked, |(lo, hi)| (lo.max(linked.0), hi.min(linked.1)))
             });
             let rollback = previous.is_some_and(|old| {
@@ -1289,7 +1303,7 @@ impl Measurement {
             if rollback
                 || offset_break
                 || clock
-                    .offset_at(local_receive, 0)
+                    .offset_at(local_receive, local_receive)
                     .is_some_and(|(lo, hi)| lo > hi)
                 || (conflict && next.since == local_send)
             {
@@ -1350,9 +1364,7 @@ impl Measurement {
         now: u64,
         #[cfg(feature = "receive-burst-diagnostics")] consent_generation: Option<u64>,
     ) -> Option<LatencyBounds> {
-        if now
-            .checked_sub(device.time_ns)
-            .is_none_or(|age| age >= MAX_ANCHOR_AGE_NS)
+        if !device.is_fresh(now)
         {
             return None;
         }
@@ -1367,8 +1379,9 @@ impl Measurement {
             offsets: None,
         };
         let Ok(mut clock) = self.clock.try_lock() else {
-            let error = i128::from(tag.timing.uncertainty_ns) + i128::from(device.uncertainty_ns);
-            if self.epoch.load(Acquire) != tag.epoch || 2 * error > MAX_INTERVAL_NS {
+            let width = 2 * i128::from(tag.timing.uncertainty_ns)
+                + i128::from(device.before_ns) + i128::from(device.after_ns);
+            if self.epoch.load(Acquire) != tag.epoch || width > MAX_INTERVAL_NS {
                 return None;
             }
             self.handoff.store(HeldPresentation {
@@ -1422,7 +1435,7 @@ impl Measurement {
             && !self.handoff.clock_conflict.load(Acquire)
             && stage.tag.epoch == clock.epoch
             && stage.tag.route_epoch == route
-            && now.checked_sub(stage.device.time_ns)? < MAX_ANCHOR_AGE_NS
+            && stage.device.is_fresh(now)
             && self.handoff.is_current(output))
             .then_some(stage)
     }
@@ -1450,7 +1463,7 @@ impl Measurement {
         let now = now();
         self.handoff.drain(&mut clock, route, now, token);
         let observation = clock.latest.and_then(|frame| {
-            if frame.route != route || now.checked_sub(frame.local_time)? >= MAX_ANCHOR_AGE_NS {
+            if frame.route != route || now < frame.local_time || now.checked_sub(frame.earliest_device_time)? >= MAX_ANCHOR_AGE_NS {
                 return None;
             }
             let origin = timing_origin.checked_add(frame.local_time)?;
@@ -1460,7 +1473,7 @@ impl Measurement {
             Some(LatencyObservation {
                 reading: LatencyReading {
                     bounds: frame.bounds,
-                    expires_at_ns: origin.checked_add(MAX_ANCHOR_AGE_NS)?,
+                    expires_at_ns: timing_origin.checked_add(frame.earliest_device_time)?.checked_add(MAX_ANCHOR_AGE_NS)?,
                 },
                 event: LatencyEvent {
                     id: frame.local_time,
@@ -1644,6 +1657,23 @@ impl Measurement {
         if generation < clock.peer_witness {
             return;
         }
+        if let Timing::Sample(_, receipt) = timing {
+            if generation == clock.peer_witness && clock.peer_witness_withdrawn {
+                return;
+            }
+            // A rejected diagnostic sample has no evidence for a new output
+            // witness. Preserve the last qualified event and its original expiry.
+            if self.record_receipt_locked(&mut clock, &receipt, now).is_some()
+                && generation > clock.peer_witness
+            {
+                clock.peer_witness = generation;
+                clock.peer_witness_withdrawn = false;
+                clock.peer_evidence_epoch = clock.peer_evidence_epoch.wrapping_add(1);
+                let epoch = clock.peer_evidence_epoch;
+                clock.peer_latest.as_mut().unwrap().evidence_epoch = epoch;
+            }
+            return;
+        }
         if generation > clock.peer_witness {
             clock.retire_peer_receipt();
             clock.peer_witness = generation;
@@ -1667,10 +1697,7 @@ impl Measurement {
                     !conflict && peer.capture_scope == capture && peer.evidence_epoch == epoch
                 });
             }
-            Timing::Sample(_, receipt) => {
-                self.record_receipt_locked(&mut clock, &receipt, now);
-            }
-            Timing::Unavailable => unreachable!(),
+            Timing::Sample(_, _) | Timing::Unavailable => unreachable!(),
         }
     }
 
@@ -1685,13 +1712,17 @@ impl Measurement {
         let source_time = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
         let lower_ns = u64::from(u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?));
         let upper_ns = u64::from(u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?));
+        let before = u64::from(u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?));
+        let after = u64::from(u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?));
+        let earliest_remote = observed.checked_sub(before)?;
+        let latest_remote = observed.checked_add(after)?;
         let capture_scope = self.capture_after.load(Acquire);
         if self.handoff.clock_conflict.load(Relaxed)
             || clock.clock_boundary.as_ref().is_some_and(|cut| {
                 // The receipt gives local capture and remote device centers,
                 // but omits the capture uncertainty.
                 source_time.saturating_sub(MAX_CAPTURE_UNCERTAINTY_NS) <= cut.local
-                    || observed <= cut.remote
+                    || earliest_remote <= cut.remote
             })
             || source_time < capture_scope
             // Same-peer reauthentication does not retire capture or its
@@ -1709,8 +1740,10 @@ impl Measurement {
         {
             return None;
         }
-        if upper_ns > MAX_SAMPLE_AGE_NS
+        if bytes.len() != RECEIPT_BYTES || upper_ns > MAX_SAMPLE_AGE_NS
             || i128::from(upper_ns.checked_sub(lower_ns)?) > MAX_INTERVAL_NS
+            || i128::from(before + after) > MAX_INTERVAL_NS
+            || (lower_ns > 0 && before + after > upper_ns - lower_ns)
         {
             return None;
         }
@@ -1723,24 +1756,30 @@ impl Measurement {
         } else {
             source + i128::from(lower_ns)
         };
-        let mut local_latest = (source + i128::from(upper_ns)).min(i128::from(now));
-        if let Some((lower, upper)) = clock.offset_at(now, 0) {
+        let capture_latest = source + i128::from(upper_ns);
+        let mut local_latest = capture_latest.min(i128::from(now));
+        // The remote hardware had already reached the nominal coordinate before
+        // issuing this report. Its uncertainty may cross now; its center cannot.
+        let mut nominal_earliest = local_earliest + i128::from(minimum_local_span(before));
+        let mut nominal_latest = (capture_latest - i128::from(minimum_local_span(after))).min(i128::from(now));
+        if let Some((lower, upper)) = clock.offset_at(now, now) {
             if lower > upper {
                 return None;
             }
             // A fresh event is at most one freshness window behind the receipt.
             // Project the peer clock over that window and intersect both witnesses.
             let drift = drift_allowance(MAX_ANCHOR_AGE_NS);
-            let observed = i128::from(observed);
-            local_earliest = local_earliest.max(observed - upper - drift);
-            local_latest = local_latest.min(observed - lower + drift);
+            local_earliest = local_earliest.max(i128::from(earliest_remote) - upper - drift);
+            local_latest = local_latest.min(i128::from(latest_remote) - lower + drift);
+            nominal_earliest = nominal_earliest.max(i128::from(observed) - upper - drift);
+            nominal_latest = nominal_latest.min(i128::from(observed) - lower + drift);
         } else if !self.peer_support.load(Acquire) {
             return None;
         }
-        if local_earliest > local_latest {
+        if local_earliest > local_latest || nominal_earliest > nominal_latest {
             return None;
         }
-        let expiry = u64::try_from(local_earliest + i128::from(MAX_ANCHOR_AGE_NS)).ok()?;
+        let expiry = u64::try_from(local_earliest + i128::from(MIRRORED_LIFETIME_NS)).ok()?;
         if now >= expiry {
             return None;
         }
@@ -1750,6 +1789,7 @@ impl Measurement {
             observed,
             source_time,
             received_at: now,
+            earliest_local: local_earliest,
             proof_probe_send: clock.latest_probe_send,
             reading: LatencyReading {
                 bounds: LatencyBounds { lower_ns, upper_ns },
@@ -1788,7 +1828,7 @@ impl Measurement {
             let expiry = timing_origin.checked_add(peer.reading.expires_at_ns)?;
             // The conservative bound may precede this session. Convert to absolute
             // monotonic time before flooring at boot, which no presentation predates.
-            let earliest = expiry.saturating_sub(MAX_ANCHOR_AGE_NS);
+            let earliest = u64::try_from((i128::from(timing_origin) + peer.earliest_local).max(0)).ok()?;
             // A clock break can retain a proven earlier observation. Its
             // original scope remains visible until it expires or is retired.
             scope.epoch = peer.evidence_epoch;
@@ -1943,7 +1983,7 @@ mod tests {
         };
         for sender_total in [99_900_000, 100_100_000] {
             let row =
-                join_enqueue_timing(939 * MS, 941 * MS, 1_000 * MS, 2 * MS, exact(sender_total))
+                join_enqueue_timing(939 * MS, 941 * MS, 1_000 * MS, [2 * MS; 2], exact(sender_total))
                     .unwrap();
             assert!(row.total.lower_ns <= 100 * MS && row.total.upper_ns >= 100 * MS);
             assert!(
@@ -1957,7 +1997,7 @@ mod tests {
                 }
             );
         }
-        let overlap = join_enqueue_timing(99, 105, 100, 2, exact(40)).unwrap();
+        let overlap = join_enqueue_timing(99, 105, 100, [2; 2], exact(40)).unwrap();
         assert_eq!(
             overlap.after_enqueue,
             LatencyBounds {
@@ -1972,7 +2012,7 @@ mod tests {
             (0, 1, u64::MAX, 1, 8),
             (0, 1, 1, 5, 8),
         ] {
-            assert!(join_enqueue_timing(a, b, p, u, exact(total)).is_none());
+            assert!(join_enqueue_timing(a, b, p, [u; 2], exact(total)).is_none());
         }
     }
 
@@ -1985,7 +2025,7 @@ mod tests {
                 (enqueue - enqueue_radius) * MS,
                 (enqueue + enqueue_radius) * MS,
                 presented * MS,
-                device_radius * MS,
+                [device_radius * MS; 2],
                 LatencyBounds {
                     lower_ns: (center - 2) * MS,
                     upper_ns: (center + 2) * MS,
@@ -2030,7 +2070,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 9,
             time_ns: 1170 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         {
             let _held = clock.clock.lock().unwrap();
@@ -2097,7 +2138,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1170 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         let submit = || {
             let _held = clock.clock.lock().unwrap();
@@ -2120,7 +2162,7 @@ mod tests {
                 upper_ns: 83_073_000
             }
         );
-        assert_eq!(reading.expires_at_ns, 2670 * MS);
+        assert_eq!(reading.expires_at_ns, 2668 * MS);
         assert!(clock.latest(4, 2670 * MS).is_none());
     }
 
@@ -2144,7 +2186,8 @@ mod tests {
                 DeviceFrameTime {
                     frame_offset: 0,
                     time_ns: at * MS,
-                    uncertainty_ns: 2 * MS,
+                    before_ns: 2 * MS,
+                    after_ns: 2 * MS,
                 },
                 (at + 2) * MS,
             )
@@ -2198,7 +2241,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1170 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         {
             let _busy = clock.clock.lock().unwrap();
@@ -2208,7 +2252,8 @@ mod tests {
                         tag,
                         DeviceFrameTime {
                             time_ns: device.time_ns + i as u64,
-                            uncertainty_ns: 55 * MS,
+                            before_ns: 55 * MS,
+                            after_ns: 55 * MS,
                             ..device
                         },
                         1175 * MS
@@ -2272,7 +2317,8 @@ mod tests {
             let device = DeviceFrameTime {
                 frame_offset: 0,
                 time_ns: 1170 * MS,
-                uncertainty_ns: 2 * MS,
+                before_ns: 2 * MS,
+                after_ns: 2 * MS,
             };
             {
                 let _held = clock.clock.lock().unwrap();
@@ -2326,7 +2372,8 @@ mod tests {
                 let device = DeviceFrameTime {
                     frame_offset: 0,
                     time_ns: device_time * MS,
-                    uncertainty_ns: 2 * MS,
+                    before_ns: 2 * MS,
+                    after_ns: 2 * MS,
                 };
                 let held = busy.then(|| m.clock.lock().unwrap());
                 m.present(tag, device, now * MS);
@@ -2335,7 +2382,7 @@ mod tests {
             };
             probe([1_000_000, 1_039_000, 1_040_000, 1_041_000]);
             let old = submit(920, 1, 990, 1041);
-            assert_eq!(old.expires_at_ns, 2490 * MS);
+            assert_eq!(old.expires_at_ns, 2488 * MS);
             assert!(m
                 .record_receipt(&receipt(1039, 969, 65, 75), 1041 * MS)
                 .is_some());
@@ -2364,7 +2411,7 @@ mod tests {
 
             let new = submit(1178, 1, 1250, 1300); // true new-domain offset is -2 ms
             assert!(new.bounds.lower_ns <= 70 * MS && new.bounds.upper_ns >= 70 * MS);
-            assert_eq!(new.expires_at_ns, 2750 * MS);
+            assert_eq!(new.expires_at_ns, 2748 * MS);
             assert!(m
                 .record_receipt(&receipt(1388, 1320, 65, 75), 1400 * MS)
                 .is_some());
@@ -2395,7 +2442,8 @@ mod tests {
             let device = DeviceFrameTime {
                 frame_offset: 0,
                 time_ns: at * MS,
-                uncertainty_ns: 2 * MS,
+                before_ns: 2 * MS,
+                after_ns: 2 * MS,
             };
             m.present(tag, device, (at + 2) * MS)
         };
@@ -2420,7 +2468,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: at * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         m.present(tag, device, (at + 2) * MS)
     }
@@ -2439,7 +2488,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1170 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         assert!(m.present_for_diagnostic(
             tag, device, 1172 * MS,
@@ -2597,7 +2647,7 @@ mod tests {
         assert_eq!(snapshot.scope.route, 6);
         let reading = snapshot.observation.unwrap();
         assert_eq!(reading.event.id, 1190 * MS);
-        assert_eq!(reading.reading.expires_at_ns, 1190 * MS + MAX_ANCHOR_AGE_NS);
+        assert_eq!(reading.reading.expires_at_ns, 1188 * MS + MAX_ANCHOR_AGE_NS);
         assert!(clock_frame(&m, 1100, 1181).is_none());
         let (Timing::Sample(_, receipt), _) = m.feedback_timing(1, 4, || 1201 * MS)
         else { panic!("new generation marker was lost"); };
@@ -2644,7 +2694,7 @@ mod tests {
                 cursor: 0, epoch: 0, route_epoch: 5,
                 timing: CaptureTiming { time_ns: 1100 * MS, uncertainty_ns: MS },
             },
-            DeviceFrameTime { frame_offset: 0, time_ns: cutoff, uncertainty_ns: 2 * MS },
+            DeviceFrameTime { frame_offset: 0, time_ns: cutoff, before_ns: 2 * MS, after_ns: 2 * MS},
             1182 * MS,
         ).is_some(), "existing structural reset permits the same hardware stamp");
         m.defer_output_change(cutoff, true);
@@ -2681,7 +2731,7 @@ mod tests {
             route_epoch: 4,
             timing: CaptureTiming { time_ns: 920 * MS, uncertainty_ns: MS },
         };
-        let frame = DeviceFrameTime { frame_offset: 0, time_ns: 990 * MS, uncertainty_ns: 2 * MS };
+        let frame = DeviceFrameTime { frame_offset: 0, time_ns: 990 * MS, before_ns: 2 * MS, after_ns: 2 * MS };
         m.present(tag, frame, 1041 * MS).unwrap();
         let old = m.latest(4, 1041 * MS).unwrap();
         let (Timing::Sample(first, offered), token) =
@@ -2717,7 +2767,7 @@ mod tests {
         m.record_feedback_timing(1, Timing::Sample(1, original), 1270 * MS);
         let sample = |link, now| m.peer_presentation_snapshot(|| link, || now, 0, 0).observation;
         let old = sample(1, 1270 * MS).unwrap();
-        assert_eq!(old.reading.expires_at_ns, 2749 * MS);
+        assert_eq!(old.reading.expires_at_ns, 1249 * MS + MIRRORED_LIFETIME_NS);
         m.record_feedback_timing(1, Timing::Keep(1), 1500 * MS);
         assert_eq!(sample(1, 1500 * MS), Some(old));
         m.record_feedback_timing(1, Timing::Sample(1, original), 1600 * MS);
@@ -2735,7 +2785,7 @@ mod tests {
         m.record_feedback_timing(2, Timing::Sample(2, fresh), 1471 * MS);
         let replacement = sample(2, 1471 * MS).unwrap();
         assert_eq!(replacement.event.source_time, 1401 * MS);
-        assert_eq!(replacement.reading.expires_at_ns, 2950 * MS);
+        assert_eq!(replacement.reading.expires_at_ns, 1450 * MS + MIRRORED_LIFETIME_NS);
         m.capture_after.store(1402 * MS, Release);
         m.clear_peer_receipt();
         m.record_feedback_timing(2, Timing::Keep(2), 1500 * MS);
@@ -2753,13 +2803,13 @@ mod tests {
         assert!(clock_frame(&m, 1000, 1050).is_some());
         let snap = |now| m.presentation_snapshot(|| 4, || now * MS, 0, 0);
         let original = snap(1060);
-        assert_eq!(original.observation.unwrap().reading.expires_at_ns, 2550 * MS);
+        assert_eq!(original.observation.unwrap().reading.expires_at_ns, 2548 * MS);
 
         trip(&m, [1100, 1101, 1102, 1103]);
         trip(&m, [1200, 1301, 1302, 1203]);
         assert_eq!(snap(1210), original);
-        assert_eq!(snap(2549), original);
-        let expired = snap(2550);
+        assert_eq!(snap(2547), original);
+        let expired = snap(2548);
         assert_eq!(expired.observation, None);
         assert_eq!(expired.scope.route, original.scope.route);
         assert_ne!(expired.scope.epoch, original.scope.epoch);
@@ -2801,7 +2851,7 @@ mod tests {
             assert!(bounds.lower_ns <= 70 * MS && bounds.upper_ns >= 70 * MS);
             assert_eq!(
                 m.latest(4, (at + 2) * MS).unwrap().expires_at_ns,
-                (at + 1500) * MS
+                (at + 1498) * MS
             );
         }
     }
@@ -2878,7 +2928,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 970 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         // Old capture at local 900 and old device event at 970. The later
         // ambiguous probe wrongly narrows this delayed report below 70 ms.
@@ -2918,7 +2969,7 @@ mod tests {
         bytes[..8].copy_from_slice(&(presentation_ms * MS).to_le_bytes());
         bytes[8..16].copy_from_slice(&(capture_ms * MS).to_le_bytes());
         bytes[16..20].copy_from_slice(&(lower_ms * MS as u32).to_le_bytes());
-        bytes[20..].copy_from_slice(&(upper_ms * MS as u32).to_le_bytes());
+        bytes[20..24].copy_from_slice(&(upper_ms * MS as u32).to_le_bytes());
         bytes
     }
 
@@ -2945,7 +2996,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 2370 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         clock.present(tag, device, 2372 * MS).unwrap();
         assert!(scopes(2372 * MS).0.observation.is_some());
@@ -2976,7 +3028,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1_120 * MS,
-            uncertainty_ns: MS,
+            before_ns: MS,
+            after_ns: MS,
         };
         let bounds = receiver.present(tag, device, 1_130 * MS).unwrap();
         let receiver_snapshot =
@@ -3000,7 +3053,7 @@ mod tests {
         );
         assert_eq!(
             observation.reading.expires_at_ns,
-            6_120 * MS + MAX_ANCHOR_AGE_NS
+            6_119 * MS + MAX_ANCHOR_AGE_NS
         );
         assert_eq!(receiver_snapshot(4, 1_400 * MS), rx);
         assert_eq!(
@@ -3066,11 +3119,11 @@ mod tests {
         );
         assert_eq!(
             before_session.reading.expires_at_ns,
-            120 * MS + MAX_ANCHOR_AGE_NS
+            120 * MS + MIRRORED_LIFETIME_NS
         );
         let at_boot = observation(30 * MS);
         assert_eq!(at_boot.event.origin, LatencyOrigin::MappedEarliest(0));
-        assert_eq!(at_boot.reading.expires_at_ns, MAX_ANCHOR_AGE_NS - 50 * MS);
+        assert_eq!(at_boot.reading.expires_at_ns, MIRRORED_LIFETIME_NS - 50 * MS);
     }
 
     #[test]
@@ -3220,13 +3273,15 @@ mod tests {
         let valid = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1_120 * MS,
-            uncertainty_ns: MS,
+            before_ns: MS,
+            after_ns: MS,
         };
         assert!(clock.present(tag, valid, 1_300 * MS).is_some());
         let original = clock.latest(64, 1_300 * MS).unwrap();
         let invalid = DeviceFrameTime {
             time_ns: 1_130 * MS,
-            uncertainty_ns: 60 * MS,
+            before_ns: 60 * MS,
+            after_ns: 60 * MS,
             ..valid
         };
         assert!(clock.present(tag, invalid, 1_310 * MS).is_none());
@@ -3292,7 +3347,7 @@ mod tests {
     #[test]
     fn receipt_uses_both_clock_witnesses_to_date_the_original_event() {
         let report = receipt(2_200, 2_130, 69, 71);
-        for arrival in [3_590, 3_650, 3_698] {
+        for arrival in [3_590, 3_650, 3_697] {
             let clock = Measurement::default();
             trip(&clock, [3_490, 3_580, 3_581, 3_582]);
             // The reverse clock alone places presentation as early as 2108 ms.
@@ -3301,7 +3356,7 @@ mod tests {
             let reading = clock.latest_peer(arrival * MS).unwrap();
             assert_eq!(reading.bounds.lower_ns, 69 * MS);
             assert_eq!(reading.bounds.upper_ns, 71 * MS);
-            assert_eq!(reading.expires_at_ns, 3_699 * MS);
+            assert_eq!(reading.expires_at_ns, 2_199 * MS + MIRRORED_LIFETIME_NS);
             assert_eq!(clock.latest_peer(3_699 * MS), None);
         }
         let clock = Measurement::default();
@@ -3359,7 +3414,8 @@ mod tests {
                 DeviceFrameTime {
                     frame_offset: 0,
                     time_ns: 2_610 * MS,
-                    uncertainty_ns: MS,
+                    before_ns: MS,
+                    after_ns: MS,
                 },
                 2_640 * MS,
             )
@@ -3369,13 +3425,13 @@ mod tests {
         assert!(bounds.upper_ns >= delay);
         let report = receiver.receipt(64, 2_640 * MS).unwrap();
         let now = 2_590 * MS;
-        assert!(sender.clock.lock().unwrap().offset_at(now, 0).is_none());
+        assert!(sender.clock.lock().unwrap().offset_at(now, now).is_none());
         assert_eq!(sender.record_receipt(&report, now), Some(()));
         let reading = sender.latest_peer(now).unwrap();
         assert_eq!(reading.bounds, bounds);
         assert_eq!(
             reading.expires_at_ns,
-            capture_time + bounds.lower_ns + MAX_ANCHOR_AGE_NS
+            capture_time + bounds.lower_ns + MIRRORED_LIFETIME_NS
         );
         assert!(reading.expires_at_ns <= actual_presentation_time + MAX_ANCHOR_AGE_NS);
         assert!(sender
@@ -3396,7 +3452,7 @@ mod tests {
         assert_eq!(clock.record_receipt(&report, now), Some(()));
         assert_eq!(
             clock.latest_peer(now).unwrap().expires_at_ns,
-            2_560 * MS - MAX_CAPTURE_UNCERTAINTY_NS + MAX_ANCHOR_AGE_NS
+            2_560 * MS - MAX_CAPTURE_UNCERTAINTY_NS + MIRRORED_LIFETIME_NS
         );
         assert!(clock
             .record_receipt(&receipt(2_611, 2_580, 20, 30), now)
@@ -3410,7 +3466,7 @@ mod tests {
 
         trip(&clock, [2_500, 2_502, 2_503, 2_510]);
         trip(&clock, [2_550, 2_601, 2_602, 2_560]);
-        let (lower, upper) = clock.clock.lock().unwrap().offset_at(now, 0).unwrap();
+        let (lower, upper) = clock.clock.lock().unwrap().offset_at(now, now).unwrap();
         assert!(lower > upper);
         assert!(clock
             .record_receipt(&receipt(2_611, 2_565, 0, 15), now)
@@ -3434,14 +3490,15 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1_170 * MS,
-            uncertainty_ns: 2 * MS,
+            before_ns: 2 * MS,
+            after_ns: 2 * MS,
         };
         assert!(clock.present(tag, device, 1_172 * MS).is_none());
         assert!(clock.latest(4, 1_172 * MS).is_none());
         trip(&clock, [1_220, 1_223, 1_224, 1_227]);
         let reading = clock.latest(4, 1_227 * MS).unwrap();
         assert!((reading.bounds.lower_ns..=reading.bounds.upper_ns).contains(&(70 * MS)));
-        assert_eq!(reading.expires_at_ns, 2_670 * MS);
+        assert_eq!(reading.expires_at_ns, 2_668 * MS);
         assert!(clock.latest(4, 2_670 * MS).is_none());
         assert!(clock.latest(5, 1_227 * MS).is_none());
         assert_eq!(
@@ -3466,7 +3523,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1_120 * MS,
-            uncertainty_ns: MS,
+            before_ns: MS,
+            after_ns: MS,
         };
         assert!(clock.present(tag, device, 1_130 * MS).is_none());
         clock.reset_playback_route(5);
@@ -3523,7 +3581,8 @@ mod tests {
         let device = |ms: u64| DeviceFrameTime {
             frame_offset: 0,
             time_ns: ms * MS,
-            uncertainty_ns: MS,
+            before_ns: MS,
+            after_ns: MS,
         };
         for ms in [
             1105, 1101, 1101, 1110, 1109, 1107, 1106, 1103, 1104, 1102, 1108,
@@ -3562,7 +3621,8 @@ mod tests {
         let device = DeviceFrameTime {
             frame_offset: 0,
             time_ns: 1_120 * MS,
-            uncertainty_ns: MS,
+            before_ns: MS,
+            after_ns: MS,
         };
         assert!(clock.present(tag, device, 1_300 * MS).is_none());
         trip(&clock, [1_000, 1_051, 1_052, 1_015]);
@@ -3630,7 +3690,8 @@ mod tests {
                 let device = DeviceFrameTime {
                     frame_offset: 0,
                     time_ns: presented,
-                    uncertainty_ns: 2 * MS,
+                    before_ns: 2 * MS,
+                    after_ns: 2 * MS,
                 };
                 let bounds = clock
                     .present(tag, device, presented)
@@ -3641,7 +3702,7 @@ mod tests {
                     .clock
                     .lock()
                     .unwrap()
-                    .offset_at(presented, 2 * MS)
+                    .offset_at(presented - 2 * MS, presented + 2 * MS)
                     .unwrap();
                 for time in [presented - 2 * MS, presented + 2 * MS] {
                     assert!((lo..=hi).contains(&(i128::from(remote(time)) - i128::from(time))));
@@ -3654,7 +3715,7 @@ mod tests {
     fn historical_offset_conflicts_retire_and_a_probe_pause_restarts_wide() {
         for shifted in [30, 70] {
             let clock = Measurement::default();
-            let offset_at = |ms| clock.clock.lock().unwrap().offset_at(ms * MS, 0);
+            let offset_at = |ms| clock.clock.lock().unwrap().offset_at(ms * MS, ms * MS);
             trip(&clock, [1_000, 1_050, 1_051, 1_001]);
             // The sharp probe leaves the raw window. The broad paths that follow
             // allow both the original offset and the later step on their own.
@@ -3873,7 +3934,7 @@ mod tests {
                     epoch: 0,
                     route_epoch: 4,
                 };
-                let frame = DeviceFrameTime { frame_offset: 0, time_ns: presented, uncertainty_ns: MS };
+                let frame = DeviceFrameTime { frame_offset: 0, time_ns: presented, before_ns: MS, after_ns: MS };
                 let reading = clock.present(tag, frame, presented);
                 if i == 0 {
                     assert!(reading.is_none(), "one broad exchange cannot qualify the frame");
@@ -3881,7 +3942,7 @@ mod tests {
                     let bounds = reading.expect("complementary fresh clock evidence");
                     assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(80 * MS)));
                     assert!(bounds.upper_ns - bounds.lower_ns < 20 * MS);
-                    assert_eq!(clock.latest(4, presented).unwrap().expires_at_ns, presented + MAX_ANCHOR_AGE_NS);
+                    assert_eq!(clock.latest(4, presented).unwrap().expires_at_ns, presented - MS + MAX_ANCHOR_AGE_NS);
                 }
             }
         }
@@ -3945,7 +4006,7 @@ mod tests {
                 epoch: 0,
                 route_epoch: 4,
             };
-            let frame = DeviceFrameTime { frame_offset: 0, time_ns: at, uncertainty_ns: 8 * MS };
+            let frame = DeviceFrameTime { frame_offset: 0, time_ns: at, before_ns: 8 * MS, after_ns: 8 * MS };
             let bounds = clock.present(tag, frame, at).expect("short-anchor chain remains usable");
             assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(80 * MS)));
         }
@@ -3967,4 +4028,157 @@ mod tests {
         let bounds = clock_frame(&clock, 2_320, 2_250).expect("two post-step short anchors recover");
         assert!((bounds.lower_ns..=bounds.upper_ns).contains(&(80 * MS)));
     }
+    #[test]
+    fn asymmetric_hardware_endpoints_keep_distinct_ids_and_original_deadlines() {
+        const PAD: u64 = 2_020_834;
+        let lower = 1_000 * MS - PAD;
+        let upper = 1_050 * MS + PAD;
+        let receiver = Measurement::default();
+        receiver.bind_feedback_link(1, 0, false);
+        receiver.reset_playback_route(4);
+        trip(&receiver, [950, 951, 951, 952]);
+        let sender = Measurement::default();
+        sender.bind_feedback_link(1, 0, false);
+        trip(&sender, [950, 951, 951, 952]);
+
+        for (t, capture) in [(1_001, 916), (1_049, 1_029)] {
+            let time_ns = t * MS;
+            let device = DeviceFrameTime {
+                frame_offset: 0, time_ns, before_ns: time_ns - lower, after_ns: upper - time_ns,
+            };
+            let tag = LocatedTag { cursor: 0, route_epoch: 4, epoch: 0,
+                timing: CaptureTiming { time_ns: capture * MS, uncertainty_ns: MS } };
+            let now = 1_055 * MS;
+            let bounds = receiver.present(tag, device, now).expect("bounded interior");
+            assert!((upper - lower..=100 * MS).contains(&(bounds.upper_ns - bounds.lower_ns))
+                    || (capture == 1_029 && bounds.lower_ns == 0));
+            assert!(bounds.lower_ns <= lower.saturating_sub(capture * MS));
+            assert!(bounds.upper_ns >= upper - capture * MS);
+            let rx = receiver.presentation_snapshot(|| 4, || now, 1, 0).observation.unwrap();
+            assert_eq!(rx.event.id, time_ns);
+            assert_eq!(rx.reading.expires_at_ns, lower + MAX_ANCHOR_AGE_NS);
+            assert_eq!(receiver.latest(4, rx.reading.expires_at_ns - 1), Some(rx.reading));
+            assert_eq!(receiver.latest(4, rx.reading.expires_at_ns), None);
+
+            let (sample, _) = receiver.feedback_timing(1, 4, || now);
+            let mut wire = [0; crate::feedback_wire::SAMPLE_BYTES];
+            let bytes = sample.encode([0; 4], &mut wire);
+            assert_eq!(bytes.len(), 45);
+            let parsed = Timing::decode(bytes).unwrap();
+            let Timing::Sample(_, receipt) = parsed else { panic!("missing event"); };
+            assert_eq!(u32::from_le_bytes(receipt[24..28].try_into().unwrap()) as u64, time_ns - lower);
+            assert_eq!(u32::from_le_bytes(receipt[28..32].try_into().unwrap()) as u64, upper - time_ns);
+            sender.record_feedback_timing(1, parsed, now);
+            let peer = sender.peer_presentation_snapshot(|| 1, || now, 2, 0).observation.unwrap();
+            assert_eq!((peer.event.id, peer.event.source_time), (time_ns, capture * MS));
+            assert_eq!(peer.reading.bounds, bounds);
+            let LatencyOrigin::MappedEarliest(earliest) = peer.event.origin else { panic!("missing mapped origin"); };
+            assert!(earliest <= lower);
+            assert_eq!(peer.reading.expires_at_ns, earliest + MIRRORED_LIFETIME_NS);
+            sender.record_feedback_timing(1, parsed, now + 5 * MS);
+            assert_eq!(sender.latest_peer(peer.reading.expires_at_ns - 1), Some(peer.reading));
+            assert_eq!(sender.latest_peer(peer.reading.expires_at_ns), None);
+        }
+    }
+
+    #[test]
+    fn envelope_rejects_imprecise_withdrawn_and_impossible_samples() {
+        let receiver = Measurement::default();
+        receiver.reset_playback_route(4);
+        trip(&receiver, [950, 951, 951, 952]);
+        let tag = LocatedTag { cursor: 0, route_epoch: 4, epoch: 0,
+            timing: CaptureTiming { time_ns: 950 * MS, uncertainty_ns: MS } };
+        let device = DeviceFrameTime {
+            frame_offset: 0, time_ns: 1_025 * MS, before_ns: 25 * MS, after_ns: 25 * MS,
+        };
+        assert!(receiver.present(tag, DeviceFrameTime { after_ns: 75 * MS, ..device }, 1_060 * MS).is_none());
+        assert!(receiver.latest(4, 1_060 * MS).is_none());
+        receiver.invalidate_at(|| 1_001 * MS);
+        assert!(receiver.present(tag, device, 1_060 * MS).is_none());
+
+        let sender = Measurement::default();
+        sender.bind_feedback_link(1, 0, false);
+        trip(&sender, [950, 951, 951, 952]);
+        sender.record_feedback_timing(1, Timing::Sample(3, receipt(1000, 950, 48, 52)), 1_060 * MS);
+        let first = sender.peer_presentation_snapshot(|| 1, || 1_060 * MS, 2, 0);
+        assert!(first.observation.is_some());
+        for (before, after) in [(2 * MS, 3 * MS), (101 * MS, 0), (0, 101 * MS)] {
+            let mut invalid = receipt(1010, 960, 48, 52);
+            invalid[24..28].copy_from_slice(&(before as u32).to_le_bytes());
+            invalid[28..32].copy_from_slice(&(after as u32).to_le_bytes());
+            sender.record_feedback_timing(1, Timing::Sample(4, invalid), 1_065 * MS);
+            assert_eq!(sender.peer_presentation_snapshot(|| 1, || 1_065 * MS, 2, 0), first);
+        }
+    }
+
+    #[test]
+    fn an_early_envelope_endpoint_cannot_admit_a_future_nominal_event() {
+        for reverse in [false, true] {
+            let sender = Measurement::default();
+            sender.bind_feedback_link(1, 0, false);
+            if reverse {
+                trip(&sender, [950, 951, 951, 952]);
+            } else {
+                sender.peer_support.store(true, Release);
+            }
+            sender.record_feedback_timing(1, Timing::Sample(3, receipt(1000, 950, 48, 52)), 1_060 * MS);
+            let snap = || sender.peer_presentation_snapshot(|| 1, || 1_060 * MS, 2, 0);
+            let first = snap();
+            assert!(first.observation.is_some());
+            let mut future = receipt(1_100, 1_000, 47, 103);
+            future[24..28].copy_from_slice(&(50 * MS as u32).to_le_bytes());
+            sender.record_feedback_timing(1, Timing::Sample(4, future), 1_060 * MS);
+            assert_eq!(snap(), first);
+
+            if reverse {
+                // Capture alone permits the center. The independent offset
+                // still puts the claimed nominal coordinate after receipt.
+                let mut future = receipt(1_100, 970, 38, 105);
+                future[24..28].copy_from_slice(&(50 * MS as u32).to_le_bytes());
+                sender.record_feedback_timing(1, Timing::Sample(4, future), 1_060 * MS);
+                assert_eq!(snap(), first);
+            }
+
+            // The nominal is in the past though the latest credible endpoint
+            // extends beyond receipt. Clamp the endpoint, not the center evidence.
+            let mut live = receipt(1_050, 990, 49, 93);
+            live[24..28].copy_from_slice(&(10 * MS as u32).to_le_bytes());
+            live[28..32].copy_from_slice(&(30 * MS as u32).to_le_bytes());
+            sender.record_feedback_timing(1, Timing::Sample(4, live), 1_060 * MS);
+            assert_eq!(snap().observation.unwrap().event.id, 1_050 * MS);
+        }
+    }
+
+    #[test]
+    fn mirrored_expiry_precedes_the_receiver_deadline_at_both_drift_limits() {
+        let scale = 1_000_000_i128;
+        for slope in [scale - RELATIVE_DRIFT_PPM, scale + RELATIVE_DRIFT_PPM] {
+            // Remote clock is an exactly affine function of local time.
+            let remote = |local: u64| (i128::from(local) * slope / scale) as u64;
+            let sender = Measurement::default();
+            sender.bind_feedback_link(1, 0, false);
+            let start = 2_000 * MS;
+            assert!(sender.begin_exchange(0, start));
+            sender.record_exchange([start, remote(start + MS), remote(start + MS), start + 2 * MS]);
+            let truth_lower = 2_100 * MS;
+            let truth_upper = truth_lower + 50 * MS;
+            let t = remote(truth_lower + 49 * MS);
+            let mut sample = receipt(0, 2_075, 22, 78);
+            sample[..8].copy_from_slice(&t.to_le_bytes());
+            sample[24..28].copy_from_slice(&u32::try_from(t - remote(truth_lower)).unwrap().to_le_bytes());
+            sample[28..].copy_from_slice(&u32::try_from(remote(truth_upper) - t).unwrap().to_le_bytes());
+            sender.record_feedback_timing(1, Timing::Sample(1, sample), 2_160 * MS);
+            let p = sender.peer_presentation_snapshot(|| 1, || 2_160 * MS, 1, 0).observation.unwrap();
+            let LatencyOrigin::MappedEarliest(earliest) = p.event.origin else { unreachable!() };
+            assert!(earliest <= truth_lower);
+            assert!(remote(p.reading.expires_at_ns) <= remote(truth_lower) + MAX_ANCHOR_AGE_NS);
+            assert_eq!(sender.latest_peer(p.reading.expires_at_ns - 1), Some(p.reading));
+            assert!(sender.latest_peer(p.reading.expires_at_ns).is_none());
+        }
+    }
+
 }
+
+#[cfg(test)]
+#[path = "latency/aaudio_coverage.rs"]
+mod aaudio_coverage;

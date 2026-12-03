@@ -1843,6 +1843,7 @@ internal class BridgeScreen(
         val players = media.players
         val owner = lastState.remoteMediaOwner
         val message = when (media.status) {
+            RemoteMediaStatus.PENDING -> "Waiting for the player…"
             RemoteMediaStatus.UNAVAILABLE -> "Player action unavailable"
             RemoteMediaStatus.FAILED -> "Player action failed"
             RemoteMediaStatus.TIMED_OUT -> "Player did not respond"

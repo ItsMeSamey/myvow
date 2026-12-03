@@ -216,7 +216,8 @@ impl Observation {
         Some(DeviceFrameTime {
             frame_offset,
             time_ns,
-            uncertainty_ns,
+            before_ns: uncertainty_ns,
+            after_ns: uncertainty_ns,
         })
     }
 
@@ -798,8 +799,8 @@ mod tests {
         let marker = bytes_at_ms(75);
         let stamp = info.playback_stamp(marker, 3, 980 * MS, 998 * MS).unwrap();
         assert_eq!(stamp.time_ns, 988 * MS);
-        assert!(stamp.time_ns - stamp.uncertainty_ns > 980 * MS);
-        assert!(stamp.time_ns + stamp.uncertainty_ns < 998 * MS);
+        assert!(stamp.time_ns - stamp.before_ns > 980 * MS);
+        assert!(stamp.time_ns + stamp.after_ns < 998 * MS);
         assert!(info
             .playback_stamp(marker, 3, 980 * MS, 1001 * MS)
             .is_none());
@@ -821,7 +822,8 @@ mod tests {
             .unwrap();
         assert_eq!(stamp.frame_offset, 37);
         assert_eq!(stamp.time_ns, 988 * MS);
-        assert_eq!(stamp.uncertainty_ns, 6 * MS + FRAME_NS_CEILING + 1000);
+        assert_eq!(stamp.before_ns, 6 * MS + FRAME_NS_CEILING + 1000);
+        assert_eq!(stamp.after_ns, stamp.before_ns);
         // A write can already have reached the PA queue while remaining in its sink buffer.
         assert!(info
             .playback_stamp(bytes_at_ms(90), 0, 955 * MS, 955 * MS)

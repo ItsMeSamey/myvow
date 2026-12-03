@@ -2,7 +2,7 @@
 use crate::quality;
 
 pub(crate) const METRIC_BYTES: usize = 4;
-pub(crate) const RECEIPT_BYTES: usize = 24;
+pub(crate) const RECEIPT_BYTES: usize = 32;
 pub(crate) const SHORT_BYTES: usize = METRIC_BYTES + 1 + 8;
 pub(crate) const SAMPLE_BYTES: usize = SHORT_BYTES + RECEIPT_BYTES;
 
@@ -35,18 +35,17 @@ impl Timing {
     }
 
     #[cfg(any(feature = "audio-latency", test))]
-    pub(crate) fn decode(bytes: &[u8]) -> Self {
-        let Some(header) = bytes.get(..SHORT_BYTES) else {
-            return Self::Unavailable;
-        };
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let header = bytes.get(..SHORT_BYTES)?;
         let generation = u64::from_le_bytes(header[METRIC_BYTES + 1..].try_into().unwrap());
         match (header[METRIC_BYTES], generation, bytes.len()) {
-            (1, 1.., SHORT_BYTES) => Self::Keep(generation),
-            (2, 1.., SHORT_BYTES) => Self::Withdraw(generation),
+            (0, 0, SHORT_BYTES) => Some(Self::Unavailable),
+            (1, 1.., SHORT_BYTES) => Some(Self::Keep(generation)),
+            (2, 1.., SHORT_BYTES) => Some(Self::Withdraw(generation)),
             (3, 1.., SAMPLE_BYTES) => {
-                Self::Sample(generation, bytes[SHORT_BYTES..].try_into().unwrap())
+                Some(Self::Sample(generation, bytes[SHORT_BYTES..].try_into().ok()?))
             }
-            _ => Self::Unavailable,
+            _ => None,
         }
     }
 }

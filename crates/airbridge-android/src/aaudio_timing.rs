@@ -33,6 +33,7 @@ pub(super) enum TimestampPoll {
     BufferInFlight,
     Miss,
     MissWithUnknownXruns,
+    MissWithUnconfirmedWrite,
     Unavailable,
 }
 
@@ -96,6 +97,8 @@ impl TimestampAccess {
                 TimestampPoll::Unavailable
             } else if before < 0 || after < 0 || previous_xrun < 0 {
                 TimestampPoll::MissWithUnknownXruns
+            } else if written.is_none() {
+                TimestampPoll::MissWithUnconfirmedWrite
             } else {
                 TimestampPoll::Miss
             });
@@ -236,7 +239,7 @@ impl<T: Copy> MarkerSlot<T> {
 pub(super) enum Presented {
     Pending,
     Unavailable,
-    At { time_ns: u64, uncertainty_ns: u64 },
+    At { time_ns: u64, before_ns: u64, after_ns: u64 },
 }
 
 impl Timestamp {
@@ -252,8 +255,11 @@ impl Timestamp {
 #[derive(Clone, Copy)]
 struct EarlierAnchor {
     stamp: Timestamp,
-    permits_interpolation: bool,
+    coverage: AnchorCoverage,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnchorCoverage { Interpolate, Enclose, Endpoints }
 
 /// Mapping for one live AAudio output stream. Its frame positions are never reused
 /// for another route, even if Android starts the replacement stream at frame zero.
@@ -262,6 +268,7 @@ pub(super) struct PresentationClock {
     earlier: Option<EarlierAnchor>,
     later: Option<Timestamp>,
     missed_anchor: bool,
+    gap: AnchorCoverage,
 }
 
 impl PresentationClock {
@@ -271,6 +278,7 @@ impl PresentationClock {
             earlier: None,
             later: None,
             missed_anchor: false,
+            gap: AnchorCoverage::Interpolate,
         }
     }
 
@@ -279,6 +287,8 @@ impl PresentationClock {
     }
 
     pub fn expire_interpolation(&mut self, now_ns: u64) -> bool {
+        // An in-flight write supplies no coordinate for a timestamp miss.
+        self.gap = AnchorCoverage::Endpoints;
         if self.missed_anchor || self.later.is_none_or(|stamp| stamp.is_fresh(now_ns)) {
             return false;
         }
@@ -291,6 +301,17 @@ impl PresentationClock {
     pub fn miss(&mut self) {
         self.earlier = None;
         self.missed_anchor = true;
+        self.gap = AnchorCoverage::Endpoints;
+    }
+
+    pub fn confirmed_counter_miss(&mut self) {
+        self.earlier = None;
+        self.missed_anchor = true;
+        self.gap = if self.gap == AnchorCoverage::Interpolate {
+            AnchorCoverage::Enclose
+        } else {
+            AnchorCoverage::Endpoints
+        };
     }
 
     /// Returns true when the caller must discard the cached measurement.
@@ -317,16 +338,18 @@ impl PresentationClock {
             .filter(|old| continuous && old.is_fresh(now_ns))
             .map(|stamp| EarlierAnchor {
                 stamp,
-                permits_interpolation: !self.missed_anchor,
+                coverage: if self.missed_anchor { self.gap } else { AnchorCoverage::Interpolate },
             });
         self.later = Some(stamp);
         self.missed_anchor = false;
+        self.gap = AnchorCoverage::Interpolate;
         !continuous
     }
 
     fn clear(&mut self) -> bool {
         self.earlier = None;
         self.missed_anchor = false;
+        self.gap = AnchorCoverage::Interpolate;
         self.later.take().is_some()
     }
 
@@ -362,37 +385,31 @@ impl PresentationClock {
         if marker.frame > later.frame {
             return waiting;
         }
-        let Some(earlier) = self
-            .earlier
-            // After a soft miss Android can directly timestamp the marked frame.
-            // An earlier coherent point confirms the stream and frame coordinates,
-            // but the gap supplies no interpolation evidence for other frames.
-            .filter(|anchor| anchor.permits_interpolation || marker.frame == later.frame)
-            .map(|anchor| anchor.stamp)
-            .filter(|stamp| marker.frame >= stamp.frame && stamp.is_fresh(now_ns))
+        let Some(anchor) = self.earlier.filter(|anchor|
+            marker.frame >= anchor.stamp.frame && anchor.stamp.is_fresh(now_ns))
         else {
-            // An isolated timestamp exactly on the tag may become usable on the next poll.
-            return if marker.frame == later.frame {
-                waiting
-            } else {
-                (Presented::Unavailable, false)
-            };
+            return if marker.frame == later.frame { waiting } else { (Presented::Unavailable, false) };
         };
+        let earlier = anchor.stamp;
+        let endpoint = marker.frame == earlier.frame || marker.frame == later.frame;
+        if anchor.coverage == AnchorCoverage::Endpoints && marker.frame != later.frame {
+            return (Presented::Unavailable, false);
+        }
         let Some((span_ns, frames, clock_error)) = self.timestamp_interval(earlier, later) else {
             return (Presented::Unavailable, false);
         };
         let offset = marker.frame - earlier.frame;
         let time_ns = earlier.time_ns
             + (u128::from(offset) * u128::from(span_ns) / u128::from(frames)) as u64;
-        let uncertainty_ns =
-            DEVICE_UNCERTAINTY_NS + clock_error + NANOS_PER_SECOND.div_ceil(self.sample_rate);
-        (
-            Presented::At {
-                time_ns,
-                uncertainty_ns,
-            },
-            false,
-        )
+        let padding = DEVICE_UNCERTAINTY_NS + clock_error + NANOS_PER_SECOND.div_ceil(self.sample_rate);
+        let (before_ns, after_ns) = if anchor.coverage == AnchorCoverage::Enclose && !endpoint {
+            // The failed query cannot locate an interior crossing. The bracketing
+            // hardware timestamps bound it; the nominal coordinate only identifies the frame.
+            (time_ns - earlier.time_ns + padding, later.time_ns - time_ns + padding)
+        } else {
+            (padding, padding)
+        };
+        (Presented::At { time_ns, before_ns, after_ns }, false)
     }
 
     fn timestamp_interval(&self, earlier: Timestamp, later: Timestamp) -> Option<(u64, u64, u64)> {
@@ -485,7 +502,7 @@ mod tests {
         let observe = |clock: &mut PresentationClock, outcome, now_ms| {
             let time = match outcome {
                 Some(TimestampPoll::Confirmed(stamp)) => Some(stamp),
-                Some(TimestampPoll::Miss | TimestampPoll::MissWithUnknownXruns) => {
+                Some(TimestampPoll::Miss | TimestampPoll::MissWithUnknownXruns | TimestampPoll::MissWithUnconfirmedWrite) => {
                     clock.miss();
                     return;
                 }
@@ -582,7 +599,8 @@ mod tests {
             clock.presented(frame, 127 * MILLIS),
             Presented::At {
                 time_ns: 106 * MILLIS,
-                uncertainty_ns: 2 * MILLIS + 20_834,
+                before_ns: 2 * MILLIS + 20_834,
+                after_ns: 2 * MILLIS + 20_834,
             }
         );
     }
@@ -600,7 +618,8 @@ mod tests {
             clock.presented(queued, 350 * MILLIS),
             Presented::At {
                 time_ns: 340 * MILLIS,
-                uncertainty_ns: 2 * MILLIS + 20_834
+                before_ns: 2 * MILLIS + 20_834,
+                after_ns: 2 * MILLIS + 20_834
             }
         );
         // A fresh clock does not keep the same pending entry indefinitely.
@@ -624,7 +643,8 @@ mod tests {
         assert!(!clock.observe(Some(stamp(71_904, 1498, 0)), 1525 * MILLIS));
         let expected = Presented::At {
             time_ns: 1300 * MILLIS,
-            uncertainty_ns: 2 * MILLIS + 20_834,
+            before_ns: 2 * MILLIS + 20_834,
+            after_ns: 2 * MILLIS + 20_834,
         };
         assert_eq!(clock.presented(queued, 1525 * MILLIS), expected);
         // A worker may also collect a callback marker after actual presentation.
@@ -642,7 +662,8 @@ mod tests {
             clock.presented(slower, 1525 * MILLIS),
             Presented::At {
                 time_ns: 1510 * MILLIS,
-                uncertainty_ns: 2 * MILLIS + 20_834,
+                before_ns: 2 * MILLIS + 20_834,
+                after_ns: 2 * MILLIS + 20_834,
             }
         );
     }
@@ -696,7 +717,8 @@ mod tests {
             clock.presented(request, 349 * MILLIS),
             Presented::At {
                 time_ns: 150 * MILLIS,
-                uncertainty_ns: 2 * MILLIS + 20_834,
+                before_ns: 2 * MILLIS + 20_834,
+                after_ns: 2 * MILLIS + 20_834,
             }
         );
         assert_eq!(
@@ -939,7 +961,8 @@ mod tests {
                     direct,
                     Presented::At {
                         time_ns: resumed_ms * MILLIS,
-                        uncertainty_ns: 2 * MILLIS + 20_834,
+                        before_ns: 2 * MILLIS + 20_834,
+                        after_ns: 2 * MILLIS + 20_834,
                     }
                 );
             } else {
@@ -1051,9 +1074,60 @@ mod tests {
             replacement.presented(marker(480, 47, 0), 61 * MILLIS),
             Presented::At {
                 time_ns: 50 * MILLIS,
-                uncertainty_ns: 2 * MILLIS + 20_834,
+                before_ns: 2 * MILLIS + 20_834,
+                after_ns: 2 * MILLIS + 20_834,
             }
         );
         assert!(replacement.expire_interpolation(311 * MILLIS));
     }
+    #[test]
+    fn one_verified_miss_encloses_early_and_late_interior_frame_crossings() {
+        let mut clock = PresentationClock::new(48_000);
+        assert!(!clock.observe(Some(stamp(0, 1_000, 3)), 1_000 * MILLIS));
+        clock.confirmed_counter_miss();
+        assert!(!clock.observe(Some(stamp(2_400, 1_050, 3)), 1_050 * MILLIS));
+        let pad = 2 * MILLIS + 20_834;
+        let earliest = 1_000 * MILLIS - pad;
+        let latest = 1_050 * MILLIS + pad;
+        // Two ordered, non-affine crossings also satisfy the same hardware endpoints.
+        for (frame, nominal_ms, crossing_ms) in [(48, 1_001, 1_020), (2_352, 1_049, 1_030)] {
+            let Presented::At { time_ns, before_ns, after_ns } =
+                clock.presented(marker(frame, 1_025, 3), 1_050 * MILLIS)
+            else { panic!("missed a hardware-enclosed frame"); };
+            assert_eq!(time_ns, nominal_ms * MILLIS);
+            assert_eq!((time_ns - before_ns, time_ns + after_ns), (earliest, latest));
+            assert!(time_ns.abs_diff(crossing_ms * MILLIS) > pad);
+            assert!((earliest..=latest).contains(&(crossing_ms * MILLIS)));
+        }
+        for (frame, nominal_ms) in [(0, 1_000), (2_400, 1_050)] {
+            assert_eq!(
+                clock.presented(marker(frame, 1_025, 3), 1_050 * MILLIS),
+                Presented::At { time_ns: nominal_ms * MILLIS, before_ns: pad, after_ns: pad }
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_or_uncertified_timestamp_gaps_cannot_enclose_an_interior() {
+        let mut access = TimestampAccess::new();
+        assert_eq!(access.poll(|| 3, || DeviceTimestamp::Miss, || None, 3),
+            Some(TimestampPoll::MissWithUnconfirmedWrite));
+        assert_eq!(access.poll(|| -1, || DeviceTimestamp::Miss, || Some(2_400), 3),
+            Some(TimestampPoll::MissWithUnknownXruns));
+        for mode in 0..5 {
+            let mut clock = PresentationClock::new(48_000);
+            assert!(!clock.observe(Some(stamp(0, 1_000, 3)), 1_000 * MILLIS));
+            match mode {
+                0 => { clock.confirmed_counter_miss(); clock.miss(); clock.confirmed_counter_miss(); }
+                1 => { clock.confirmed_counter_miss(); clock.confirmed_counter_miss(); }
+                2 => { clock.expire_interpolation(1_010 * MILLIS); clock.confirmed_counter_miss(); }
+                3 => { clock.confirmed_counter_miss(); clock.expire_interpolation(1_025 * MILLIS); }
+                _ => { clock.miss(); clock.confirmed_counter_miss(); }
+            }
+            assert!(!clock.observe(Some(stamp(0, 1_000, 3)), 1_027 * MILLIS));
+            assert!(!clock.observe(Some(stamp(2_400, 1_050, 3)), 1_050 * MILLIS));
+            assert_eq!(clock.presented(marker(960, 1_025, 3), 1_050 * MILLIS), Presented::Unavailable);
+        }
+    }
+
 }

@@ -8,31 +8,42 @@ internal data class RemoteArtworkKey(
 internal class RemoteArtworkCache<T>(
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
+    data class Lookup(val key: RemoteArtworkKey, val first: Boolean)
+
     private data class Entry<T>(val key: RemoteArtworkKey, val image: T?, val retryAtMs: Long?)
     private val entries = mutableMapOf<Long, Entry<T>>()
 
-    fun get(track: RemoteArtworkKey, fetch: (firstLookup: Boolean) -> ByteArray?, decode: (ByteArray) -> T?): T? {
+    private fun matching(track: RemoteArtworkKey): Entry<T>? = entries[track.id]?.takeIf {
+        it.key.generation == track.generation && it.key.title == track.title && it.key.artist == track.artist
+    }
+
+    fun cached(track: RemoteArtworkKey): T? {
         if (track.generation == 0L) {
             entries.remove(track.id)
             return null
         }
-        val previous = entries[track.id]
-        val sameImage = previous != null && previous.key.generation == track.generation &&
-            previous.key.title == track.title && previous.key.artist == track.artist
-        if (previous != null && sameImage) {
-            val retryAt = previous.retryAtMs
-            if (retryAt == null || nowMs() < retryAt) return previous.image
-        }
+        return matching(track)?.image
+    }
 
+    fun lookup(track: RemoteArtworkKey): Lookup? {
+        if (track.generation == 0L) return null
+        val previous = matching(track) ?: return Lookup(track, first = true)
+        val retryAt = previous.retryAtMs ?: return null
+        return if (nowMs() >= retryAt) Lookup(track, first = false) else null
+    }
+
+    fun record(track: RemoteArtworkKey, image: T?, retry: Boolean) {
         // Seek permission can change after reading the row and before JNI validates the lookup.
         // Only retry from a later ordinary readback; a null decode of real bytes is definitive.
-        val bytes = fetch(!sameImage)
-        if (bytes == null) {
-            entries[track.id] = Entry(track, null, nowMs() + 1_000L)
-            return null
-        }
-        val image = decode(bytes)
-        entries[track.id] = Entry(track, image, null)
+        entries[track.id] = Entry(track, image, if (retry) nowMs() + 1_000L else null)
+    }
+
+    fun get(track: RemoteArtworkKey, fetch: (firstLookup: Boolean) -> ByteArray?, decode: (ByteArray) -> T?): T? {
+        val prior = cached(track)
+        val lookup = lookup(track) ?: return prior
+        val bytes = fetch(lookup.first)
+        val image = bytes?.let(decode)
+        record(track, image, retry = bytes == null)
         return image
     }
 

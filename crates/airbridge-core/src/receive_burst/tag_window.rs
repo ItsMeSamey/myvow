@@ -115,7 +115,7 @@ impl TagWindow {
         &mut self,
         tag: LocatedTag,
         presented_ns: u64,
-        device_uncertainty_ns: u64,
+        device_errors: [u64; 2],
         total: LatencyBounds,
         presentation_scope: (u64, u64),
     ) {
@@ -181,17 +181,15 @@ impl TagWindow {
             return;
         }
         // Mapping to an output frame may have widened the original marker.
-        let Some(error) = tag
-            .timing
-            .uncertainty_ns
-            .checked_sub(entry.tag.timing.uncertainty_ns)
-            .and_then(|delta| delta.checked_add(device_uncertainty_ns))
-        else {
+        let Some(delta) = tag.timing.uncertainty_ns.checked_sub(entry.tag.timing.uncertainty_ns) else {
             return;
         };
-        let Some(timing) =
-            join_enqueue_timing(entry.before_ns, entry.after_ns, presented_ns, error, total)
-        else {
+        let [Some(before), Some(after)] = device_errors.map(|error| error.checked_add(delta)) else {
+            return;
+        };
+        let Some(timing) = join_enqueue_timing(
+            entry.before_ns, entry.after_ns, presented_ns, [before, after], total,
+        ) else {
             return;
         };
         let joined = Qualified {
@@ -348,7 +346,7 @@ impl Control {
         generation: u64,
         tag: LocatedTag,
         presented_ns: u64,
-        device_uncertainty_ns: u64,
+        device_errors: [u64; 2],
         total: LatencyBounds,
         presentation_scope: (u64, u64),
     ) {
@@ -364,7 +362,7 @@ impl Control {
             window.present(
                 tag,
                 presented_ns,
-                device_uncertainty_ns,
+                device_errors,
                 total,
                 presentation_scope,
             );
@@ -427,7 +425,7 @@ mod tests {
         w.present(
             tag(i),
             7_065_000 + i as u64 * 1_000_000,
-            200,
+            [200; 2],
             total(),
             scope,
         );
@@ -500,17 +498,17 @@ mod tests {
                 ..tag(0)
             },
             7_065_000,
-            200,
+            [200; 2],
             total(),
             (3, 7),
         );
         assert_eq!(w.snapshot(1, scope, false).unwrap().joined_count, 0);
         present(&mut w, 0, (3, 7));
-        w.present(tag(0), 7_065_001, 200, total(), (3, 7));
+        w.present(tag(0), 7_065_001, [200; 2], total(), (3, 7));
         assert_eq!(w.snapshot(1, scope, false).unwrap().joined_count, 0);
         for i in 1..=2 {
             w.enqueue(tag(i), 7_000_000, 7_000_001, 7);
-            w.present(tag(i), 7_065_000, 200, total(), (3, 7));
+            w.present(tag(i), 7_065_000, [200; 2], total(), (3, 7));
         }
         assert_eq!(w.snapshot(1, scope, false).unwrap().joined_count, 0);
         assert!(w.snapshot(1, scope, true).is_none());
@@ -530,7 +528,7 @@ mod tests {
             w.present(
                 tag(i),
                 7_065_000 + i as u64 * 1_000_000,
-                200,
+                [200; 2],
                 bounds,
                 (3, 7),
             );
@@ -553,7 +551,7 @@ mod tests {
         w.present(
             tag(26),
             33_065_000,
-            200,
+            [200; 2],
             LatencyBounds {
                 lower_ns: 230_000,
                 upper_ns: 260_000,
@@ -577,7 +575,7 @@ mod tests {
             w.present(
                 tag(i),
                 7_065_000 + i as u64 * 1_000_000,
-                200,
+                [200; 2],
                 bounds,
                 (3, 7),
             );
@@ -609,15 +607,15 @@ mod tests {
                     101,
                     7,
                 ),
-                1 => w.present(tag(1), 8_065_001, 200, total(), (3, 7)),
-                2 => w.present(tag(99), 8_065_000, 200, total(), (3, 7)),
+                1 => w.present(tag(1), 8_065_001, [200; 2], total(), (3, 7)),
+                2 => w.present(tag(99), 8_065_000, [200; 2], total(), (3, 7)),
                 _ => w.present(
                     LocatedTag {
                         cursor: 99,
                         ..tag(0)
                     },
                     7_065_400,
-                    200,
+                    [200; 2],
                     total(),
                     (3, 7),
                 ),
@@ -627,7 +625,7 @@ mod tests {
             w.present(
                 tag(1),
                 8_065_000,
-                200,
+                [200; 2],
                 LatencyBounds {
                     lower_ns: 169_000,
                     upper_ns: 191_000,
