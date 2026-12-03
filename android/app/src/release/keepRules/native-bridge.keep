@@ -3,7 +3,7 @@
     native <methods>;
 }
 
-# NativeBridge.stats constructs this type directly by class name and signature.
+# Rust constructs this DTO directly. Its constructor and payload must survive shrinking.
 -keep class app.smallthings.airbridge.NativeStats {
-    <init>(java.lang.String,long,long,long,long,long,long,long,long,long,float,int,boolean,boolean,boolean,java.lang.String,long[],long[],int,int,int,int,int,boolean);
+    *;
 }

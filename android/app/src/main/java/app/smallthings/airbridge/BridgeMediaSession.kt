@@ -10,6 +10,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.SystemClock
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 internal fun BridgeSnapshot.receivesRemoteMedia() =
@@ -137,6 +138,12 @@ internal class BridgeMediaSession(
     },
     private val metadataPublished: (Boolean) -> Unit = {},
 ) : AutoCloseable {
+    // A failed framework presentation can be rebuilt from fresh rows. Only the
+    // identity of the last successfully presented named player survives discard.
+    private class PublishedPlayer(link: RemoteMediaLink, val id: Long) {
+        val owner = WeakReference(link)
+    }
+    private var publishedPlayer: PublishedPlayer? = null
     private var session: MediaSession? = null
     private var owner: RemoteMediaLink? = null
     private var player: RemoteMediaPlayer? = null
@@ -163,7 +170,11 @@ internal class BridgeMediaSession(
         val hasRecentSignal = audio.observe(stats.receivedPackets, stats.receivedSignalPackets, SystemClock.elapsedRealtime())
         val link = snapshot.remoteMediaOwner?.takeIf { snapshot.remoteMedia.supported && BridgeRuntime.mediaLink === it }
         val players = if (link != null) snapshot.remoteMedia.players else emptyList()
-        val selected = selectSystemPlayer(players, player?.id?.takeIf { owner === link })
+        val previous = publishedPlayer
+        if (previous != null && (previous.owner.get() !== link || players.none { it.id == previous.id })) {
+            publishedPlayer = null
+        }
+        val selected = selectSystemPlayer(players, publishedPlayer?.id)
             ?.takeIf { audio.receivedAudio }
         val next = selected ?: if (hasRecentSignal) {
             val name = snapshot.plan?.peerName?.takeIf { it.isNotBlank() } ?: stats.peer.orEmpty()
@@ -235,6 +246,11 @@ internal class BridgeMediaSession(
             if (replacing || old?.artwork !== next.artwork) metadataPublished(next.artwork != null)
         }
         if (!media.isActive) media.isActive = true
+        if (link != null && selected != null && selected.id != 0L && publishedPlayer?.id != selected.id &&
+            session === media && owner === link && player === next
+        ) {
+            publishedPlayer = PublishedPlayer(link, selected.id)
+        }
         return changed
     }
 
@@ -295,6 +311,7 @@ internal class BridgeMediaSession(
     }
 
     override fun close() {
+        publishedPlayer = null
         releaseSession()
         peerId = null
         audio.reset()
