@@ -631,18 +631,18 @@ impl Drop for Worker {
 
 fn run(session: &Session, signals: &Signals) -> io::Result<()> {
     let mut context_retry_at = Instant::now();
-    while !signals.stop.load(Relaxed) {
+    // Device streams belong to this worker and survive address migration.
+    let cancelled = || {
+        signals.stop.load(Acquire)
+            || !session.has_bound_peer()
+            || (session.is_outgoing_paused() && !session.is_receive_only())
+    };
+    run_audio_worker(signals, &cancelled, || {
         signals.phase.store(Phase::Waiting as u8, Relaxed);
-        if !session.has_bound_peer() {
+        if cancelled() {
             thread::park_timeout(Duration::from_millis(20));
-            continue;
+            return Ok(());
         }
-        // The same authenticated session can migrate to a new remote address. Its
-        // local audio streams only need reopening after an actual loss of the link.
-        let cancelled = || {
-            signals.stop.load(Acquire) || !session.has_bound_peer()
-                || (session.is_outgoing_paused() && !session.is_receive_only())
-        };
         let (route, capture_revoked, _) = signals.take_route();
         if capture_revoked {
             session.retire_capture_source();
@@ -653,15 +653,29 @@ fn run(session: &Session, signals: &Signals) -> io::Result<()> {
                 discard_playback(session);
                 thread::park_timeout(Duration::from_millis(10));
             }
-            continue;
+            return Ok(());
         }
         signals.phase.store(Phase::Opening as u8, Relaxed);
         let result = run_paired(session, route, signals, &cancelled, &mut context_retry_at);
         session.invalidate_presentation_latency();
         session.retire_capture_source();
         signals.reset_status();
-        if let Err(error) = result {
-            if !cancelled() {
+        result
+    })
+}
+
+fn run_audio_worker(
+    signals: &Signals,
+    cancelled: impl Fn() -> bool,
+    mut turn: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    while !signals.stop.load(Acquire) {
+        if let Err(error) = turn() {
+            // The peer may already be rebound when the interrupted open unwinds.
+            let opening_cancelled = error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<PulseOpeningCancelled>());
+            if !opening_cancelled && !cancelled() {
                 signals.fail_selected(&error);
                 return Err(error);
             }
@@ -1509,6 +1523,32 @@ pub(super) struct Pulse {
     mainloop: Mainloop,
 }
 
+#[derive(Debug)]
+struct PulseOpeningCancelled;
+
+impl fmt::Display for PulseOpeningCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Audio opening interrupted")
+    }
+}
+
+impl std::error::Error for PulseOpeningCancelled {}
+
+fn wait_for_pulse_open(
+    end: Instant,
+    cancelled: &impl Fn() -> bool,
+    timeout: &str,
+    pump: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, PulseOpeningCancelled));
+    }
+    if Instant::now() >= end {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, timeout));
+    }
+    pump()
+}
+
 impl Pulse {
     pub(super) fn connect(cancelled: &impl Fn() -> bool) -> io::Result<Self> {
         let mainloop = Mainloop::new()
@@ -1640,16 +1680,7 @@ impl Pulse {
         cancelled: &impl Fn() -> bool,
         timeout: &str,
     ) -> io::Result<()> {
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Audio opening interrupted",
-            ));
-        }
-        if Instant::now() >= end {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout));
-        }
-        self.pump(10_000)
+        wait_for_pulse_open(end, cancelled, timeout, || self.pump(10_000))
     }
 
     fn pump(&mut self, wait_us: u64) -> io::Result<()> {
@@ -2227,6 +2258,86 @@ impl Drop for SoundStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selected_playback() -> Signals {
+        Signals::new(
+            Route {
+                capture: None,
+                playback: Some(Device {
+                    name: "test-speaker".into(),
+                    label: "Test speaker".into(),
+                    kind: DeviceKind::Output,
+                    is_default: false,
+                }),
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn pulse_open_cancelled_before_rebind_retries_same_worker_route() {
+        let signals = selected_playback();
+        let bound = Cell::new(true);
+        let cancelled = || !bound.get() || signals.stop.load(Acquire);
+        let mut attempts = 0;
+        run_audio_worker(&signals, &cancelled, || {
+            attempts += 1;
+            assert_eq!(signals.take_route().0.playback.unwrap().name, "test-speaker");
+            assert!(matches!(signals.control.lock().unwrap().playback, EndpointStatus::Opening));
+            if attempts == 1 {
+                bound.set(false);
+                let result = wait_for_pulse_open(Instant::now(), &cancelled, "test", || {
+                    panic!("cancelled opening must skip the Pulse pump")
+                });
+                assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::Interrupted);
+                bound.set(true);
+                assert!(!cancelled());
+                result
+            } else {
+                signals.stop.store(true, Release);
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn pulse_open_cancelled_by_stop_exits_worker_without_retry() {
+        let signals = selected_playback();
+        let cancelled = || signals.stop.load(Acquire);
+        let mut attempts = 0;
+        run_audio_worker(&signals, &cancelled, || {
+            attempts += 1;
+            signals.stop.store(true, Release);
+            wait_for_pulse_open(Instant::now(), &cancelled, "test", || {
+                panic!("stopped worker must skip the Pulse pump")
+            })
+        })
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(matches!(signals.control.lock().unwrap().playback, EndpointStatus::Opening));
+    }
+
+    #[test]
+    fn pulse_worker_reports_native_errors_even_with_interrupted_kind() {
+        for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted] {
+            let signals = selected_playback();
+            let mut attempts = 0;
+            let error = run_audio_worker(&signals, || false, || {
+                attempts += 1;
+                assert_eq!(attempts, 1, "native failure must not retry");
+                wait_for_pulse_open(Instant::now() + OPEN_TIMEOUT, &|| false, "test", || {
+                    Err(io::Error::new(kind, "native audio failed"))
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            let control = signals.control.lock().unwrap();
+            assert!(matches!(&control.playback, EndpointStatus::Failed(message)
+                if message == "native audio failed"));
+        }
+    }
 
     #[test]
     fn source_backed_write_closes_native_startup_before_submission_can_fail() {
