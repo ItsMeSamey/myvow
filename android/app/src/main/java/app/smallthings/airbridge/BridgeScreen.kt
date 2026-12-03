@@ -254,11 +254,10 @@ internal class BridgeScreen(
     private val mediaRows = mutableMapOf<Long, RemoteMediaRow>()
     private val recoveringRows = mutableListOf<RemoteMediaRow>()
     private var mediaSelectionId: String? = null
-    private var shownRecoveringMedia: RecoveringMediaPresentation? = null
+    private var shownRecoveringMedia: RecoveryMediaDisplay.Presentation? = null
     private val retryMediaDisplay = RecoveryMediaDisplay()
     private var recoveryRouteSelection: DesiredLink? = null
     private var recoveryRoutePlan: SessionPlan? = null
-    private val expireRetryMediaDisplay = Runnable { if (!closed) bindRemoteMedia() }
     private val mediaSummary = text("", TextRole.BODY_SMALL, colors.muted).apply {
         setPaddingRelative(dp(14), dp(5), dp(14), 0)
     }
@@ -1330,7 +1329,6 @@ internal class BridgeScreen(
         this.mediaAccessAllowed = mediaAccessAllowed == true
         if (!this.mediaAccessAllowed) {
             retryMediaDisplay.retire()
-            root.removeCallbacks(expireRetryMediaDisplay)
             if (shownRecoveringMedia != null) bindRemoteMedia()
         }
         fun permission(kind: VowPermission, title: Int, allowed: Boolean?, granted: Int, missing: Int, review: Int): VowPermissionStatus {
@@ -1580,18 +1578,23 @@ internal class BridgeScreen(
         state.controlsPlan?.let { recoveryRoutePlan = it }
         val now = SystemClock.elapsedRealtime()
         val permitted = selected != null && selected.agreed && !selected.restartRetired && mediaAccessAllowed
-        val directLiveLoss = state.phase == Phase.STOPPING && state.recovering &&
+        val currentInventory = state.phase == Phase.CONNECTED && !state.recovering &&
+            state.remoteMediaOwner != null && state.remoteMediaOwner === BridgeRuntime.mediaLink && state.remoteMedia.supported
+        val recoveringOrLoading = (state.phase == Phase.STOPPING && state.recovering) ||
+            (state.phase == Phase.WAITING && state.recovering) ||
+            (state.phase == Phase.CONNECTED && !currentInventory)
+        val directLiveLoss = recoveringOrLoading &&
             lastState.phase == Phase.CONNECTED && !lastState.recovering && !lastState.routePending && !state.routePending &&
-            lastState.remoteMediaOwner != null &&
-            lastState.remoteMedia.supported && mediaSelectionId == selected?.commandId &&
+            lastState.remoteMediaOwner != null && lastState.remoteMedia.supported &&
+            mediaSelectionId == selected?.commandId &&
             mediaRows.values.any { it.owner === lastState.remoteMediaOwner && it.selectionId == mediaSelectionId }
         val retryPresentation = retryMediaDisplay.update(selected, selected?.commandId, permitted, recoveryMediaConsent(selected),
-            state.recoveringMedia ?: lastState.recoveringMedia ?: shownRecoveringMedia, directLiveLoss,
+            state.recoveringMedia ?: lastState.recoveringMedia, directLiveLoss,
             explicitStop = state.phase == Phase.STOPPING && !state.recovering,
-            authoritativeInventory = state.remoteMediaOwner != null && state.remoteMedia.supported,
-            freshLiveInventory = !state.routePending && state.remoteMedia.players.all { it.playbackKnown } &&
+            authoritativeInventory = currentInventory,
+            confirmedEmptyInventory = currentInventory && state.remoteMedia.players.isEmpty(),
+            freshLiveInventory = !state.routePending &&
                 (state.remoteMediaOwner !== lastState.remoteMediaOwner || state.remoteMedia !== lastState.remoteMedia),
-            nowMs = now,
         ) {
             lastState.remoteMedia.players.mapNotNull { player ->
                 mediaRows[player.id]?.takeIf { it.owner === lastState.remoteMediaOwner }?.recoveryPresentation(now)
@@ -1602,8 +1605,7 @@ internal class BridgeScreen(
             lastState.recovering != state.recovering
         val mediaChanged = phaseChanged || shownRecoveringMedia !== retryPresentation || lastState.remoteMedia != state.remoteMedia ||
             lastState.remoteMediaOwner !== state.remoteMediaOwner || lastState.recovering != state.recovering ||
-            lastState.recoveringMedia != state.recoveringMedia || mediaSelectionId != mediaSelection?.commandId ||
-            shownRecoveringMedia?.let { SystemClock.elapsedRealtime() >= it.expiresAtMs } == true
+            lastState.recoveringMedia != state.recoveringMedia || mediaSelectionId != mediaSelection?.commandId
         if (lastState.remoteSendRequest !== state.remoteSendRequest) {
             approveRemoteSend.cancelInput()
             rejectRemoteSend.cancelInput()
@@ -1806,10 +1808,7 @@ internal class BridgeScreen(
         val refreshing = lastState.phase == Phase.CONNECTED && !lastState.recovering
         val selected = mediaSelection
         val permitted = selected != null && selected.agreed && !selected.restartRetired && mediaAccessAllowed
-        val now = SystemClock.elapsedRealtime()
-        val recovery = retryMediaDisplay.current(selected, selected?.commandId, permitted, recoveryMediaConsent(selected), now)
-        root.removeCallbacks(expireRetryMediaDisplay)
-        if (recovery != null) root.postDelayed(expireRetryMediaDisplay, (recovery.expiresAtMs - now).coerceAtLeast(0L))
+        val recovery = retryMediaDisplay.current(selected, selected?.commandId, permitted, recoveryMediaConsent(selected))
         if (recovery != null) {
             val shown = shownRecoveringMedia
             if (shown == null || shown.selectionId != recovery.selectionId || shown.players !== recovery.players) {
@@ -2089,7 +2088,7 @@ internal class BridgeScreen(
             // Unknown may carry a newer track label. Never attach the former track's faces to it.
             if (!playbackKnown && validatedPresentationIdentity?.let {
                     it != (displayedName to displayedTitle)
-                } == true) return null
+                } == true) return RecoveringMediaPlayer(displayedName, displayedTitle, emptyList())
             return RecoveringMediaPlayer(displayedName, displayedTitle, controlLayout.controls,
                 if (playbackKnown) positionClock.positionAt(nowMs) else controlLayout.positionMs,
                 controlLayout.durationMs, controlLayout.wasSeekable)
@@ -2301,7 +2300,6 @@ internal class BridgeScreen(
         closed = true
         pageMotion.close()
         retryMediaDisplay.clear()
-        root.removeCallbacks(expireRetryMediaDisplay)
         permissionHandoff = null
         root.removeCallbacks(resumePermissionHandoff)
         root.removeCallbacks(expireMetricLegends)

@@ -37,6 +37,7 @@ import java.time.Duration
     instrumentedPackages = ["smallthingz.ui"])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class UnknownMediaControlsFixture {
+    private var recoveryLossAtMs: Long? = null
     private val peer = NearbyDevice("synthetic-media-peer", "Fixture desktop", DeviceKind.Desktop)
     private val plan = SessionPlan(null, true, peer.name)
     private val known = RemoteMediaPlayer(7, "Player", "Track", true,
@@ -150,33 +151,44 @@ class UnknownMediaControlsFixture {
         assertNoControls(rows(screen).getValue(7L))
         bind(screen, nextOwner, listOf(known))
         val beforeRoute = rows(screen).getValue(7L)
-        BridgeRuntime.desiredLink = DesiredLink(peer, plan, true, true)
+        val nextRoute = DesiredLink(peer, plan, true, true)
+        BridgeRuntime.desiredLink = nextRoute
+        assertNull(BridgeRuntime.mediaLink)
         bind(screen, nextOwner, listOf(unknown))
         assertTrue(field<Boolean>(beforeRoute, "closed"))
-        assertNoControls(rows(screen).getValue(7L))
+        assertTrue(rows(screen).isEmpty())
+        assertTrue(calls.isEmpty())
+
+        val routeOwner = syntheticOwner()
+        BridgeRuntime.mediaLink = routeOwner
+        bind(screen, routeOwner, listOf(unknown))
+        val routeRow = rows(screen).getValue(7L)
+        assertNotSame(beforeRoute, routeRow)
+        assertSame(routeOwner, field<RemoteMediaLink>(routeRow, "owner"))
+        assertEquals(nextRoute.commandId, field<String>(routeRow, "selectionId"))
+        assertNoControls(routeRow)
         assertTrue(calls.isEmpty())
         screen.close()
         assertTrue(rows(screen).isEmpty())
     }
 
-    @Test fun directLossKeepsReadonlyFacesUntilOneFixedDeadlineAcrossRetryPhases() = withScreen { screen, calls ->
+    @Test fun persistentRecoverySurvivesLongRetryAndLoadingUntilFreshInventoryOrExplicitClear() = withScreen { screen, calls ->
         val owner = syntheticOwner()
         BridgeRuntime.desiredLink = DesiredLink(peer, plan, true, true)
         BridgeRuntime.mediaLink = owner
         bind(screen, owner, listOf(known))
-        captureRecovery(screen, "recovery-before-loss")
+        captureRecovery(screen, "persistent-recovery-before-loss")
         val oldPlayback = field<VowTransportButton>(rows(screen).getValue(7L), "playback")
         assertTrue(oldPlayback.requestFocus())
         oldPlayback.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        recoveryLossAtMs = SystemClock.elapsedRealtime()
         BridgeRuntime.mediaLink = null
         screen.render(BridgeSnapshot(phase = Phase.STOPPING, recovering = true), false)
         oldPlayback.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         frames(2)
         assertTrue(calls.isEmpty())
         val memory = field<RecoveryMediaDisplay>(screen, "retryMediaDisplay")
-        val retained = checkNotNull(field<RecoveringMediaPresentation?>(memory, "presentation"))
-        val deadline = retained.expiresAtMs
-        assertTrue(deadline - SystemClock.elapsedRealtime() in 1..1_800)
+        val retained = checkNotNull(field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
         val row = field<List<Any>>(screen, "recoveringRows").single()
         val rail = field<ViewGroup>(row, "transport")
         val playback = field<VowTransportButton>(row, "playback")
@@ -210,51 +222,94 @@ class UnknownMediaControlsFixture {
         screen.root.addFocusables(focusable, View.FOCUS_FORWARD)
         assertTrue(children(rail).none(focusable::contains))
         assertFalse(seek in focusable)
-        captureRecovery(screen, "recovery-stopping")
-        for (phase in listOf(Phase.IDLE, Phase.STARTING, Phase.WAITING, Phase.STOPPING)) {
-            screen.render(BridgeSnapshot(phase = phase, recovering = phase == Phase.STOPPING), false)
-            frames(2)
-            assertSame(retained, field<RecoveringMediaPresentation?>(memory, "presentation"))
-            assertEquals(deadline, field<RecoveringMediaPresentation>(screen, "shownRecoveringMedia").expiresAtMs)
-            assertEquals(elapsed, field<ParagraphView>(row, "elapsed").getText().toString())
+        repeat(4) {
+            for (phase in listOf(Phase.IDLE, Phase.STARTING, Phase.WAITING, Phase.STOPPING)) {
+                screen.render(BridgeSnapshot(phase = phase, recovering = phase == Phase.STOPPING || phase == Phase.WAITING), false)
+                frames(2)
+                assertSame(retained, field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
+            }
         }
-        captureRecovery(screen, "recovery-retry")
-        assertTrue(calls.isEmpty())
-        val remaining = deadline - SystemClock.elapsedRealtime()
-        assertTrue(remaining > 0)
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(remaining))
-        assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
-        assertNull(field<RecoveringMediaPresentation?>(memory, "presentation"))
-        frames(24) // Let the existing Home removal animation settle after the exact expiry assertion.
-        captureRecovery(screen, "recovery-expired")
+        val remaining = 14_000L - (SystemClock.elapsedRealtime() - checkNotNull(recoveryLossAtMs))
+        if (remaining > 0) Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(remaining))
+        assertTrue(SystemClock.elapsedRealtime() - checkNotNull(recoveryLossAtMs) >= 14_000L)
         screen.render(BridgeSnapshot(phase = Phase.WAITING, recovering = true), false)
         frames(2)
+        assertSame(retained, field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
+        assertEquals(elapsed, field<ParagraphView>(row, "elapsed").getText().toString())
+        assertTrue(calls.isEmpty())
+        captureRecovery(screen, "persistent-recovery-long-retry")
+        val next = syntheticOwner()
+        BridgeRuntime.mediaLink = next
+        val loading = BridgeSnapshot(phase = Phase.CONNECTED, plan = plan,
+            remoteMediaOwner = next, remoteMedia = RemoteMediaState.Empty)
+        screen.render(loading, false)
+        frames(2)
+        assertSame(retained, field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
+        screen.render(loading.copy(remoteMediaOwner = owner, remoteMedia = RemoteMediaState(true)), false)
+        frames(2)
+        assertSame(retained, field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
+        screen.render(loading, false)
+        frames(2)
+        assertEquals(elapsed, field<ParagraphView>(row, "elapsed").getText().toString())
+        assertFalse(playback.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertTrue(calls.isEmpty())
+        captureRecovery(screen, "persistent-recovery-loading")
+        bind(screen, next, listOf(known.copy(title = "Replacement", playing = false, positionMs = 7_000)))
+        assertNull(field<RecoveryMediaDisplay.Presentation?>(memory, "presentation"))
+        val fresh = field<VowTransportButton>(rows(screen).getValue(7L), "playback")
+        await("Fresh inventory restores an advertised action") {
+            fresh.createAccessibilityNodeInfo()?.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+        }
+        assertTrue(fresh.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(listOf("controlMedia"), calls)
+        captureRecovery(screen, "persistent-recovery-fresh-known")
+        BridgeRuntime.mediaLink = null
+        BridgeRuntime.desiredLink = null
+        screen.render(BridgeSnapshot(phase = Phase.STOPPING), false)
+        frames(24)
+        assertTrue(rows(screen).isEmpty())
+        assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
+        captureRecovery(screen, "persistent-recovery-explicit-clear")
+        screen.render(BridgeSnapshot(phase = Phase.WAITING, recovering = true), false)
+        frames(2)
+        assertTrue(rows(screen).isEmpty())
         assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
     }
 
-    @Test fun existingDeadlineAndFreshInventoryClearWithoutRestartingRetention() = withScreen { screen, calls ->
+    @Test fun supportedInventoryAndConfirmedRemovalReplacePersistentRecovery() = withScreen { screen, calls ->
         val owner = syntheticOwner()
         val selected = DesiredLink(peer, plan, true, true)
         BridgeRuntime.desiredLink = selected
         BridgeRuntime.mediaLink = owner
         bind(screen, owner, listOf(known))
-        val deadline = SystemClock.elapsedRealtime() + 600
-        val retained = checkNotNull(RecoveringMediaPresentation.from(selected.commandId,
-            RemoteMediaState(true, listOf(known)), deadline))
+        val service = checkNotNull(RecoveringMediaPresentation.from(selected.commandId,
+            RemoteMediaState(true, listOf(known)), SystemClock.elapsedRealtime() + 600))
         BridgeRuntime.mediaLink = null
-        screen.render(BridgeSnapshot(phase = Phase.WAITING, recovering = true, recoveringMedia = retained), false)
+        screen.render(BridgeSnapshot(phase = Phase.WAITING, recovering = true, recoveringMedia = service), false)
         frames(2)
         screen.render(BridgeSnapshot(phase = Phase.STOPPING, recovering = true), false)
-        frames(2)
-        assertEquals(deadline, field<RecoveringMediaPresentation>(screen, "shownRecoveringMedia").expiresAtMs)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(14_000))
+        assertEquals(1, field<List<Any>>(screen, "recoveringRows").size)
         val next = syntheticOwner()
         BridgeRuntime.mediaLink = next
-        bind(screen, next, emptyList()) // A new publisher's empty inventory is authoritative.
+        bind(screen, next, listOf(unknown.copy(title = "Current unknown item")))
         assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
-        assertTrue(rows(screen).isEmpty())
+        assertNoControls(rows(screen).getValue(7L))
+        BridgeRuntime.mediaLink = null
         screen.render(BridgeSnapshot(phase = Phase.STOPPING, recovering = true), false)
         frames(2)
+        val latest = field<List<Any>>(screen, "recoveringRows").single()
+        assertNoControls(latest)
+        assertEquals("Current unknown item", field<String?>(latest, "displayedTitle"))
+        BridgeRuntime.mediaLink = next
+        bind(screen, next, emptyList()) // Current supported empty inventory confirms removal.
         assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
+        assertTrue(rows(screen).isEmpty())
+        screen.render(BridgeSnapshot(phase = Phase.CONNECTED, plan = plan, remoteMediaOwner = next,
+            remoteMedia = RemoteMediaState.Empty, recoveringMedia = service), false)
+        frames(2)
+        assertTrue(field<List<Any>>(screen, "recoveringRows").isEmpty())
+        assertTrue(rows(screen).isEmpty())
         assertTrue(calls.isEmpty())
     }
 
@@ -285,7 +340,12 @@ class UnknownMediaControlsFixture {
                 assertEquals(1, recovered.size)
                 assertEquals(View.VISIBLE, field<View>(recovered.single(), "transport").visibility)
                 assertFalse(field<View>(recovered.single(), "playback").isEnabled)
-            } else assertTrue(recovered.isEmpty())
+            } else {
+                assertEquals(1, recovered.size)
+                assertEquals("Replacement", field<String?>(recovered.single(), "displayedTitle"))
+                assertNoControls(recovered.single())
+                assertEquals(View.GONE, field<View>(recovered.single(), "timing").visibility)
+            }
             BridgeRuntime.desiredLink = null
             screen.render(BridgeSnapshot(phase = Phase.STOPPING), false)
             frames(2)
@@ -357,10 +417,22 @@ class UnknownMediaControlsFixture {
         }
         val output = File(checkNotNull(System.getProperty("vow.screen.dir")))
         check(output.isDirectory)
+        val state = field<BridgeSnapshot>(screen, "lastState")
+        val now = SystemClock.elapsedRealtime()
+        val currentOwner = state.remoteMediaOwner != null && state.remoteMediaOwner === BridgeRuntime.mediaLink
+        val inputs = visibleRows.map { row ->
+            val button = field<VowTransportButton>(row, "playback")
+            val seek = field<VowMediaSeekBar>(row, "seek")
+            "playbackEnabled=${button.isEnabled},clickable=${button.isClickable},focusable=${button.isFocusable}," +
+                "seekEnabled=${seek.isEnabled},seekCallback=${seek.onValueCommitted != null}"
+        }
         File(output, "$name-layout.txt").writeText("width=${root.width} height=${root.height} " +
-            "density=${root.resources.displayMetrics.density} now=${SystemClock.elapsedRealtime()} " +
-            "deadline=${field<RecoveringMediaPresentation?>(screen, "shownRecoveringMedia")?.expiresAtMs} " +
-            "layoutRequested=${root.isLayoutRequested} rows=${visibleRows.size}\n")
+            "density=${root.resources.displayMetrics.density} lossAtMs=$recoveryLossAtMs nowMs=$now " +
+            "elapsedSinceLossMs=${recoveryLossAtMs?.let { now - it }} phase=${state.phase} " +
+            "supported=${state.remoteMedia.supported} currentOwner=$currentOwner " +
+            "loading=${currentOwner && !state.remoteMedia.supported} " +
+            "layoutRequested=${root.isLayoutRequested} activeRows=${rows(screen).size} " +
+            "readonlyRows=${field<List<Any>>(screen, "recoveringRows").size} inputState=$inputs\n")
         val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
         try {
             root.draw(Canvas(bitmap))

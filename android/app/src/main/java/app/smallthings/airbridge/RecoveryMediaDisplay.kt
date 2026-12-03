@@ -7,19 +7,32 @@ internal data class RecoveryMediaConsent(
     val actualSource: AudioSource? = null, val actualReceive: Boolean? = null,
 )
 
-/** One visible retry presentation. This deadline is a UI-observed-loss bound, never freshness evidence. */
+/** One bounded, inactive presentation owned by the current desired connection, never freshness evidence. */
 internal class RecoveryMediaDisplay {
+    data class Presentation(val selectionId: String, val players: List<RecoveringMediaPlayer>)
+
     private var owner: Any? = null
     private var consent: RecoveryMediaConsent? = null
-    private var presentation: RecoveringMediaPresentation? = null
+    private var presentation: Presentation? = null
     private var retired = false
+    private var priorBlocked = false
 
     fun update(selection: Any?, selectionId: String?, permitted: Boolean, currentConsent: RecoveryMediaConsent?,
         prior: RecoveringMediaPresentation?, directLiveLoss: Boolean, explicitStop: Boolean,
-        authoritativeInventory: Boolean, freshLiveInventory: Boolean, nowMs: Long, capture: () -> List<RecoveringMediaPlayer>,
-    ): RecoveringMediaPresentation? {
-        if (selection == null || selectionId == null || explicitStop) {
+        authoritativeInventory: Boolean, confirmedEmptyInventory: Boolean, freshLiveInventory: Boolean, capture: () -> List<RecoveringMediaPlayer>,
+    ): Presentation? {
+        if (selection == null || selectionId == null) {
             clear()
+            return null
+        }
+        if (explicitStop) {
+            if (owner !== selection) {
+                clear()
+                owner = selection
+                consent = currentConsent
+            }
+            priorBlocked = true
+            retire()
             return null
         }
         val consentChanged = owner === selection && consent != currentConsent
@@ -35,31 +48,34 @@ internal class RecoveryMediaDisplay {
             retire()
             return null
         }
+        if (confirmedEmptyInventory) {
+            priorBlocked = true
+            retire()
+            return null
+        }
         if (authoritativeInventory) {
+            priorBlocked = true
             presentation = null
             if (freshLiveInventory && !consentChanged) retired = false
             return null
         }
-        presentation?.takeIf { nowMs >= it.expiresAtMs }?.let {
-            presentation = null
-            retired = true
-        }
         val previous = prior?.takeIf { it.selectionId == selectionId }
-        if (previous != null && nowMs >= previous.expiresAtMs) {
-            presentation = null
-            retired = true
+        if (!retired && presentation == null && directLiveLoss) {
+            remember(selectionId, capture())
         }
-        if (!retired && previous != null) {
-            // Existing service or UI windows may only keep or shorten their absolute deadline.
-            presentation = presentation?.endingBy(previous.expiresAtMs) ?: previous
+        if (!retired && !priorBlocked && presentation == null && previous != null) {
+            remember(selectionId, previous.players)
         }
-        if (!retired && presentation == null && previous == null && directLiveLoss) {
-            presentation = RecoveringMediaPresentation.fromDisplayed(selectionId, capture(), nowMs + FIRST_LOSS_WINDOW_MS)
-        }
-        return current(selection, selectionId, permitted, currentConsent, nowMs)
+        return current(selection, selectionId, permitted, currentConsent)
     }
 
-    fun current(selection: Any?, selectionId: String?, permitted: Boolean, currentConsent: RecoveryMediaConsent?, nowMs: Long): RecoveringMediaPresentation? {
+    private fun remember(selectionId: String, players: List<RecoveringMediaPlayer>) {
+        presentation = players.take(16).takeIf { it.isNotEmpty() }?.let { Presentation(selectionId, it) }
+    }
+
+    fun current(selection: Any?, selectionId: String?, permitted: Boolean,
+        currentConsent: RecoveryMediaConsent?,
+    ): Presentation? {
         if (selection == null || selection !== owner || selectionId == null) {
             clear()
             return null
@@ -70,9 +86,8 @@ internal class RecoveryMediaDisplay {
             return null
         }
         val shown = presentation ?: return null
-        if (shown.selectionId != selectionId || nowMs >= shown.expiresAtMs) {
-            presentation = null
-            retired = true
+        if (shown.selectionId != selectionId) {
+            retire()
             return null
         }
         return shown
@@ -88,10 +103,7 @@ internal class RecoveryMediaDisplay {
         consent = null
         presentation = null
         retired = false
+        priorBlocked = false
     }
 
-    private companion object {
-        // Only a previously live view can open this once; transport's existing deadline wins.
-        const val FIRST_LOSS_WINDOW_MS = 1_800L
-    }
 }
