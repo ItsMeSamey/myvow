@@ -365,6 +365,12 @@ internal data class BridgeSnapshot(
     val canStartApprovedCapture: Boolean
         get() = phase == Phase.CONNECTED && !recovering && !routePending &&
             stats?.receiveOnly != true && plan != null && plan.source == null && captureOpeningSource == null
+    // UI admission only. The caller still checks the original consent owner,
+    // session and revision; native capture readiness remains a separate gate.
+    fun canQueueApprovedCapture(replacingOpeningCapture: Boolean): Boolean =
+        canStartApprovedCapture || (replacingOpeningCapture && running && phase == Phase.WAITING &&
+            !recovering && !routePending && stats?.receiveOnly != true && plan != null &&
+            plan.source == null && captureOpeningSource == null)
     val canCancelOpeningPlayback: Boolean get() = playbackOpening && phase == Phase.WAITING && !routePending
     val canCancelOpeningCapture: Boolean get() = captureOpeningSource != null && phase == Phase.WAITING && !routePending
     val controlsPlan: SessionPlan? get() = pendingRoutePlan ?: plan?.let {

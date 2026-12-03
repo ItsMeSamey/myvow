@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
         val routeRevision: Any? = null,
         val rememberSource: Boolean = false,
         val routeSession: Any? = null,
+        val replacingOpeningCapture: Boolean = false,
     ) {
         var step = if (source == null) Step.READY else Step.MICROPHONE
         var grant: Intent? = null
@@ -112,6 +113,9 @@ class MainActivity : ComponentActivity() {
         val incomingCodecStatus: String?,
         val incomingCodecHint: String?,
         val capturePaused: Boolean,
+        val captureOpening: Boolean,
+        val openingRouteEnabled: Boolean,
+        val openingSendOffEnabled: Boolean,
     )
 
     private lateinit var form: Form
@@ -251,15 +255,17 @@ class MainActivity : ComponentActivity() {
         return BridgeScreen(this, object : BridgeScreen.Actions {
             override fun selectSource(deviceId: String, source: AudioSource) {
                 val snapshot = BridgeRuntime.snapshot
-                if (!ownsForeground || !audioControlsEnabled(deviceId, snapshot)) return
+                val opening = canChangeOpeningCapture(deviceId, snapshot)
+                if (!ownsForeground || (!audioControlsEnabled(deviceId, snapshot) && !opening)) return
+                if (snapshot.capturePausedFor(deviceId, BridgeRuntime.desiredLink?.device?.id)) return
                 val preference = peerAudio.read(deviceId)
-                val plan = activePlan(deviceId, snapshot)
+                val plan = if (opening) snapshot.controlsPlan else activePlan(deviceId, snapshot)
                 if (plan == null) {
                     if (!preference.send) return
                     peerAudio.writeCaptureSource(deviceId, source)
                     bindSetup()
                 } else if (plan.source != null && plan.source != source) {
-                    beginSendConsent(deviceId, source, stopCurrentSource = true)
+                    beginSendConsent(deviceId, source, stopCurrentSource = true, replacingOpeningCapture = opening)
                 }
             }
 
@@ -522,7 +528,8 @@ class MainActivity : ComponentActivity() {
         screen?.showDeviceSettings(
             device, controls.preference, controls.displayPlan, controls.enabled, controls.receiveEnabled, controls.codecStatus,
             controls.incomingCodecEnabled, controls.incomingCodecStatus, controls.incomingCodecHint,
-            capturePaused = controls.capturePaused,
+            capturePaused = controls.capturePaused, captureOpening = controls.captureOpening,
+            openingRouteEnabled = controls.openingRouteEnabled, openingSendOffEnabled = controls.openingSendOffEnabled,
         )
         bindSetup()
     }
@@ -554,7 +561,8 @@ class MainActivity : ComponentActivity() {
         screen.bindSetup(
             controls.preference, controls.displayPlan, controls.enabled, controls.receiveEnabled, controls.codecStatus,
             controls.incomingCodecEnabled, controls.incomingCodecStatus, controls.incomingCodecHint,
-            capturePaused = controls.capturePaused,
+            capturePaused = controls.capturePaused, captureOpening = controls.captureOpening,
+            openingRouteEnabled = controls.openingRouteEnabled, openingSendOffEnabled = controls.openingSendOffEnabled,
         )
     }
 
@@ -575,6 +583,8 @@ class MainActivity : ComponentActivity() {
         val displayPlan = snapshot.controlsPlan.takeIf { snapshot.running && selected != null }
             ?: selected?.takeIf { it.restoredCapturePending }?.plan
         val enabled = audioControlsEnabled(deviceId, snapshot)
+        val openingSendOffEnabled = canCancelOpeningCapture(deviceId, snapshot)
+        val openingRouteEnabled = openingSendOffEnabled && !snapshot.recovering
         val preference = peerAudio.read(deviceId)
         val connectedStats = snapshot.stats?.takeIf {
             selected != null && snapshot.phase == Phase.CONNECTED && !snapshot.recovering
@@ -622,9 +632,11 @@ class MainActivity : ComponentActivity() {
                 sendCodec = SendCodecSettings.fromWireInt(sendPreview) ?: sendCodec,
                 receiveCodec = receiveCodec,
             ), displayPlan, enabled,
-            enabled || canCancelOpeningPlayback(deviceId, snapshot), codecStatus,
+            enabled || canCancelOpeningPlayback(deviceId, snapshot) || openingRouteEnabled, codecStatus,
             incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,
             capturePaused = snapshot.capturePausedFor(deviceId, selected?.device?.id),
+            captureOpening = selected != null && snapshot.running && snapshot.captureOpeningSource != null,
+            openingRouteEnabled = openingRouteEnabled, openingSendOffEnabled = openingSendOffEnabled,
         )
     }
 
@@ -642,6 +654,15 @@ class MainActivity : ComponentActivity() {
             else -> false
         }
     }
+
+    private fun canChangeOpeningCapture(deviceId: String, snapshot: BridgeSnapshot) =
+        canCancelOpeningCapture(deviceId, snapshot) && !snapshot.recovering
+
+    private fun canCancelOpeningCapture(deviceId: String, snapshot: BridgeSnapshot) =
+        snapshot.canCancelOpeningCapture && snapshot.running && snapshot.plan != null &&
+            BridgeRuntime.desiredLink?.device?.id == deviceId && BridgeRuntime.changeRoute != null &&
+            !peerAudio.isAudioPreferenceRetiring(deviceId) && form.attempt?.device?.id != deviceId &&
+            form.routeConsent?.routeDeviceId != deviceId
 
     private fun canCancelOpeningPlayback(deviceId: String, snapshot: BridgeSnapshot) =
         snapshot.canCancelOpeningPlayback && BridgeRuntime.desiredLink?.device?.id == deviceId &&
@@ -806,18 +827,20 @@ class MainActivity : ComponentActivity() {
 
     private fun changeSend(deviceId: String, enabled: Boolean) {
         val state = BridgeRuntime.snapshot
-        if (!ownsForeground || !audioControlsEnabled(deviceId, state)) return
+        val cancelOpening = !enabled && canCancelOpeningCapture(deviceId, state)
+        val allowed = audioControlsEnabled(deviceId, state) || cancelOpening
+        if (!ownsForeground || !allowed) return
         if (enabled && state.capturePausedFor(deviceId, BridgeRuntime.desiredLink?.device?.id)) return
         val preference = peerAudio.read(deviceId)
         val plan = activePlan(deviceId, state)
-        if (plan == null) {
+        if (cancelOpening || (!enabled && plan != null)) {
+            BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null, intent = AudioRouteIntent.REMEMBER_OFF))
+            bindSetup()
+        } else if (plan == null) {
             peerAudio.writeRouteChoice(deviceId, AudioRoute.SEND, enabled)
             bindSetup()
         } else if (enabled && plan.source == null) {
             beginSendConsent(deviceId, preference.source)
-        } else if (!enabled) {
-            BridgeRuntime.changeRoute?.invoke(RouteChange.Send(null, intent = AudioRouteIntent.REMEMBER_OFF))
-            bindSetup()
         }
     }
 
@@ -826,6 +849,7 @@ class MainActivity : ComponentActivity() {
         source: AudioSource,
         request: AudioRouteRequest? = null,
         stopCurrentSource: Boolean = false,
+        replacingOpeningCapture: Boolean = false,
     ) {
         if (BridgeRuntime.snapshot.stats?.receiveOnly == true) return
         val owner = BridgeRuntime.changeRoute ?: return
@@ -834,6 +858,7 @@ class MainActivity : ComponentActivity() {
             request?.intent ?: if (stopCurrentSource) AudioRouteIntent.START_LIVE else AudioRouteIntent.REMEMBER_ON,
             request?.revision ?: peerAudio.routeChoiceRevision(deviceId, AudioRoute.SEND),
             rememberSource = stopCurrentSource,
+            replacingOpeningCapture = replacingOpeningCapture,
             routeSession = BridgeRuntime.snapshot.routeSession ?: return,
         )
         form.routeConsent = consent
@@ -847,9 +872,11 @@ class MainActivity : ComponentActivity() {
 
     private fun changeReceive(deviceId: String, enabled: Boolean) {
         val state = BridgeRuntime.snapshot
-        val allowed = audioControlsEnabled(deviceId, state) || (!enabled && canCancelOpeningPlayback(deviceId, state))
+        val opening = canChangeOpeningCapture(deviceId, state)
+        val allowed = audioControlsEnabled(deviceId, state) || opening ||
+            (!enabled && canCancelOpeningPlayback(deviceId, state))
         if (!ownsForeground || !allowed) return
-        if (activePlan(deviceId, state) != null) {
+        if (opening || activePlan(deviceId, state) != null) {
             BridgeRuntime.changeRoute?.invoke(RouteChange.Receive(enabled, AudioRouteIntent.remembered(enabled)))
         } else {
             peerAudio.writeRouteChoice(deviceId, AudioRoute.RECEIVE, enabled)
@@ -908,7 +935,7 @@ class MainActivity : ComponentActivity() {
         if (consent.step == Step.STOPPING_SOURCE) {
             val state = BridgeRuntime.snapshot
             if (state.routePending) return
-            if (!state.canStartApprovedCapture) {
+            if (!state.canQueueApprovedCapture(consent.replacingOpeningCapture)) {
                 failSendConsent("Could not switch the audio source. Check Send local audio and try again.")
                 return
             }
@@ -945,7 +972,7 @@ class MainActivity : ComponentActivity() {
         }
 
         if (owner != null) {
-            if (!BridgeRuntime.snapshot.canStartApprovedCapture) {
+            if (!BridgeRuntime.snapshot.canQueueApprovedCapture(consent.replacingOpeningCapture)) {
                 failSendConsent("The audio route changed. Review Send local audio and try again.")
                 return
             }
