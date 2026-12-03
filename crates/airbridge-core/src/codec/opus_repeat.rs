@@ -13,11 +13,27 @@ pub(crate) fn is_opus_record(body: &[u8]) -> bool {
 pub(super) struct OpusRepeat {
     sequence: u64,
     route: u64,
-    received: Instant,
+    first_received: Instant,
     data: [u8; MAX_PACKET],
     len: usize,
     tag: Option<AudioTag>,
     conflicting: bool,
+    during_retry: bool,
+}
+
+// Local to this playback schedule. Reset, reanchor, route retirement and policy
+// withdrawal revoke the receipt, even if the same numeric head returns.
+#[derive(Clone, Copy)]
+pub(super) struct OpusCapacityRetry {
+    sequence: u64,
+    deadline: Instant,
+    opened: Instant,
+    ingress_end: Instant,
+    expires: Instant,
+    // First qualifying current-head receipt, which can follow a buffered future copy.
+    received: Option<Instant>,
+    // The recovery route and the physical callback's device generation.
+    owner: (u64, u64),
 }
 
 fn repeat_index(sequence: u64) -> usize {
@@ -25,12 +41,61 @@ fn repeat_index(sequence: u64) -> usize {
 }
 
 impl Playback {
+    fn opus_retry_owner(&self, capacity: Option<OutputCapacity>) -> Option<(u64, u64)> {
+        let capacity = capacity?;
+        let route = capacity.playing_route?;
+        let (device, _) = capacity.stable_callback?;
+        (self.measured_hold.route == Some(route)
+            && self.protection_preference == 100
+            && self.floor_enabled
+            && self.applied_extra == self.effective_target_extra()
+            && self.can_repeat_opus())
+            .then_some((route, device))
+    }
+
+    pub(super) fn open_opus_retry(
+        &self,
+        sequence: u64,
+        deadline: Instant,
+        now: Instant,
+        wake: Instant,
+        expires: Instant,
+        capacity: OutputCapacity,
+    ) -> Option<OpusCapacityRetry> {
+        let owner = self.opus_retry_owner(Some(capacity))?;
+        let ingress_end = wake.min(deadline + crate::ACTIVE_RECEIVE_WAIT).min(expires);
+        (now <= ingress_end).then_some(OpusCapacityRetry {
+            sequence,
+            deadline,
+            opened: now,
+            ingress_end,
+            expires,
+            received: None,
+            owner,
+        })
+    }
+
+    pub(super) fn current_opus_retry(
+        &self,
+        retry: Option<OpusCapacityRetry>,
+        sequence: u64,
+        deadline: Instant,
+        capacity: Option<OutputCapacity>,
+    ) -> Option<OpusCapacityRetry> {
+        retry.filter(|retry| {
+            retry.sequence == sequence
+                && retry.deadline == deadline
+                && self.opus_retry_owner(capacity) == Some(retry.owner)
+        })
+    }
+
     pub(super) fn ingest_opus_repeat(
         &mut self,
         word: u32,
         bytes: &[u8],
         tag: Option<AudioTag>,
         now: Instant,
+        capacity: Option<OutputCapacity>,
     ) -> Arrival {
         let (Some(next), Some(deadline), Some(route)) =
             (self.next, self.deadline, self.measured_hold.route)
@@ -38,9 +103,12 @@ impl Playback {
             return Arrival::Ignored;
         };
         let sequence = unwrap_sequence(u64::from(word & SEQUENCE_MASK), Some(next));
+        let during_retry = sequence == next && now > deadline;
         if sequence < next
             || sequence - next >= OPUS_REPEAT_WINDOW as u64
-            || (sequence == next && now > deadline)
+            || (during_retry && (!self.schedule.waiting_for_output
+                || self.current_opus_retry(self.schedule.opus_retry, sequence, deadline, capacity)
+                    .is_none_or(|retry| now < retry.opened || now > retry.ingress_end)))
             || !self.can_repeat_opus()
             || word & (SIGNAL | REPAIR | LONG_NEXT) != SIGNAL
             || self.blocks.iter().any(|block| block.sequence == sequence)
@@ -57,22 +125,36 @@ impl Playback {
             .as_mut()
             .filter(|repeat| repeat.route == route && repeat.sequence == sequence)
         {
+            // The nominal slot keeps its ordinary priority, including any earlier
+            // conflict. Only a post-deadline future record needs a fresh receipt.
+            if during_retry && repeat.first_received <= deadline {
+                return Arrival::Ignored;
+            }
             repeat.conflicting |= &repeat.data[..repeat.len] != bytes || repeat.tag != tag;
-            return Arrival::Ignored;
+            if !during_retry || repeat.conflicting || repeat.during_retry {
+                return Arrival::Ignored;
+            }
+            repeat.during_retry = true;
+        } else {
+            // Within the live window no two ordinals have the same index.
+            let mut data = [0; MAX_PACKET];
+            data[..bytes.len()].copy_from_slice(bytes);
+            *slot = Some(OpusRepeat {
+                sequence,
+                route,
+                first_received: now,
+                data,
+                len: bytes.len(),
+                tag,
+                conflicting: false,
+                during_retry,
+            });
         }
-        // Within the live window no two ordinals have the same index.
-        // A retired ordinal at this index can be overwritten.
-        let mut data = [0; MAX_PACKET];
-        data[..bytes.len()].copy_from_slice(bytes);
-        *slot = Some(OpusRepeat {
-            sequence,
-            route,
-            received: now,
-            data,
-            len: bytes.len(),
-            tag,
-            conflicting: false,
-        });
+        if during_retry {
+            // Only a newly qualified observation reaches here. Later identical
+            // copies keep this timestamp and the original source expiry intact.
+            self.schedule.opus_retry.as_mut().expect("validated capacity retry").received = Some(now);
+        }
         Arrival::Repeat
     }
 
@@ -81,8 +163,11 @@ impl Playback {
         sequence: u64,
         deadline: Instant,
         ordinary_missing: bool,
+        now: Instant,
+        retry_capacity: Option<OutputCapacity>,
         pcm: &mut [i16; FRAME_SAMPLES],
     ) -> Option<Block> {
+        let retry = self.schedule.opus_retry.take();
         // Keep the copy out of the native queue until the ordinary source decision.
         // A candidate never supplies future-packet FEC or opens a longer wait.
         let slot = &mut self.opus_repeats[repeat_index(sequence)];
@@ -97,10 +182,23 @@ impl Playback {
             || repeat.conflicting
             || !self.can_repeat_opus()
             || self.measured_hold.route != Some(repeat.route)
-            || repeat.received > deadline
         {
             return None;
         }
+        let received = if repeat.during_retry {
+            let retry = self.current_opus_retry(retry, sequence, deadline, retry_capacity)?;
+            let received = retry.received?;
+            // Admission of the packet and ordinary admission of its PCM have
+            // separate limits. Only a still-pending capacity stall can reach here.
+            if received < retry.opened || received > retry.ingress_end
+                || now < received || now > retry.expires
+            {
+                return None;
+            }
+            received
+        } else {
+            (repeat.first_received <= deadline).then_some(repeat.first_received)?
+        };
         self.decoder
             .decode_opus_repeat(
                 &mut self.opus_repeat_decoder,
@@ -113,8 +211,8 @@ impl Playback {
                 delivery: Delivery::Repeat,
                 format: PrimaryFormat::Opus,
                 sequence,
-                received: repeat.received,
-                first_received: repeat.received,
+                received,
+                first_received: repeat.first_received,
                 expires: deadline,
                 repeat_decision_limit: None,
                 slots: 1,

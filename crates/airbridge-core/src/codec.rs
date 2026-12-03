@@ -33,7 +33,7 @@ pub(crate) use primary_decode::PrimaryDecoder;
 pub(crate) use primary_encode::{PrimaryEncoder, PrimaryEncoding};
 mod opus_fixture;
 mod opus_repeat;
-use opus_repeat::{OPUS_REPEAT_WINDOW, OpusRepeat};
+use opus_repeat::{OPUS_REPEAT_WINDOW, OpusCapacityRetry, OpusRepeat};
 pub(crate) use opus_repeat::is_opus_record;
 #[cfg(test)]
 use libopus_sys as opus;
@@ -784,6 +784,7 @@ struct OutputSchedule {
     protection: Option<ProtectionWait>,
     wake: Option<Instant>,
     waiting_for_output: bool,
+    opus_retry: Option<OpusCapacityRetry>,
     awaiting_first_reader: bool,
     buffered_source: bool,
     prior_silent: bool,
@@ -1025,6 +1026,7 @@ impl Playback {
     pub(crate) fn set_protection_preference(&mut self, protection: u8) {
         let protection = protection.min(100);
         if self.protection_preference != protection {
+            self.schedule.opus_retry = None;
             self.schedule.paid_pressure = None;
             self.hold_recovery.invalidate_release_proof();
         }
@@ -1115,6 +1117,7 @@ impl Playback {
     }
 
     fn reset_measured_hold(&mut self) {
+        self.schedule.opus_retry = None;
         self.opus_repeats = std::array::from_fn(|_| None);
         self.opus_repeat_ready = false;
         self.measured_hold = MeasuredHold::default();
@@ -1145,6 +1148,7 @@ impl Playback {
         }
         let prior = self.effective_target_extra();
         if self.measured_hold.observe(sequence, received, miss) && self.effective_target_extra() != prior {
+            self.schedule.opus_retry = None;
             self.schedule.paid_pressure = None;
         }
     }
@@ -1449,7 +1453,7 @@ impl Playback {
             return Arrival::Ignored;
         };
         if repeat && format == PrimaryFormat::Opus {
-            return self.ingest_opus_repeat(word, bytes, tag, now);
+            return self.ingest_opus_repeat(word, bytes, tag, now, capacity);
         }
         let protected = word & REPAIR != 0;
         let signal = word & SIGNAL != 0;
@@ -2376,6 +2380,7 @@ impl Playback {
                 self.schedule.awaiting_first_reader = true;
                 self.schedule.wake = None;
                 self.deadline = None;
+                self.schedule.opus_retry = None;
                 self.opus_repeats = std::array::from_fn(|_| None);
                 return;
             }
@@ -2599,6 +2604,19 @@ impl Playback {
                         return;
                     }
                     Admission::RetryCapacity(wake) => {
+                        // Only the first physical stall for this head may admit a late copy.
+                        // A subsequent capacity poll keeps its ordinary wake independently.
+                        if self.schedule.waiting_for_output {
+                            // A real poll with an unqualified or different output revokes
+                            // the old grant. A delay between polls does not issue a new one.
+                            self.schedule.opus_retry = self.current_opus_retry(
+                                self.schedule.opus_retry, sequence, deadline, Some(capacity),
+                            );
+                        } else if ordinary_admission && index.is_none() && slots == 1 {
+                            self.schedule.opus_retry = self.open_opus_retry(
+                                sequence, deadline, now, wake, expires, capacity,
+                            );
+                        }
                         self.schedule.wake = Some(wake);
                         self.schedule.waiting_for_output = true;
                         return;
@@ -2663,6 +2681,8 @@ impl Playback {
                 sequence,
                 deadline,
                 ordinary_missing,
+                now,
+                capacity.filter(|_| waited && ordinary_admission),
                 pcm.first_chunk_mut::<FRAME_SAMPLES>().unwrap(),
             );
             let opus_repeat = repeat.is_some();
@@ -3468,6 +3488,9 @@ impl Playback {
             if !REQUIRE_SLACK
                 || self.hold_recovery.can_reduce(self.applied_extra, frame_duration(advance))
             {
+                if target != self.effective_target_extra() {
+                    self.schedule.opus_retry = None;
+                }
                 self.target_extra = ordinary;
                 self.measured_hold.target = measured;
                 self.decay_at = now + FEEDBACK_INTERVAL;

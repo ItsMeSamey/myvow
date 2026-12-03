@@ -166,6 +166,7 @@ impl Playback {
         {
             return;
         }
+        self.schedule.opus_retry = None;
         self.opus_repeats = std::array::from_fn(|_| None);
         self.opus_repeat_ready = false;
         self.apply_startup_silence(span.first, span.end);

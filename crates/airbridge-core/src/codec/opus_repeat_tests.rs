@@ -493,9 +493,21 @@ struct RetryPlayback {
 
 impl RetryPlayback {
     fn new(start: Instant, packets: &[Vec<u8>], phase: Duration, native_head: bool) -> Self {
+        let speaker = Self::with_protection(start, packets, phase, native_head, 100);
+        assert_eq!(speaker.playback.hold(), Duration::from_millis(36));
+        speaker
+    }
+
+    fn with_protection(
+        start: Instant,
+        packets: &[Vec<u8>],
+        phase: Duration,
+        native_head: bool,
+        protection: u8,
+    ) -> Self {
         let mut speaker = Self {
             playback: Playback::new(PrimaryDecoder::new().unwrap(), start)
-                .with_protection_floor(100),
+                .with_protection_floor(protection),
             playout: crate::playout::Playout::new(),
             fifo: crate::SampleRing::new(crate::playout::BUFFER_SAMPLES),
             last_event: start,
@@ -520,7 +532,7 @@ impl RetryPlayback {
         }
         receive(3);
 
-        let first_due = start + Duration::from_millis(36);
+        let first_due = start + speaker.playback.hold();
         assert_eq!(speaker.playback.source_deadline_for_test(), Some((0, first_due)));
         assert!(!speaker.poll(first_due).unwrap().concealed);
         speaker.callback(first_due + phase);
@@ -529,7 +541,6 @@ impl RetryPlayback {
         let capacity = speaker.capacity();
         assert_eq!(capacity.playing_route, Some(speaker.playout.recovery_epoch()));
         assert_eq!(capacity.stable_callback, Some((speaker.playout.device_generation(), CALLBACK_FRAMES)));
-        assert_eq!(speaker.playback.hold(), Duration::from_millis(36));
         assert_eq!(speaker.playback.effective_target_extra(), speaker.playback.applied_extra);
         assert!(speaker.playback.can_repeat_opus());
         let evidence = speaker.playback.take_decode_evidence();
@@ -676,9 +687,15 @@ fn copy_during_capacity_retry(callback_phase_ms: u64) {
         Arrival::Accepted { signal: true },
     );
 
+    if phase > crate::ACTIVE_RECEIVE_WAIT {
+        for speaker in [&mut plc, &mut copy, &mut native, &mut late_native] {
+            speaker.retry(due + crate::ACTIVE_RECEIVE_WAIT, due);
+        }
+    }
     let settle = due + phase;
     let plc_head = plc.release(settle, due);
     let copy_head = copy.release(settle, due);
+    assert_eq!(copy.ingest(&packets[2], settle, true, None), Arrival::Ignored);
     let native_head = native.release(settle, due);
     let late_native_head = late_native.release(settle, due);
     assert!(plc_head.concealed && !native_head.concealed);
@@ -733,6 +750,11 @@ fn opus_copy_during_existing_capacity_retry_phase_3_ms() {
 }
 
 #[test]
+fn opus_copy_received_before_first_retry_wake_survives_until_ready_at_5_ms() {
+    copy_during_capacity_retry(5);
+}
+
+#[test]
 fn opus_capacity_retry_does_not_renew_late_copy_eligibility() {
     let packets = packets();
     let start = Instant::now();
@@ -741,21 +763,31 @@ fn opus_capacity_retry_does_not_renew_late_copy_eligibility() {
     let mut on_time = RetryPlayback::new(start, &packets, phase, false);
     let mut early_late = RetryPlayback::new(start, &packets, phase, false);
     let mut expired = RetryPlayback::new(start, &packets, phase, false);
+    let mut withdrawn = RetryPlayback::new(start, &packets, phase, false);
     assert_eq!(on_time.ingest(&packets[2], due - phase, true, None), Arrival::Repeat);
-    for speaker in [&mut on_time, &mut early_late, &mut expired] {
+    for speaker in [&mut on_time, &mut early_late, &mut expired, &mut withdrawn] {
         speaker.retry(due, due);
     }
-    early_late.ingest(&packets[2], due + Duration::from_micros(500), true, None);
+    let received = due + Duration::from_micros(500);
+    assert_eq!(early_late.ingest(&packets[2], received, true, None), Arrival::Repeat);
+    assert_eq!(withdrawn.ingest(&packets[2], received, true, None), Arrival::Repeat);
+    withdrawn.playback.set_protection_preference(0);
+    withdrawn.playback.set_protection_preference(100);
     let cutoff = due + crate::ACTIVE_RECEIVE_WAIT;
-    for speaker in [&mut on_time, &mut early_late, &mut expired] {
+    for speaker in [&mut on_time, &mut early_late, &mut expired, &mut withdrawn] {
         speaker.retry(cutoff, due);
     }
     assert_eq!(expired.ingest(&packets[2], cutoff + Duration::from_nanos(1), true, None), Arrival::Ignored);
+    let mut different = packets[3].clone();
+    different[..HEADER].copy_from_slice(&packets[2][..HEADER]);
+    assert_eq!(early_late.ingest(&different, cutoff + Duration::from_nanos(1), true, None), Arrival::Ignored);
+    assert_eq!(early_late.playback.schedule.opus_retry.unwrap().received, Some(received));
     let settle = cutoff + phase;
     assert!(!on_time.release(settle, due).concealed);
-    assert!(early_late.release(settle, due).concealed);
+    assert!(!early_late.release(settle, due).concealed);
     assert!(expired.release(settle, due).concealed);
-    for speaker in [&on_time, &early_late, &expired] {
+    assert!(withdrawn.release(settle, due).concealed);
+    for speaker in [&on_time, &early_late, &expired, &withdrawn] {
         assert_eq!(speaker.playback.source_deadline_for_test(), Some((3, settle + FRAME_TIME)));
     }
     let evidence = on_time.playback.take_decode_evidence();
@@ -849,4 +881,229 @@ fn opus_capacity_retry_is_invalidated_by_continuity_route_or_policy_change() {
     retired.playback.set_measured_hold_route(replacement);
     assert_eq!(retired.capacity().playing_route, None);
     assert_eq!(retired.ingest(&packets[2], arrival, true, None), Arrival::Ignored);
+}
+
+#[test]
+fn opus_capacity_retry_requires_settled_maximum_protection() {
+    let packets = packets();
+    let start = Instant::now();
+    let phase = Duration::from_millis(1);
+    let mut below = RetryPlayback::with_protection(start, &packets, phase, false, 99);
+    let (source, due) = below.playback.source_deadline_for_test().unwrap();
+    assert_eq!(source, 2);
+    assert_eq!(below.playback.protection_preference, 99);
+    assert_eq!(below.playback.applied_extra, below.playback.effective_target_extra());
+    below.retry(due, due);
+    assert_eq!(below.ingest(&packets[2], due + phase, true, None), Arrival::Ignored);
+    assert!(below.release(due + phase, due).concealed);
+
+    // The first stall also consumes the opportunity when policy makes it ineligible.
+    let mut restored = RetryPlayback::new(start, &packets, phase, false);
+    let due = start + Duration::from_millis(56);
+    restored.playback.set_protection_preference(99);
+    restored.retry(due, due);
+    restored.playback.set_protection_preference(100);
+    assert_eq!(restored.playback.applied_extra, restored.playback.effective_target_extra());
+    restored.retry(due + Duration::from_micros(250), due);
+    assert_eq!(
+        restored.ingest(&packets[2], due + Duration::from_micros(500), true, None),
+        Arrival::Ignored,
+    );
+    assert!(restored.release(due + phase, due).concealed);
+}
+
+#[test]
+fn opus_capacity_retry_policy_withdrawal_retires_an_admitted_late_copy() {
+    let packets = packets();
+    let start = Instant::now();
+    let phase = Duration::from_millis(1);
+    let due = start + Duration::from_millis(56);
+    let mut speaker = RetryPlayback::new(start, &packets, phase, false);
+    speaker.retry(due, due);
+    assert_eq!(speaker.ingest(&packets[2], due + phase, true, None), Arrival::Repeat);
+    speaker.playback.set_protection_preference(0);
+    speaker.playback.set_protection_preference(100);
+    assert_eq!(speaker.playback.applied_extra, speaker.playback.effective_target_extra());
+    speaker.retry(due + phase, due);
+    assert!(speaker.release(due + 2 * phase, due).concealed);
+    let evidence = speaker.playback.take_decode_evidence();
+    assert_eq!((evidence.repeat_frames, evidence.plc_frames), (0, SLOT_FRAMES as u64));
+}
+
+#[test]
+fn opus_future_copy_needs_a_matching_new_receipt_during_its_own_retry() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Receipt {
+        FutureOnly,
+        Matching,
+        DifferentPayload,
+        #[cfg(feature = "audio-latency")]
+        DifferentTag,
+    }
+    let packets = packets();
+    let start = Instant::now();
+    let phase = Duration::from_millis(1);
+    let due = start + Duration::from_millis(76);
+    let future = due + Duration::from_micros(250);
+    let opened = due + Duration::from_micros(500);
+    let fresh = due + Duration::from_micros(750);
+    let mut different = packets[5].clone();
+    different[..HEADER].copy_from_slice(&packets[4][..HEADER]);
+    assert_ne!(&different[HEADER..], &packets[4][HEADER..]);
+
+    for case in [Receipt::FutureOnly, Receipt::Matching, Receipt::DifferentPayload,
+        #[cfg(feature = "audio-latency")] Receipt::DifferentTag,
+    ] {
+        let mut speaker = RetryPlayback::new(start, &packets, phase, true);
+        speaker.callback(start + Duration::from_millis(55));
+        assert!(!speaker.poll(start + Duration::from_millis(56)).unwrap().concealed);
+        for ms in [59, 63, 67, 71] {
+            speaker.callback(start + Duration::from_millis(ms));
+        }
+        // Source 3 is still current. Its on-time native receipt keeps ordinary
+        // cadence when the delayed poll finally makes source 4 the head.
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((3, due - FRAME_TIME)));
+        assert_eq!(speaker.ingest(&packets[4], future, true, source_tag()), Arrival::Repeat);
+        assert!(!speaker.poll(opened).unwrap().concealed);
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((4, due)));
+        assert!(speaker.capacity().route_frames + SLOT_FRAMES > OUTPUT_CEILING);
+        assert!(speaker.poll(opened).is_none());
+        assert!(speaker.playback.schedule.waiting_for_output);
+        assert_eq!(speaker.playback.next_wake(), Some(opened + crate::ACTIVE_RECEIVE_WAIT));
+        if case != Receipt::FutureOnly {
+            let body = if case == Receipt::DifferentPayload { &different } else { &packets[4] };
+            let tag = source_tag();
+            #[cfg(feature = "audio-latency")]
+            let tag = tag.map(|mut tag| {
+                tag.frame += usize::from(case == Receipt::DifferentTag);
+                tag
+            });
+            let arrival = speaker.ingest(body, fresh, true, tag);
+            assert_eq!(arrival, if case == Receipt::Matching { Arrival::Repeat } else { Arrival::Ignored });
+            // A matching follow-up can neither clear a conflict nor renew the credit.
+            assert_eq!(speaker.ingest(&packets[4], due + phase, true, source_tag()), Arrival::Ignored);
+        }
+        let stored = speaker.playback.opus_repeats[repeat_index(4)].as_ref().unwrap();
+        assert_eq!(stored.first_received, future);
+        assert_eq!(
+            speaker.playback.schedule.opus_retry.unwrap().received,
+            (case == Receipt::Matching).then_some(fresh),
+        );
+        speaker.callback(due + phase);
+        let head = speaker.poll(due + phase).unwrap();
+        assert_eq!(head.concealed, case != Receipt::Matching);
+        let evidence = speaker.playback.take_decode_evidence();
+        let repaired = if case == Receipt::Matching { SLOT_FRAMES as u64 } else { 0 };
+        assert_eq!((evidence.repeat_frames, evidence.repair_after_deadline_frames), (repaired, repaired));
+        assert_eq!(evidence.plc_frames, SLOT_FRAMES as u64 - repaired);
+        if case == Receipt::Matching {
+            assert_eq!(head.tag, source_tag());
+            assert_eq!(evidence.deadline_misses.slots, 1);
+        }
+    }
+}
+
+#[test]
+fn opus_capacity_retry_accepts_new_receipts_only_through_the_first_wake() {
+    let packets = packets();
+    let start = Instant::now();
+    let due = start + Duration::from_millis(56);
+    let phase = Duration::from_millis(1);
+    let cutoff = due + crate::ACTIVE_RECEIVE_WAIT;
+    let after = cutoff + Duration::from_nanos(1);
+    for (first_poll, arrival, decision, admitted, used) in [
+        (due, cutoff, cutoff, true, true),
+        (due, cutoff, after, true, true),
+        (due, after, after, false, false),
+        // A delayed first poll has a later wake, but the nominal deadline
+        // plus the existing active receive interval still caps its copy.
+        (due + phase, after, after, false, false),
+    ] {
+        let mut speaker = RetryPlayback::new(start, &packets, phase, false);
+        speaker.retry(first_poll, due);
+        assert_eq!(
+            speaker.ingest(&packets[2], arrival, true, None),
+            if admitted { Arrival::Repeat } else { Arrival::Ignored },
+        );
+        assert_eq!(!speaker.release(decision, due).concealed, used);
+    }
+}
+
+#[test]
+fn opus_capacity_retry_requires_room_by_the_original_source_expiry() {
+    let packets = packets();
+    let start = Instant::now();
+    let phase = Duration::from_millis(1);
+    let due = start + Duration::from_millis(56);
+    let ingress_end = due + crate::ACTIVE_RECEIVE_WAIT;
+    let expires = due + FRAME_TIME * MAX_REORDER as u32 + crate::ACTIVE_RECEIVE_WAIT;
+    let arrival = due + Duration::from_micros(500);
+    let tick = Duration::from_nanos(1);
+    for decision in [expires - tick, expires] {
+        let mut copy = RetryPlayback::new(start, &packets, phase, false);
+        let mut on_time = RetryPlayback::new(start, &packets, phase, false);
+        let mut missed = RetryPlayback::new(start, &packets, phase, false);
+        assert_eq!(on_time.ingest(&packets[2], due - phase, true, None), Arrival::Repeat);
+        for speaker in [&mut copy, &mut on_time, &mut missed] {
+            speaker.retry(due, due);
+            assert_eq!(speaker.playback.schedule.opus_retry.unwrap().expires, expires);
+        }
+        assert_eq!(copy.ingest(&packets[2], arrival, true, None), Arrival::Repeat);
+        for speaker in [&mut copy, &mut on_time, &mut missed] {
+            speaker.retry(ingress_end, due);
+        }
+        assert_eq!(missed.ingest(&packets[2], ingress_end + tick, true, None), Arrival::Ignored);
+        let exact = copy.release(decision, due);
+        let reference = on_time.release(decision, due);
+        assert!(missed.release(decision, due).concealed);
+        assert!(!exact.concealed && !reference.concealed);
+        assert!(exact.pcm == reference.pcm);
+        assert_eq!(exact.start, reference.start);
+        let evidence = copy.playback.take_decode_evidence();
+        assert_eq!((evidence.repeat_frames, evidence.repair_after_deadline_frames, evidence.plc_frames),
+            (SLOT_FRAMES as u64, SLOT_FRAMES as u64, 0));
+        assert_eq!(evidence.deadline_misses.slots, 1);
+        for speaker in [&copy, &on_time, &missed] {
+            assert_eq!(speaker.playback.source_deadline_for_test(), Some((3, decision + FRAME_TIME)));
+        }
+    }
+
+    // At E, admission expires a still-full head. Even with room, E+1ns is too late.
+    for (decision, has_room) in [(expires, false), (expires + tick, true)] {
+        let mut speaker = RetryPlayback::new(start, &packets, phase, false);
+        speaker.retry(due, due);
+        assert_eq!(speaker.ingest(&packets[2], arrival, true, None), Arrival::Repeat);
+        speaker.retry(ingress_end, due);
+        if has_room {
+            speaker.callback(decision);
+        }
+        assert_eq!(speaker.capacity().route_frames + SLOT_FRAMES <= OUTPUT_CEILING, has_room);
+        assert!(speaker.poll(decision).is_none());
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((3, decision)));
+        assert!(speaker.playback.schedule.opus_retry.is_none());
+        assert_eq!(speaker.ingest(&packets[2], decision, true, None), Arrival::Ignored);
+        let evidence = speaker.playback.take_decode_evidence();
+        assert_eq!((evidence.repeat_frames, evidence.plc_frames), (0, 0));
+    }
+}
+
+#[test]
+fn opus_capacity_retry_retires_its_copy_on_an_observed_unqualified_output() {
+    let packets = packets();
+    let start = Instant::now();
+    let phase = Duration::from_millis(1);
+    let due = start + Duration::from_millis(56);
+    let mut speaker = RetryPlayback::new(start, &packets, phase, false);
+    let route = speaker.capacity().playing_route;
+    let device = speaker.playout.device_generation();
+    speaker.retry(due, due);
+    assert_eq!(speaker.ingest(&packets[2], due + Duration::from_micros(500), true, None), Arrival::Repeat);
+    speaker.playout.stop_device_buffer();
+    assert_eq!(speaker.capacity().playing_route, None);
+    speaker.retry(due + phase, due);
+    speaker.callback(due + 2 * phase);
+    speaker.callback(due + 3 * phase);
+    assert_eq!(speaker.capacity().playing_route, route);
+    assert_eq!(speaker.capacity().stable_callback, Some((device, CALLBACK_FRAMES)));
+    assert!(speaker.poll(due + 3 * phase).unwrap().concealed);
 }
