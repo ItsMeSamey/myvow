@@ -439,6 +439,24 @@ struct SentEncoding {
     bitrate: u32,
 }
 
+/// Encoder evidence for the current capture source. Never serialized to IPC.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SenderLossDiagnostic {
+    consumed: Option<(u16, AgeStamp)>,
+    opus_expected_loss_pct: Option<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for SenderLossDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderLossDiagnostic")
+            .field("control_loss_permille", &self.consumed.map(|(loss, _)| loss))
+            .field("opus_expected_loss_pct", &self.opus_expected_loss_pct)
+            .finish()
+    }
+}
+
 struct Shared {
     socket: UdpSocket,
     addr: SocketAddr,
@@ -509,6 +527,10 @@ struct Shared {
 
 #[derive(Default)]
 struct AudioEvidenceCounters {
+    #[cfg(target_os = "linux")]
+    sent_loss: Mutex<Option<(SentEncoding, SenderLossDiagnostic)>>,
+    #[cfg(target_os = "linux")]
+    sent_loss_current: AtomicBool,
     primary_wire_bytes: AtomicU64,
     history_payload_bytes: AtomicU64,
     repeat_wire_bytes: AtomicU64,
@@ -687,7 +709,17 @@ impl AudioEvidenceCounters {
     fn snapshot(&self, s: &Shared) -> AudioEvidence {
         let now_ms = s.elapsed_micros() / 1000;
         let tx_generation = self.transmit_generation.load(Ordering::Acquire);
+        #[cfg(target_os = "linux")]
+        let sent_loss = self.sent_loss.try_lock().ok().and_then(|published| {
+            published.filter(|(scope, _)| {
+                self.sent_loss_current.load(Ordering::Acquire)
+                    && scope.generation == tx_generation
+                    && scope.source == s.capture_source.load(Ordering::Acquire)
+            }).map(|(scope, loss)| ((scope.codec, scope.bitrate), loss))
+        });
         let mut evidence = AudioEvidence {
+            #[cfg(target_os = "linux")]
+            sent_loss,
             primary_wire_bytes: self.primary_wire_bytes.load(Ordering::Relaxed),
             history_payload_bytes: self.history_payload_bytes.load(Ordering::Relaxed),
             repeat_wire_bytes: self.repeat_wire_bytes.load(Ordering::Relaxed),
@@ -743,6 +775,8 @@ impl AudioEvidenceCounters {
         if tx_generation != self.transmit_generation.load(Ordering::Acquire)
             || tx_generation != self.link_generation.load(Ordering::Acquire)
         {
+            #[cfg(target_os = "linux")]
+            { evidence.sent_loss = None; }
             evidence.tx_packet_ms = None;
             evidence.tx_encode_us = None;
             evidence.tx_capture_to_encode_us = None;
@@ -2982,6 +3016,10 @@ fn transmit_with_clock_guarded(
     let mut control = codec::RateControl::default();
     let mut active_codec = SendCodec::Lc3;
     let mut last_encoding = None;
+    #[cfg(target_os = "linux")]
+    let mut last_published_loss = None;
+    #[cfg(target_os = "linux")]
+    let mut consumed_loss = None;
     let mut repair = codec::repair::AudioRepair::default();
     let mut last_feedback = 0;
     let mut silence = silence_run::Sender::default();
@@ -3006,6 +3044,8 @@ fn transmit_with_clock_guarded(
             )
         };
         if previous != peer || measured_generation != generation {
+            #[cfg(target_os = "linux")]
+            { consumed_loss = None; }
             heartbeat_retry.clear();
             repair.reset();
             last_primary = None;
@@ -3095,10 +3135,15 @@ fn transmit_with_clock_guarded(
                 };
                 if fresh_feedback && !recovering {
                     control.observe(feedback as u16, sampled.zip(fresh_rtt));
+                    #[cfg(target_os = "linux")]
+                    { consumed_loss = AgeStamp::from_ns(receipt.received_ns).map(|at| (feedback as u16, at)); }
                 }
             }
             let input_source = s.capture_source.load(Ordering::Acquire);
             if input_source != previous_source {
+                // Feedback is consumed before the capture source is sampled.
+                #[cfg(target_os = "linux")]
+                { consumed_loss = None; }
                 last_primary = None;
                 overlap_units = 0;
                 encoder.reset();
@@ -3505,12 +3550,34 @@ fn transmit_with_clock_guarded(
                     );
                     let sent_at = clock();
                     last_primary = Some(sent_at);
-                    let sent_encoding = Some(SentEncoding {
+                    let sent_encoding = SentEncoding {
                         generation,
                         source: input_source,
                         codec,
                         bitrate: encoding.bitrate() as u32,
-                    });
+                    };
+                    #[cfg(target_os = "linux")]
+                    {
+                        let loss = SenderLossDiagnostic {
+                            consumed: if recovering { None } else { consumed_loss },
+                            opus_expected_loss_pct: encoder.configured_opus_loss_pct(),
+                        };
+                        let published = Some((sent_encoding, loss));
+                        if published != last_published_loss {
+                            // A paused status reader must never delay the next primary.
+                            // Suppress older evidence if we cannot publish this change.
+                            let evidence = &s.audio_evidence;
+                            if let Ok(mut slot) = evidence.sent_loss.try_lock() {
+                                *slot = published;
+                                evidence.sent_loss_current.store(true, Ordering::Release);
+                                last_published_loss = published;
+                            } else {
+                                evidence.sent_loss_current.store(false, Ordering::Release);
+                                last_published_loss = None;
+                            }
+                        }
+                    }
+                    let sent_encoding = Some(sent_encoding);
                     if last_encoding != sent_encoding {
                         *s.sent_encoding.lock().unwrap() = sent_encoding;
                         last_encoding = sent_encoding;

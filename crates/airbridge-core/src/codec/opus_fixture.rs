@@ -43,6 +43,11 @@ pub(crate) struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
+    #[cfg(target_os = "linux")]
+    pub(super) fn configured_loss_pct(&self) -> Option<u8> {
+        self.configured.map(|rate| rate.loss_percent as u8)
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         let mut error = 0;
         // SAFETY: valid Opus parameters and a writable error out parameter.

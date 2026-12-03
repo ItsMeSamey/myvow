@@ -114,6 +114,11 @@ pub(crate) struct PrimaryEncoder {
 }
 
 impl PrimaryEncoder {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configured_opus_loss_pct(&self) -> Option<u8> {
+        self.opus.as_ref()?.configured_loss_pct()
+    }
+
     pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             native: lc3::Encoder::new()?,
