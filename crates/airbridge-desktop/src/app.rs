@@ -3799,6 +3799,8 @@ pub struct Engine {
     persisted_active_peer: Option<String>,
     pending_active_peer_write: Option<PendingActivePeerWrite>,
     active_peer_restore_retry: Option<Instant>,
+    #[cfg(test)]
+    terminal_link_diagnostics: Vec<String>,
     // One worker survives live-link replacements; a blocked filesystem cannot
     // accumulate detached workers across reconnects.
     pub(crate) remote_artwork: crate::media::remote_artwork::ArtworkCache,
@@ -4864,10 +4866,13 @@ impl Engine {
         let dropped_frames = live.worker.as_ref().map_or(0, Worker::dropped_frames);
         let route_failed = live.view.audio_error.is_some();
         let evidence = live.session.audio_evidence();
-        if let Some(event) = live
-            .diagnostics
-            .observe(now, &stats, evidence, route_failed)
-        {
+        // Goodbye has its own row at the committed retirement below.
+        let diagnostic = if stats.remote_disconnected {
+            None
+        } else {
+            live.diagnostics.observe(now, &stats, evidence, route_failed)
+        };
+        if let Some(event) = diagnostic {
             let playback_open = live
                 .worker
                 .as_ref()
@@ -4958,13 +4963,16 @@ impl Engine {
                     }
                 }
                 Some(retired) => {
+                    let remote_disconnected = retired == UnboundRetirement::RemoteDisconnected;
                     if superseded {
+                        self.record_terminal_link(sampled, remote_disconnected);
                         self.remote_helper.request(None);
                         self.live = None;
-                    } else if retired == UnboundRetirement::RemoteDisconnected {
-                        return Some(self.finish_remote_disconnect());
+                    } else if remote_disconnected {
+                        return Some(self.finish_remote_disconnect(sampled));
                     } else {
                         let peer = live.view.peer.clone();
+                        self.record_terminal_link(sampled, false);
                         self.clear_connection();
                         self.set_peer_notice(peer, Notice::Error("Peer disconnected.".into()));
                     }
@@ -4972,7 +4980,9 @@ impl Engine {
                 }
             }
         } else if !superseded {
-            return sampled.remote_disconnected.then(|| self.finish_remote_disconnect());
+            return sampled
+                .remote_disconnected
+                .then(|| self.finish_remote_disconnect(sampled));
         }
         // A withdrawn receive route or replacement selection revokes the stale view.
         let changed = live.view.media != MediaSnapshot::default()
@@ -5016,7 +5026,7 @@ impl Engine {
         let stats = live.view.stats;
         let changed = stats != sampled;
         if stats.remote_disconnected {
-            return self.finish_remote_disconnect();
+            return self.finish_remote_disconnect(stats);
         }
         if stats.receive_only {
             // Keep the selected live view and output worker without crediting
@@ -5067,12 +5077,14 @@ impl Engine {
     }
 
     fn recheck_soft_timeout(&mut self) -> bool {
-        match self
-            .live
-            .as_ref()
-            .and_then(|live| live.session.try_retire_expired_transport())
-        {
-            Some(SoftTimeoutState::RemoteDisconnected) => self.finish_remote_disconnect(),
+        let Some(live) = &self.live else {
+            return false;
+        };
+        match live.session.try_retire_expired_transport() {
+            Some(SoftTimeoutState::RemoteDisconnected) => {
+                let stats = live.session.stats();
+                self.finish_remote_disconnect(stats)
+            }
             Some(SoftTimeoutState::Expired) => {
                 self.release_audio_link_for_retry();
                 true
@@ -5081,7 +5093,37 @@ impl Engine {
         }
     }
 
-    fn finish_remote_disconnect(&mut self) -> bool {
+    fn record_terminal_link(&mut self, stats: Stats, remote_disconnected: bool) {
+        let reason = if remote_disconnected {
+            "remote_disconnect"
+        } else {
+            "transport_interrupted"
+        };
+        let row = format!(
+            concat!(
+                "VOWAudio event=link_lost reason={} terminal=true",
+                " rtt_ms={:.1}",
+                " tx_signal_packets_total={} rx_signal_packets_total={}",
+                " capture_drop_frames_total={} playback_underruns_total={}",
+                " rx_late_packets_total={} rx_finalized_missing_packets_total={}",
+            ),
+            reason,
+            stats.rtt_ms.unwrap_or(-1.0),
+            stats.sent_signal_packets,
+            stats.received_signal_packets,
+            stats.dropped_capture_frames,
+            stats.playback_underruns,
+            stats.late_packets,
+            stats.lost_packets,
+        );
+        #[cfg(test)]
+        self.terminal_link_diagnostics.push(row);
+        #[cfg(not(test))]
+        let _ = writeln!(io::stderr().lock(), "{row}");
+    }
+
+    fn finish_remote_disconnect(&mut self, stats: Stats) -> bool {
+        self.record_terminal_link(stats, true);
         let peer = self.live.as_ref().and_then(|live| live.view.peer.clone());
         self.clear_connection();
         self.set_peer_notice(peer, Notice::Info("Peer disconnected.".into()));
@@ -9298,10 +9340,39 @@ mod tests {
     }
 
     #[test]
+    fn sampled_goodbye_records_the_terminal_cause_for_a_remembered_link() {
+        let mut engine = unsaved_established_link();
+        engine.desired.as_mut().unwrap().remembered = true;
+        let sampled = Stats {
+            remote_disconnected: true,
+            sent_signal_packets: 7,
+            ..Stats::default()
+        };
+        assert!(engine.poll_sampled_link(
+            Instant::now(),
+            sampled,
+            |_| panic!("a sampled Goodbye already confirms retirement"),
+            |_| panic!("terminal status must not request media"),
+        ));
+        assert!(engine.live.is_none() && engine.desired.is_none());
+        let [row] = engine.terminal_link_diagnostics.as_slice() else {
+            panic!("expected one terminal diagnostic");
+        };
+        assert!(row.starts_with("VOWAudio event=link_lost reason=remote_disconnect terminal=true "));
+        assert!(row.contains("tx_signal_packets_total=7"));
+    }
+
+    #[test]
     fn unsaved_link_retires_confirmed_absence_without_a_recovery_window() {
         let mut engine = unsaved_established_link();
         assert!(engine.poll_link_transport(Instant::now()));
         assert!(engine.live.is_none() && engine.desired.is_none());
+        let [row] = engine.terminal_link_diagnostics.as_slice() else {
+            panic!("expected one terminal diagnostic");
+        };
+        assert!(row.starts_with(
+            "VOWAudio event=link_lost reason=transport_interrupted terminal=true ",
+        ));
         assert_eq!(
             engine.state.peer_notice.unwrap().message,
             Notice::Error("Peer disconnected.".into())
@@ -9312,6 +9383,10 @@ mod tests {
             Some(UnboundRetirement::RemoteDisconnected)
         }));
         assert!(engine.live.is_none() && engine.desired.is_none());
+        let [row] = engine.terminal_link_diagnostics.as_slice() else {
+            panic!("expected one terminal diagnostic");
+        };
+        assert!(row.starts_with("VOWAudio event=link_lost reason=remote_disconnect terminal=true "));
         assert_eq!(
             engine.state.peer_notice.unwrap().message,
             Notice::Info("Peer disconnected.".into())
@@ -9332,6 +9407,7 @@ mod tests {
         let retry_at = now + FIRST_RECOVERY_RETRY;
         engine.desired.as_mut().unwrap().retry_at = Some(retry_at);
         assert!(!engine.poll_link_transport_with(now, |_| Some(UnboundRetirement::Bound(LOOPBACK))));
+        assert!(engine.terminal_link_diagnostics.is_empty());
         engine.live.as_mut().unwrap().view.stats.peer = Some(LOOPBACK);
         assert!(!engine.poll_link_transport_with(now, |_| panic!("already sampled a bound peer")));
         let desired = engine.desired.as_ref().unwrap();
@@ -9437,8 +9513,13 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!engine.live.as_ref().unwrap().view.stats.remote_disconnected);
+        assert!(engine.terminal_link_diagnostics.is_empty());
         assert!(engine.recheck_soft_timeout());
         assert!(engine.live.is_none() && engine.desired.is_none());
+        let [row] = engine.terminal_link_diagnostics.as_slice() else {
+            panic!("expected one terminal diagnostic");
+        };
+        assert!(row.starts_with("VOWAudio event=link_lost reason=remote_disconnect terminal=true "));
         assert!(!engine.try_recovery(Instant::now() + MAX_RECOVERY_RETRY));
         assert_eq!(
             engine.state.peer_notice.unwrap().message,
