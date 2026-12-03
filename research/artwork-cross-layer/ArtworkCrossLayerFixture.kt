@@ -330,6 +330,74 @@ class ArtworkCrossLayerFixture {
         }
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @SQLiteMode(SQLiteMode.Mode.LEGACY)
+    fun controlUpdatesKeepPublishedMetadataUntilItsDisplayedFieldsChange() {
+        val app = RuntimeEnvironment.getApplication()
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val previousOwner = BridgeRuntime.mediaLink
+        val first = RemoteMediaPlayer(17, "Music", null, true, false, true,
+            true, false, false, false, false, false, 0L, 6_000L, null, "Artist",
+            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        try {
+            BridgeRuntime.mediaLink = link
+            LocalSessionService(app).use { framework ->
+                BridgeMediaSession(app).use { media ->
+                    fun card() = Notification.Builder(app, CHANNEL).apply {
+                        setSmallIcon(android.R.drawable.ic_media_play)
+                        media.decorate(this, open)
+                    }.build()
+                    assertTrue(media.update(snapshot(link, first)))
+                    val initial = card()
+                    assertTrue(initial.actions.any { it.title == "Next" })
+                    val controller = MediaController(app, token(initial))
+                    fun metadata() = requireNotNull(controller.metadata)
+                    assertEquals("Music", metadata().getString(MediaMetadata.METADATA_KEY_TITLE))
+                    assertEquals(1, framework.metadataWrites)
+
+                    val noNext = first.copy(canNext = false)
+                    assertTrue(media.update(snapshot(link, noNext)))
+                    assertEquals(0L, requireNotNull(controller.playbackState).actions and PlaybackState.ACTION_SKIP_TO_NEXT)
+                    assertFalse(card().actions.any { it.title == "Next" })
+                    val paused = noNext.copy(playing = false, canPlay = true, canPause = false)
+                    assertTrue(media.update(snapshot(link, paused)))
+                    assertEquals(PlaybackState.STATE_PAUSED, requireNotNull(controller.playbackState).state)
+                    assertTrue(card().actions.any { it.title == "Play" })
+                    assertEquals(1, framework.metadataWrites)
+
+                    val cover = paused.copy(artwork = Bitmap.createBitmap(2, 1, Bitmap.Config.ARGB_8888))
+                    assertTrue(media.update(snapshot(link, cover)))
+                    assertEquals(2, framework.metadataWrites)
+                    assertEquals(2, metadata().getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)?.width)
+                    assertFalse(media.update(snapshot(link, cover.copy(positionMs = 10L))))
+                    assertEquals(2, framework.metadataWrites)
+
+                    val resumed = first.copy(artwork = cover.artwork)
+                    val other = first.copy(id = 99)
+                    assertTrue(media.update(snapshot(link, resumed, other)))
+                    assertEquals("Artist · Music +1", metadata().getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+                    assertEquals(3, framework.metadataWrites)
+                    val longer = resumed.copy(durationMs = 9_000L)
+                    assertTrue(media.update(snapshot(link, longer, other)))
+                    assertEquals(9_000L, metadata().getLong(MediaMetadata.METADATA_KEY_DURATION))
+                    assertEquals(4, framework.metadataWrites)
+
+                    media.discardPresentation()
+                    assertTrue(media.update(snapshot(link, longer, other)))
+                    val rebuilt = MediaController(app, token(card()))
+                    assertEquals("Music", requireNotNull(rebuilt.metadata).getString(MediaMetadata.METADATA_KEY_TITLE))
+                    assertEquals(2, requireNotNull(rebuilt.metadata).getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)?.width)
+                    assertEquals(5, framework.metadataWrites)
+                }
+            }
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            link.close()
+        }
+    }
+
     private fun assertPublished(app: Context, stage: String, note: Notification, controller: MediaController,
         title: String?, expectedCover: Bitmap?) {
         assertEquals("$stage notification title", title, note.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
@@ -389,6 +457,8 @@ class FrameworkMediaController
 /** Supplies the host system-service boundary. Android still builds the token and publishes and reads metadata. */
 private class LocalSessionService(context: Context) : AutoCloseable {
     var failNextPlaybackState = false
+    var metadataWrites = 0
+        private set
     private val manager = context.getSystemService(MediaSessionManager::class.java)
     private val original = ReflectionHelpers.getField<Any>(manager, "mService")
 
@@ -414,6 +484,7 @@ private class LocalSessionService(context: Context) : AutoCloseable {
                 "getController" -> controller
                 "setMetadata" -> {
                     metadata = args[0] as MediaMetadata?
+                    metadataWrites++
                     null
                 }
                 "setPlaybackState" -> {

@@ -237,17 +237,10 @@ internal class BridgeMediaSession(
             .setState(state, next.displayedPositionMs ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                 if (next.playing) 1f else 0f).build())
         val changed = replacing || old?.copy(positionMs = next.positionMs) != next || sourceCount != nextCount
+        val previousCount = sourceCount
         sourceCount = nextCount
         if (changed) {
-            val metadata = MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, next.title ?: next.label)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, next.title ?: next.label)
-                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, subtitle(next))
-            next.artist?.let { metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, it) }
-            next.artwork?.let { metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
-            next.displayedDurationMs?.let { metadata.putLong(MediaMetadata.METADATA_KEY_DURATION, it) }
-            media.setMetadata(metadata.build())
-            if (replacing || old?.artwork !== next.artwork) metadataPublished(next.artwork != null)
+            publishMetadataIfChanged(media, if (replacing) null else old, previousCount, next)
         }
         if (!media.isActive) media.isActive = true
         if (link != null && selected != null && selected.id != 0L && publishedPlayer?.id != selected.id &&
@@ -258,9 +251,28 @@ internal class BridgeMediaSession(
         return changed
     }
 
-    private fun subtitle(value: RemoteMediaPlayer): String {
+    private fun publishMetadataIfChanged(
+        media: MediaSession, old: RemoteMediaPlayer?, previousCount: Int, next: RemoteMediaPlayer,
+    ) {
+        val title = next.title ?: next.label
+        val displaySubtitle = subtitle(next)
+        if (old != null && (old.title ?: old.label) == title && subtitle(old, previousCount) == displaySubtitle &&
+            old.artist == next.artist && old.displayedDurationMs == next.displayedDurationMs && old.artwork === next.artwork
+        ) return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, displaySubtitle)
+        next.artist?.let { metadata.putString(MediaMetadata.METADATA_KEY_ARTIST, it) }
+        next.artwork?.let { metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
+        next.displayedDurationMs?.let { metadata.putLong(MediaMetadata.METADATA_KEY_DURATION, it) }
+        media.setMetadata(metadata.build())
+        if (old == null || old.artwork !== next.artwork) metadataPublished(next.artwork != null)
+    }
+
+    private fun subtitle(value: RemoteMediaPlayer, count: Int = sourceCount): String {
         val label = listOfNotNull(value.artist, value.label).distinct().joinToString(" · ")
-        return if (sourceCount > 1) "$label +${sourceCount - 1}" else label
+        return if (count > 1) "$label +${count - 1}" else label
     }
 
     fun decorate(builder: Notification.Builder, open: PendingIntent) {
