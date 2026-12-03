@@ -400,7 +400,8 @@ class UnknownMediaControlsFixture {
         val now = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_EXIT)) {
             val event = MotionEvent.obtain(now, now, action, button.width / 2f, button.height / 2f, 0)
-            try { button.dispatchHoverEvent(event) } finally { event.recycle() }
+            event.source = android.view.InputDevice.SOURCE_MOUSE
+            try { button.dispatchGenericMotionEvent(event) } finally { event.recycle() }
         }
     }
 
