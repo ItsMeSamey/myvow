@@ -18,8 +18,10 @@ internal fun BridgeSnapshot.receivesRemoteMedia() =
         stats?.peer != null && !stats.playbackFailed
 
 internal fun selectSystemPlayer(players: List<RemoteMediaPlayer>, previous: Long?): RemoteMediaPlayer? {
-    val current = players.firstOrNull { it.id == previous }
-    return current?.takeIf { it.playing } ?: players.filter { it.playing }.minByOrNull { it.id } ?: current
+    val current = players.firstOrNull { it.id == previous && it.playbackKnown }
+    return current?.takeIf { it.playing }
+        ?: players.filter { it.playbackKnown && it.playing }.minByOrNull { it.id }
+        ?: current
 }
 
 /** Source metadata can describe a quiet passage. Unidentified playback needs recent signal. */
@@ -171,7 +173,9 @@ internal class BridgeMediaSession(
         val link = snapshot.remoteMediaOwner?.takeIf { snapshot.remoteMedia.supported && BridgeRuntime.mediaLink === it }
         val players = if (link != null) snapshot.remoteMedia.players else emptyList()
         val previous = publishedPlayer
-        if (previous != null && (previous.owner.get() !== link || players.none { it.id == previous.id })) {
+        if (previous != null &&
+            (previous.owner.get() !== link || players.none { it.id == previous.id && it.playbackKnown })
+        ) {
             publishedPlayer = null
         }
         val selected = selectSystemPlayer(players, publishedPlayer?.id)

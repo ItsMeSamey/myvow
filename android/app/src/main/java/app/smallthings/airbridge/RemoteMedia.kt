@@ -105,6 +105,7 @@ internal data class RemoteMediaPlayer(
     val seekToken: Long?,
     val artist: String? = null,
     val artwork: Bitmap? = null,
+    val playbackKnown: Boolean = true,
 ) {
     val displayedDurationMs: Long? get() = durationMs?.takeIf { it > 0 }
     val displayedPositionMs: Long?
@@ -1200,7 +1201,8 @@ internal class RemoteMediaLink(
         val parsed = rows.drop(1).chunked(PLAYER_FIELDS).map { fields ->
             val id = fields[0].toLongOrNull()?.takeIf { it in 1L..MAX_TRACK_TOKEN && ids.add(it) } ?: return null
             val caps = fields[4].toIntOrNull()?.takeIf { it in 0..255 } ?: return null
-            if (fields[3] != "0" && fields[3] != "1" && fields[3] != "2") return null
+            val playback = fields[3]
+            if (playback != "0" && playback != "1" && playback != "2" && playback != "3") return null
             val position = fields[5].toLongOrNull()?.takeIf { it in 0L..MAX_PROGRESS_MS }
             val duration = fields[6].toLongOrNull()?.takeIf { it in 1L..MAX_PROGRESS_MS }
             val token = fields[7].toLongOrNull()?.takeIf { it in 1L..MAX_TRACK_TOKEN }
@@ -1214,7 +1216,7 @@ internal class RemoteMediaLink(
                 id = id,
                 label = fields[1],
                 title = title,
-                playing = fields[3] == "1",
+                playing = playback == "1",
                 canPlay = caps and CAN_PLAY != 0,
                 canPause = caps and CAN_PAUSE != 0,
                 canNext = caps and CAN_NEXT != 0,
@@ -1228,6 +1230,7 @@ internal class RemoteMediaLink(
                 artwork = artwork(RemoteArtworkKey(id, title, artist, token, artGeneration)),
                 seekToken = token,
                 artist = artist,
+                playbackKnown = playback != "3",
             )
         }
         return supported to parsed

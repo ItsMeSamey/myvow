@@ -302,9 +302,10 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeMedia_remote(
                 player.name,
                 player.title.unwrap_or_default(),
                 match player.playback {
+                    MediaPlayback::Paused => "0",
                     MediaPlayback::Playing => "1",
                     MediaPlayback::Stopped => "2",
-                    _ => "0",
+                    MediaPlayback::Unknown => "3",
                 }
                 .into(),
                 caps.to_string(),
