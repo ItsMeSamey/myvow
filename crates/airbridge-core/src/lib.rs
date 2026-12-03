@@ -3666,7 +3666,10 @@ fn transmit_with_clock_guarded(
                         == s.return_scope(generation, s.capture_source.load(Ordering::Acquire))
             };
             let nudge = s.return_path.take_nudge(heartbeat_scope,|| evidence_time(clock()));
-            if heartbeat <= now || nudge {
+            // Capture work can cross the regular deadline. Sample its decision
+            // here without changing recovery or forced-nudge timing.
+            let heartbeat_now = if recovering || nudge { now } else { clock() };
+            if heartbeat <= heartbeat_now || nudge {
                 let same_source = || {
                     input_source == s.capture_source.load(Ordering::Acquire)
                         && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
@@ -3688,7 +3691,7 @@ fn transmit_with_clock_guarded(
                     },
                     generation,
                 );
-                heartbeat = now + HEARTBEAT;
+                heartbeat = heartbeat_now + HEARTBEAT;
                 let retry_scope = retry_scope.filter(|_| {
                     !nudge && handoff == heartbeat_retry::PingHandoff::Failed && retry_current()
                 });

@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -30,15 +31,117 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implements
+import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.SQLiteMode
 import org.robolectric.util.ReflectionHelpers
+import java.io.ByteArrayOutputStream
 import java.lang.reflect.Proxy
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class,
     shadows = [FrameworkMediaSession::class, FrameworkMediaController::class])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ArtworkCrossLayerFixture {
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun selectedCoverReachesSystemCardWhileAnotherPlayersLookupIsHeld() {
+        val app = RuntimeEnvironment.getApplication()
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Synthetic artwork", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val jpeg = ByteArrayOutputStream().use { stream ->
+            val image = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+            image.eraseColor(0xff1676b5.toInt())
+            assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 95, stream))
+            image.recycle()
+            stream.toByteArray()
+        }
+        val expected = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
+        val decoded = CountDownLatch(1)
+        val otherStarted = CountDownLatch(1)
+        val releaseOther = CountDownLatch(1)
+        val otherReturned = CountDownLatch(1)
+        val requests = LinkedBlockingQueue<Pair<Long, Int>>()
+        val states = ConcurrentLinkedQueue<RemoteMediaState>()
+        val previousOwner = BridgeRuntime.mediaLink
+        val observer: (BridgeSnapshot) -> Unit = {}
+        val link = RemoteMediaLink(app, 1, connectionActive = { true },
+            coverEvent = { if (it == DiagnosticEvent.COVER_DECODED) decoded.countDown() },
+            remoteNative = RemoteMediaNative(
+                rows = { arrayOf("1",
+                    "17", "Selected", "First track", "1", "3", "1200", "30000", "20", "Artist", "1",
+                    "18", "Other", "Second track", "0", "3", "0", "30000", "21", "Artist", "1") },
+                status = { RemoteMediaStatus.IDLE.ordinal },
+                requestAction = { _, id, command -> requests.add(id to command) },
+                artwork = { _, key ->
+                    when (key.id) {
+                        17L -> jpeg
+                        18L -> {
+                            otherStarted.countDown()
+                            try {
+                                check(releaseOther.await(15, TimeUnit.SECONDS))
+                            } finally {
+                                otherReturned.countDown()
+                            }
+                            null
+                        }
+                        else -> error("Unexpected player")
+                    }
+                },
+            ),
+        ) { _, state, _ -> states.add(state) }
+        BridgeRuntime.observe(observer)
+        BridgeRuntime.mediaLink = link
+        try {
+            LocalSessionService(app).use {
+                BridgeMediaSession(app).use { media ->
+                    lateinit var publication: SystemMediaPublication
+                    publication = SystemMediaPublication(update = media::update, discard = media::discardPresentation,
+                        reportFailure = { throw AssertionError("Unexpected media publication failure") },
+                        refreshNotification = {
+                            publication.postNotification {
+                                val note = Notification.Builder(app, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
+                                media.decorate(note, open)
+                                notifications.notify(NOTIFICATION_ID, note.build())
+                                true
+                            }
+                        })
+                    fun post(state: RemoteMediaState): Notification {
+                        publication.publish(snapshot(link, *state.players.toTypedArray()))
+                        return notifications.activeNotifications.single { it.id == NOTIFICATION_ID }.notification
+                    }
+
+                    link.resetPresentation()
+                    assertTrue(otherStarted.await(3, TimeUnit.SECONDS))
+                    assertEquals("selected image decoded before the held lookup", 0L, decoded.count)
+                    val drained = CountDownLatch(1)
+                    assertTrue(MediaWorkerLanes.remoteHandler().post { drained.countDown() })
+                    assertTrue(drained.await(3, TimeUnit.SECONDS))
+                    val initial = post(states.first())
+                    val controller = MediaController(app, token(initial))
+                    assertPublished(app, "initial", initial, controller, "First track", null)
+                    val pause = initial.actions.single { it.title == "Pause" }
+                    media.handle(shadowOf(pause.actionIntent).savedIntent)
+                    assertEquals(17L to RemoteMediaCommand.PAUSE.wire, requests.poll(3, TimeUnit.SECONDS))
+                    val updated = post(states.last())
+                    assertEquals(token(initial), token(updated))
+                    assertEquals("unrelated lookup remains held", 1L, otherReturned.count)
+                    assertPublished(app, "selected cover before unrelated lookup returns", updated, controller, "First track", expected)
+                }
+            }
+        } finally {
+            link.close()
+            releaseOther.countDown()
+            BridgeRuntime.remove(observer)
+            BridgeRuntime.mediaLink = previousOwner
+            notifications.cancel(NOTIFICATION_ID)
+        }
+    }
+
     @Test
     fun authenticatedTranscriptReachesNotificationWithoutInventedBitmaps() {
         val file = java.io.File(requireNotNull(System.getProperty("vow.artwork.transcript")))

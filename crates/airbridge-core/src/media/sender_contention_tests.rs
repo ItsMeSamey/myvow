@@ -360,3 +360,105 @@ fn uncontended_idle_wait_and_artwork_service_are_unchanged() {
     state.try_transmit_artwork([1; 16], now, |_, _| panic!("held artwork must yield"));
     drop(held);
 }
+
+#[test]
+fn heartbeat_crossed_during_capture_runs_before_another_batch_and_reanchors() {
+    let start = Instant::now();
+    let shared = inert_sender(start);
+    let s = &shared;
+    assert_eq!(s.socket.local_addr().unwrap().port(), 0);
+    assert!(s.socket.peer_addr().is_err());
+    assert!(s.tx_thread.get().is_none());
+    let crossed_at = start + crate::HEARTBEAT * 2 + Duration::from_millis(1);
+    let following = crossed_at + crate::HEARTBEAT;
+    let edge = following - Duration::from_nanos(1);
+    let now = Cell::new(start);
+    let pings = Cell::new(0usize);
+    let primaries = Cell::new(0usize);
+    let second_ping = Cell::new(None);
+    let third_ping = Cell::new(None);
+    let waits = Cell::new(0usize);
+    let reads = Cell::new(0usize);
+    let frame: [i16; crate::codec::FRAME_SAMPLES] = std::array::from_fn(|index| {
+        if (index / crate::CHANNELS) % 16 < 8 { 2000 } else { -2000 }
+    });
+    let enqueue = || {
+        assert_eq!(
+            s.capture.push_interleaved_with::<{ crate::CHANNELS }>(&frame, |_, _| {}),
+            frame.len(),
+            "the inert queue must admit the next complete capture unit"
+        );
+    };
+    crate::transmit_with_clock(
+        s,
+        crate::codec::PrimaryEncoder::new().unwrap(),
+        |_, kind, _, _| {
+            if kind == Kind::Ping {
+                pings.set(pings.get() + 1);
+                match pings.get() {
+                    1 => {
+                        assert_eq!(now.get(), start);
+                        assert_eq!(primaries.get(), 0);
+                        // Establish the first regular deadline before any capture.
+                        enqueue();
+                        now.set(start + crate::HEARTBEAT - Duration::from_millis(1));
+                    }
+                    2 => second_ping.set(Some((primaries.get(), now.get()))),
+                    3 => {
+                        third_ping.set(Some(now.get()));
+                        s.stopped.store(true, Ordering::Release);
+                    }
+                    _ => panic!("unexpected extra heartbeat"),
+                }
+            } else if kind == Kind::Lc3Audio {
+                primaries.set(primaries.get() + 1);
+                assert!(primaries.get() <= 24, "capture schedule did not finish");
+                if primaries.get() == 1 {
+                    assert_eq!(pings.get(), 1);
+                    // The due crossing happens inside accepted capture work.
+                    // Later handoffs consume no additional virtual time.
+                    now.set(crossed_at);
+                }
+                if pings.get() == 1 && primaries.get() < 16 {
+                    enqueue();
+                }
+            }
+            true
+        },
+        |_, _, _| true,
+        || {
+            reads.set(reads.get() + 1);
+            assert!(reads.get() <= 4096, "sender did not reach a bounded decision");
+            now.get()
+        },
+        |delay| {
+            if s.stopped.load(Ordering::Acquire) { return; }
+            assert_eq!(pings.get(), 2, "sender slept before the crossed heartbeat");
+            match waits.get() {
+                0 => {
+                    assert_eq!(now.get(), crossed_at);
+                    now.set(edge);
+                }
+                1 => {
+                    assert_eq!(now.get(), edge);
+                    assert_eq!(delay, Duration::from_nanos(1));
+                    now.set(following);
+                }
+                _ => panic!("unexpected extra sender wait"),
+            }
+            waits.set(waits.get() + 1);
+        },
+        true,
+    );
+    assert_eq!(s.socket.local_addr().unwrap().port(), 0);
+    assert!(s.socket.peer_addr().is_err());
+    assert!(s.tx_thread.get().is_none());
+    assert_eq!(second_ping.get().map(|(_, at)| at), Some(crossed_at));
+    assert_eq!(third_ping.get(), Some(following));
+    assert_eq!(waits.get(), 2);
+    assert_eq!(
+        second_ping.get().map(|(count, _)| count),
+        Some(8),
+        "due heartbeat waited for another capture batch"
+    );
+}

@@ -1225,35 +1225,36 @@ internal class RemoteMediaLink(
     }
 
     private fun loadRemoteArtwork(generation: Long, lookups: List<RemoteArtworkCache.Lookup>) {
-        val results = ArrayList<RemoteArtworkRead>(lookups.size)
         try {
             for (lookup in lookups) {
                 if (!active || BridgeRuntime.mediaPresentationGeneration != generation) break
-                results.add(readRemoteArtwork(lookup))
+                val result = readRemoteArtwork(lookup)
+                if (!postArtworkResult { acceptRemoteArtwork(generation, result) }) break
             }
         } finally {
-            val posted = try {
-                remoteHandler.post { finishRemoteArtwork(generation, results) }
-            } catch (_: RuntimeException) {
-                false
+            // This runs after all posted results. An intermediate refresh cannot start a duplicate lookup.
+            val posted = postArtworkResult {
+                remoteArtworkInFlight.set(false)
+                val current = BridgeRuntime.mediaPresentationGeneration
+                if (observesRemoteArtwork(current)) scheduleRemoteArtwork(current)
             }
             if (!posted) remoteArtworkInFlight.set(false)
         }
     }
 
-    private fun finishRemoteArtwork(generation: Long, results: List<RemoteArtworkRead>) {
-        remoteArtworkInFlight.set(false)
-        val currentGeneration = BridgeRuntime.mediaPresentationGeneration
-        if (!active || !BridgeRuntime.observesRemoteMedia || remoteArtworkGeneration != currentGeneration) return
-        var changed = false
-        if (generation == currentGeneration) {
-            for (result in results) {
-                if (result.key !in remoteArtworkTracks) continue
-                artworkCache.record(result.key, result.image, result.retry)
-                changed = changed || result.image != null
-            }
-        }
-        if (changed) refreshRemote() else scheduleRemoteArtwork(currentGeneration)
+    private fun postArtworkResult(action: () -> Unit): Boolean = try {
+        remoteHandler.post(action)
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun observesRemoteArtwork(generation: Long) = active && BridgeRuntime.observesRemoteMedia &&
+        remoteArtworkGeneration == generation && BridgeRuntime.mediaPresentationGeneration == generation
+
+    private fun acceptRemoteArtwork(generation: Long, result: RemoteArtworkRead) {
+        if (!observesRemoteArtwork(generation) || result.key !in remoteArtworkTracks) return
+        artworkCache.record(result.key, result.image, result.retry)
+        if (result.image != null) refreshRemote()
     }
 
     private fun clearRemoteArtwork() {
