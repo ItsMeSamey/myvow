@@ -1,4 +1,7 @@
-use super::remote_artwork::{ArtworkCache, Source};
+use super::{
+    remote_artwork::{ArtworkCache, Source},
+    remote_helper::HelperLifecycle,
+};
 use airbridge_core::{MediaAction, MediaPlayback, MediaPlayer, MediaSeek, Session};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -7,12 +10,13 @@ use std::{
     io,
     net::Shutdown,
     os::{
-        fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixDatagram,
     },
-    process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -93,6 +97,7 @@ impl Presentation {
 
 pub(crate) struct RemotePlayers {
     helper: Option<Helper>,
+    #[cfg(test)]
     retry: Option<Instant>,
     artwork_owner: u64,
 }
@@ -102,6 +107,7 @@ impl Default for RemotePlayers {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         Self {
             helper: None,
+            #[cfg(test)]
             retry: None,
             artwork_owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
         }
@@ -116,8 +122,7 @@ fn artwork_leases(states: &[Value]) -> Vec<String> {
 }
 
 struct Helper {
-    child: Child,
-    channel: UnixDatagram,
+    channel: Arc<UnixDatagram>,
     last: Vec<Value>,
     sent: Instant,
 }
@@ -125,38 +130,6 @@ struct Helper {
 impl Drop for RemotePlayers {
     fn drop(&mut self) {
         self.stop_helper();
-    }
-}
-
-impl Helper {
-    fn open() -> io::Result<Self> {
-        // Atomic snapshots and EOF on abrupt daemon exit.
-        let mut fds = [-1; 2];
-        if unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-                fds.as_mut_ptr(),
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let channel = unsafe { UnixDatagram::from_raw_fd(fds[0]) };
-        let input = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        channel.set_nonblocking(true)?;
-        let child = Command::new(std::env::current_exe()?)
-            .arg("--desktop-media-session")
-            .stdin(input)
-            .stdout(Stdio::null())
-            .spawn()?;
-        Ok(Self {
-            child,
-            channel,
-            last: Vec::new(),
-            sent: Instant::now(),
-        })
     }
 }
 
@@ -183,25 +156,37 @@ impl RemotePlayers {
         self.helper.as_ref().map(|helper| helper.channel.as_fd())
     }
 
-    fn helper_exited(&mut self) {
+    fn helper_exited(&mut self, lifecycle: &mut HelperLifecycle) {
+        if let Some(helper) = &self.helper {
+            lifecycle.invalidate(self.artwork_owner, &helper.channel);
+        }
         self.stop_helper();
-        self.retry = Some(Instant::now() + Duration::from_secs(10));
     }
 
-    pub(crate) fn dispatch(&mut self, session: &Session, players: &[MediaPlayer]) {
+    pub(crate) fn dispatch(
+        &mut self,
+        session: &Session,
+        lifecycle: &mut HelperLifecycle,
+        expected_revision: u64,
+        players: &[MediaPlayer],
+    ) {
         let Some(helper) = &self.helper else { return };
         let mut buf = [0; 512];
         for _ in 0..32 {
+            if !lifecycle.is_current(self.artwork_owner, &helper.channel) {
+                self.stop_helper();
+                return;
+            }
             let n = match helper.channel.recv(&mut buf) {
                 Ok(0) => {
-                    self.helper_exited();
+                    self.helper_exited(lifecycle);
                     return;
                 }
                 Ok(n) => n,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    self.helper_exited();
+                    self.helper_exited(lifecycle);
                     return;
                 }
             };
@@ -226,7 +211,8 @@ impl RemotePlayers {
             if req.action == MediaAction::SeekTo {
                 if let (Some(track_token), Some(position_ms)) = (player.seek_token, req.position_ms)
                 {
-                    let _ = session.request_media_seek(
+                    let _ = session.request_media_seek_for_revision(
+                        expected_revision,
                         player.id,
                         MediaSeek {
                             track_token,
@@ -235,31 +221,19 @@ impl RemotePlayers {
                     );
                 }
             } else {
-                let _ = session.request_media_action(player.id, req.action);
+                let _ = session.request_media_action_for_revision(
+                    expected_revision, player.id, req.action,
+                );
             }
         }
     }
 
     fn stop_helper(&mut self) {
-        let Some(mut helper) = self.helper.take() else {
-            return;
-        };
-        // EOF lets the helper withdraw the notification, even when the daemon exits.
-        let _ = helper.channel.shutdown(Shutdown::Write);
-        if matches!(helper.child.try_wait(), Ok(Some(_))) {
-            return;
+        if let Some(helper) = self.helper.take() {
+            // Request withdrawal immediately. The Engine lifecycle worker owns
+            // process termination and reaping; this never starts a reaper thread.
+            let _ = helper.channel.shutdown(Shutdown::Write);
         }
-        // A stalled notification server must never stall the daemon's link loop.
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while matches!(helper.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(20));
-            }
-            if !matches!(helper.child.try_wait(), Ok(Some(_))) {
-                let _ = helper.child.kill();
-                let _ = helper.child.wait();
-            }
-        });
     }
 
     #[cfg(test)]
@@ -271,32 +245,43 @@ impl RemotePlayers {
         &mut self,
         session: &Session,
         artwork: &mut ArtworkCache,
+        lifecycle: &mut HelperLifecycle,
         players: &[MediaPlayer],
         pcm_peer: Option<&str>,
         audio_peer: Option<&str>,
     ) {
         if players.is_empty() && pcm_peer.is_none() {
             self.stop_helper();
-            self.retry = None;
+            lifecycle.request(None);
+            #[cfg(test)]
+            {
+                self.retry = None;
+            }
             artwork.update(Vec::new(), Vec::new());
             return;
         }
         let now = Instant::now();
-        if self
-            .helper
-            .as_mut()
-            .is_some_and(|h| !matches!(h.child.try_wait(), Ok(None)))
-        {
-            self.helper_exited();
-        }
-        if self.helper.is_none() && self.retry.is_none_or(|at| now >= at) {
-            self.helper = Helper::open().ok();
-            self.retry = Some(now + Duration::from_secs(10));
-        }
-        let Some(helper) = &mut self.helper else {
+        #[cfg(test)]
+        if self.retry.is_some_and(|until| now < until) {
+            lifecycle.request(None);
+            self.stop_helper();
             artwork.update(Vec::new(), Vec::new());
             return;
-        };
+        }
+        let channel = lifecycle.request(Some(self.artwork_owner));
+        let unchanged = self
+            .helper
+            .as_ref()
+            .zip(channel.as_ref())
+            .is_some_and(|(helper, channel)| Arc::ptr_eq(&helper.channel, channel));
+        if !unchanged {
+            self.stop_helper();
+            self.helper = channel.map(|channel| Helper {
+                channel,
+                last: Vec::new(),
+                sent: now,
+            });
+        }
         let sources = players
             .iter()
             .filter_map(|player| {
@@ -305,7 +290,12 @@ impl RemotePlayers {
                     .map(|bytes| Source::new(self.artwork_owner, player, bytes))
             })
             .collect();
-        artwork.update(sources, artwork_leases(&helper.last));
+        let leases = self
+            .helper
+            .as_ref()
+            .map_or_else(Vec::new, |helper| artwork_leases(&helper.last));
+        artwork.update(sources, leases);
+        let Some(helper) = &mut self.helper else { return };
         let mut states = Vec::with_capacity(players.len());
         for p in players {
             let mut state = json!(p);

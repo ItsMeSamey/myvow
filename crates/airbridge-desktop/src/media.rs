@@ -2,6 +2,7 @@ mod artwork_diagnostics;
 pub(crate) mod desktop_bus;
 pub(crate) mod remote;
 pub(crate) mod remote_artwork;
+pub(crate) mod remote_helper;
 mod signals;
 
 use artwork_diagnostics::{Acquisition, Decode};

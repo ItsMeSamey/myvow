@@ -275,8 +275,8 @@ pub fn run_daemon() -> io::Result<()> {
         }
         engine.flush_active_peer_write(Instant::now())
     })();
-    if !engine.shutdown_remote_artwork(Duration::from_secs(1)) {
-        eprintln!("VOW artwork cleanup did not finish before shutdown.");
+    if !engine.shutdown_remote_presentation(Duration::from_secs(1)) {
+        eprintln!("VOW media cleanup did not finish before shutdown.");
     }
     result
 }
@@ -709,6 +709,40 @@ mod tests {
         drop(release);
         daemon.join().unwrap();
         response.expect("status waited for artwork cache work");
+    }
+
+    #[test]
+    fn status_reply_completes_while_remote_helper_startup_is_blocked() {
+        use crate::media::remote_helper::HelperLifecycle;
+
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (finished, completed) = mpsc::channel();
+        let daemon = thread::spawn(move || {
+            let mut engine = Engine::default();
+            engine.remote_helper = HelperLifecycle::with_start(move || {
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+                Err(io::Error::other("injected helper startup failure"))
+            });
+            assert!(engine.remote_helper.request(Some(1)).is_none());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The absent link retires the request during the normal tick,
+            // without waiting for the outstanding process startup operation.
+            engine.tick();
+            let (send, replies) = mpsc::sync_channel(1);
+            let (mut status, server) = UnixStream::pair().unwrap();
+            write_frame(&mut status, &Request::Status, REQUEST_LIMIT).unwrap();
+            serve(server, &mut engine, &send).unwrap();
+            let mut reply = replies.try_recv().unwrap();
+            reply.connection.write_all(&reply.frame).unwrap();
+            assert!(matches!(read_frame::<Response>(&mut status, RESPONSE_LIMIT).unwrap(), Response::State(_)));
+            finished.send(()).unwrap();
+        });
+        let response = completed.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        daemon.join().unwrap();
+        response.expect("status waited for helper startup");
     }
 
     #[test]

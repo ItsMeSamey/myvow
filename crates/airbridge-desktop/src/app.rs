@@ -3802,6 +3802,7 @@ pub struct Engine {
     // One worker survives live-link replacements; a blocked filesystem cannot
     // accumulate detached workers across reconnects.
     pub(crate) remote_artwork: crate::media::remote_artwork::ArtworkCache,
+    pub(crate) remote_helper: crate::media::remote_helper::HelperLifecycle,
 }
 
 impl Engine {
@@ -4644,17 +4645,21 @@ impl Engine {
             | self.poll_discovery(now)
             | self.try_recovery(now);
         if self.live.is_none() {
+            self.remote_helper.request(None);
             self.remote_artwork.update(Vec::new(), Vec::new());
         }
         changed | self.poll_audio_preferences()
     }
 
-    pub(crate) fn shutdown_remote_artwork(&mut self, timeout: Duration) -> bool {
+    pub(crate) fn shutdown_remote_presentation(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         if let Some(live) = &mut self.live {
             // Withdraw media presentation before releasing its file leases.
             live.remote_players = Default::default();
         }
-        self.remote_artwork.shutdown(timeout)
+        let helper_stopped = self.remote_helper.shutdown(timeout);
+        let artwork_cleaned = self.remote_artwork.shutdown(deadline.saturating_duration_since(Instant::now()));
+        helper_stopped && artwork_cleaned
     }
 
     pub(crate) fn media_command_socket(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
@@ -4663,12 +4668,19 @@ impl Engine {
 
     pub(crate) fn handle_media_commands(&mut self) {
         let Some(live) = &mut self.live else { return };
-        let players = if live.route.playback.is_some() && live.session.stats().peer.is_some() {
-            live.session.remote_media().players
-        } else {
-            Vec::new()
-        };
-        live.remote_players.dispatch(&live.session, &players);
+        let (revision, media) = live.session.remote_media_with_peer_revision();
+        if live.route.playback.is_none() || revision.is_none()
+            || revision != live.media_peer_revision
+        {
+            self.remote_helper.request(None);
+            // Leave the observed revision for the next poll to reconcile its
+            // presentation counters; only withdraw this obsolete helper here.
+            live.remote_players = Default::default();
+            return;
+        }
+        live.remote_players.dispatch(
+            &live.session, &mut self.remote_helper, revision.unwrap(), &media.players,
+        );
     }
 
     pub(crate) fn handle_control_wake(&mut self) {
@@ -4875,6 +4887,7 @@ impl Engine {
         let media_action_status = live.session.media_action_status();
         let (revision, media) = read_media(&live.session);
         if live.media_peer_revision != revision {
+            self.remote_helper.request(None);
             live.set_media_peer_revision(revision);
             // Session counters are cumulative. Past activity cannot establish
             // recent PCM for a newly observed media owner.
@@ -4893,6 +4906,7 @@ impl Engine {
         live.remote_players.update(
             &live.session,
             &mut self.remote_artwork,
+            &mut self.remote_helper,
             &players,
             generic_pcm.then_some(live.view.peer_name.as_str()),
             recent_pcm.then_some(live.view.peer_name.as_str()),
@@ -4945,6 +4959,7 @@ impl Engine {
                 }
                 Some(retired) => {
                     if superseded {
+                        self.remote_helper.request(None);
                         self.live = None;
                     } else if retired == UnboundRetirement::RemoteDisconnected {
                         return Some(self.finish_remote_disconnect());
@@ -4962,6 +4977,7 @@ impl Engine {
         // A withdrawn receive route or replacement selection revokes the stale view.
         let changed = live.view.media != MediaSnapshot::default()
             || live.view.media_action_status != MediaActionStatus::default();
+        self.remote_helper.request(None);
         live.set_media_peer_revision(None);
         live.view.media = MediaSnapshot::default();
         live.view.media_action_status = MediaActionStatus::default();
@@ -5073,6 +5089,7 @@ impl Engine {
     }
 
     fn release_audio_link_for_retry(&mut self) {
+        self.remote_helper.request(None);
         let Some(live) = self.live.take() else {
             return;
         };
@@ -5717,6 +5734,7 @@ impl Engine {
             .as_mut()
             .filter(|desired| desired.view.peer.id == peer.id)
             .and_then(|desired| desired.view.audio_warning.take());
+        self.remote_helper.request(None);
         self.live = Some(AudioLink {
             view: Live {
                 id: link_id,
@@ -5763,6 +5781,7 @@ impl Engine {
     }
 
     fn finish_local_disconnect(&mut self) {
+        self.remote_helper.request(None);
         let peer = self.connection_peer().cloned();
         if let Some(mut live) = self.live.take() {
             live.session.revoke_capture_handoff();
@@ -5783,6 +5802,7 @@ impl Engine {
     }
 
     fn reset_connection(&mut self) {
+        self.remote_helper.request(None);
         self.live = None;
         self.remote_artwork.update(Vec::new(), Vec::new());
         self.desired = None;
