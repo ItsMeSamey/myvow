@@ -67,7 +67,11 @@ impl ObservedRate {
     ) {
         let now = now.into();
         if error_permille > 1000 {
-            *self = Self::default();
+            // An invalid report cannot cancel or extend a recent delay veto.
+            *self = Self {
+                pressure_until: self.pressure_until.filter(|until| now < *until),
+                ..Self::default()
+            };
             return;
         }
         // Receipt age is independent of the accumulated-send window below.
@@ -655,6 +659,34 @@ mod tests {
             b.sent(at(start, tick * 10), 1, 150, 0, 160);
         }
         assert!(b.can_repeat(at(start, 1140), 150));
+    }
+
+    #[test]
+    fn invalid_feedback_preserves_only_the_remaining_delay_veto() {
+        let start = Instant::now();
+        let mut budget = funded_lower_source(start);
+        budget.feedback(at(start, 760), 0, Some(Duration::from_millis(25)));
+        budget.sent(at(start, 760), 1, 140, 0, 160);
+        // The worker passes this sentinel when a receipt has no usable timestamp.
+        budget.feedback(at(start, 770), u16::MAX, None);
+        assert!(budget.observed.capacity.is_none());
+        assert!(budget.observed.report.is_none());
+        for tick in 77..151 {
+            let now = at(start, tick * 10);
+            budget.sent(now, 1, 140, 0, 160);
+            assert!(!budget.can_repeat(now, 140));
+        }
+        budget.feedback(at(start, 1509), u16::MAX, None);
+        assert!(budget.under_pressure(at(start, 1509)));
+        assert!(!budget.under_pressure(at(start, 1510)));
+        budget.feedback(at(start, 1510), u16::MAX, None);
+        assert!(budget.observed.pressure_until.is_none());
+        for tick in 151..=157 {
+            let now = at(start, tick * 10);
+            budget.sent(now, 1, 140, 0, 160);
+            assert_eq!(budget.can_repeat(now, 140), tick == 157);
+        }
+        assert!(!budget.can_repeat_again(at(start, 1570), 140));
     }
 
     #[test]
