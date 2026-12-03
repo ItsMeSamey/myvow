@@ -433,7 +433,14 @@ class UnknownMediaControlsFixture {
         val screen = BridgeScreen(activity, actions)
         try {
             activity.setContentView(screen.root)
-            controller.visible().windowFocusChanged(true)
+            controller.visible()
+            val decor = activity.window.decorView
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            await("Host window and product root completed attachment before focus") {
+                decor.isAttachedToWindow && screen.root.isAttachedToWindow
+            }
+            // The paused API 35 host must complete ViewRoot traversal before delivering window focus.
+            controller.windowFocusChanged(true)
             screen.bindDiscovery(DiscoveryUi(knownDevices = listOf(peer), selectedDevice = peer))
             screen.bindPermissions(true, true, BackgroundUse.OPTIMIZED)
             screen.root.measure(View.MeasureSpec.makeMeasureSpec(393, View.MeasureSpec.EXACTLY),
