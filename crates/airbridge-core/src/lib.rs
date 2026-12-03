@@ -445,6 +445,7 @@ struct SentEncoding {
 struct SenderLossDiagnostic {
     consumed: Option<(u16, AgeStamp)>,
     opus_expected_loss_pct: Option<u8>,
+    rtt_decisions: Option<diagnostics::ZeroLossRttDecisions>,
 }
 
 #[cfg(target_os = "linux")]
@@ -453,6 +454,7 @@ impl std::fmt::Debug for SenderLossDiagnostic {
         f.debug_struct("SenderLossDiagnostic")
             .field("control_loss_permille", &self.consumed.map(|(loss, _)| loss))
             .field("opus_expected_loss_pct", &self.opus_expected_loss_pct)
+            .field("rtt_decisions", &self.rtt_decisions)
             .finish()
     }
 }
@@ -3020,6 +3022,8 @@ fn transmit_with_clock_guarded(
     let mut last_published_loss = None;
     #[cfg(target_os = "linux")]
     let mut consumed_loss = None;
+    #[cfg(target_os = "linux")]
+    let mut rtt_decisions = diagnostics::ZeroLossRttDecisions::default();
     let mut repair = codec::repair::AudioRepair::default();
     let mut last_feedback = 0;
     let mut silence = silence_run::Sender::default();
@@ -3045,7 +3049,10 @@ fn transmit_with_clock_guarded(
         };
         if previous != peer || measured_generation != generation {
             #[cfg(target_os = "linux")]
-            { consumed_loss = None; }
+            {
+                consumed_loss = None;
+                rtt_decisions = diagnostics::ZeroLossRttDecisions::default();
+            }
             heartbeat_retry.clear();
             repair.reset();
             last_primary = None;
@@ -3134,16 +3141,28 @@ fn transmit_with_clock_guarded(
                     false
                 };
                 if fresh_feedback && !recovering {
+                    #[cfg(not(target_os = "linux"))]
                     control.observe(feedback as u16, sampled.zip(fresh_rtt));
                     #[cfg(target_os = "linux")]
-                    { consumed_loss = AgeStamp::from_ns(receipt.received_ns).map(|at| (feedback as u16, at)); }
+                    {
+                        control.observe_with_rtt_diagnostics(
+                            feedback as u16,
+                            sampled.zip(fresh_rtt),
+                            rtt_sample.and_then(|sample| sample.ingress_rtt_us),
+                            &mut rtt_decisions,
+                        );
+                        consumed_loss = AgeStamp::from_ns(receipt.received_ns).map(|at| (feedback as u16, at));
+                    }
                 }
             }
             let input_source = s.capture_source.load(Ordering::Acquire);
             if input_source != previous_source {
                 // Feedback is consumed before the capture source is sampled.
                 #[cfg(target_os = "linux")]
-                { consumed_loss = None; }
+                {
+                    consumed_loss = None;
+                    rtt_decisions = diagnostics::ZeroLossRttDecisions::default();
+                }
                 last_primary = None;
                 overlap_units = 0;
                 encoder.reset();
@@ -3561,6 +3580,7 @@ fn transmit_with_clock_guarded(
                         let loss = SenderLossDiagnostic {
                             consumed: if recovering { None } else { consumed_loss },
                             opus_expected_loss_pct: encoder.configured_opus_loss_pct(),
+                            rtt_decisions: (!recovering).then_some(rtt_decisions),
                         };
                         let published = Some((sent_encoding, loss));
                         if published != last_published_loss {

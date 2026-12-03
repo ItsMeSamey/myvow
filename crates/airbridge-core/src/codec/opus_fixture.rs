@@ -217,6 +217,21 @@ impl Encoder {
         }
         (fec, bitrate)
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn packet_loss_for_test(&self) -> i32 {
+        let mut loss = 0;
+        // SAFETY: the GET request writes one i32 to the supplied pointer.
+        checked(unsafe {
+            opus::opus_encoder_ctl(
+                self.handle.as_ptr(),
+                opus::OPUS_GET_PACKET_LOSS_PERC_REQUEST as i32,
+                &raw mut loss,
+            )
+        })
+        .unwrap();
+        loss
+    }
 }
 
 #[cfg(test)]

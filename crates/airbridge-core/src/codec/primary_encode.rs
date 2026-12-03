@@ -427,6 +427,98 @@ mod opus_fec_policy_tests {
     use super::*;
     use crate::codec::Rate;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_loss_rtt_diagnostics_preserve_native_opus_decisions() {
+        use crate::codec::RateControl;
+        use crate::diagnostics::{RttDecisionCounts, ZeroLossRttDecisions};
+        use crate::evidence_time::Time;
+        use crate::rtt_evidence::Evidence;
+        use std::time::{Duration, Instant};
+
+        // Fixed oracle for the incumbent rate and maximum protection allocation.
+        // The final loss report crosses the RTT clear limit too, but cuts for
+        // a nonzero report do not belong to this diagnostic.
+        let reports = [
+            (10_000, 0, 64_000, 56_000),
+            (80_000, 0, 51_000, 44_625),
+            (10_000, 0, 51_000, 44_625),
+            (80_000, 0, 40_000, 35_000),
+            (10_000, 0, 40_000, 35_000),
+            (80_000, 0, 32_000, 28_000),
+            (10_000, 0, 32_000, 28_000),
+            (80_000, 0, 25_000, 21_875),
+            (10_000, 0, 25_000, 21_875),
+            (80_000, 0, 24_000, 21_000),
+            (10_000, 0, 24_000, 21_000),
+            (80_000, 0, 24_000, 21_000),
+            (10_000, 0, 24_000, 21_000),
+            (80_000, 40, 24_000, 21_000),
+        ];
+        let start = Instant::now();
+        let mut pcm = [0; FRAME_SAMPLES];
+        pcm[..crate::CHANNELS].fill(1024);
+
+        // Change only the ingress comparison while holding the received-at
+        // timestamps, handled RTT and loss reports fixed across runs.
+        for (peak_ingress, comparable, ingress_clear) in [
+            (10_000, true, true),
+            (25_000, true, true), // exactly at the incumbent clear limit
+            (80_000, true, false),
+            (0, false, false),
+            (80_001, false, false),
+        ] {
+            let evidence = Evidence::default();
+            let mut incumbent = RateControl::default();
+            let mut observed = RateControl::default();
+            let mut decisions = ZeroLossRttDecisions::default();
+            let mut encoder = PrimaryEncoder::new().unwrap();
+            let mut packet = [0; MAX_PACKET];
+            for (i, (handled_us, loss, gross, primary)) in reports.into_iter().enumerate() {
+                let ingress = start + Duration::from_millis(350 * (i as u64 + 1));
+                let ingress_us = if handled_us == 10_000 { 10_000 } else { peak_ingress };
+                let sent_at = ingress - Duration::from_micros(ingress_us);
+                let cookie = sent_at.duration_since(start).as_micros() as u64;
+                let token = evidence.begin(1, cookie, Time::model(sent_at));
+                evidence.complete(token, true);
+                evidence.pong(1, cookie, Time::model(ingress), handled_us);
+                let sampled_now = Time::model(ingress + Duration::from_millis(100));
+                let sample = evidence.fresh(1, sampled_now).unwrap();
+                assert_eq!(sample.received_at, Time::model(ingress).age.unwrap());
+                assert_eq!(sample.rtt_us, handled_us);
+                assert_eq!(
+                    sample.ingress_rtt_us.map(|time| u64::from(time.get())),
+                    (handled_us == 10_000 || comparable).then_some(ingress_us),
+                );
+                let sample_rtt = Some((sample.received_at.ns() / 1_000_000, sample.rtt_us));
+                incumbent.observe(loss, sample_rtt);
+                observed.observe_with_rtt_diagnostics(
+                    loss, sample_rtt, sample.ingress_rtt_us, &mut decisions,
+                );
+                if i == 0 {
+                    assert_eq!(decisions, ZeroLossRttDecisions::default());
+                }
+                assert_eq!(incumbent.rate.bitrate, gross);
+                assert_eq!(observed.rate, incumbent.rate);
+
+                let plan = PrimaryEncoding::selected(
+                    observed.rate, 100, SendCodec::Opus, 0, SendChannels::Auto, OpusSignal::Music,
+                );
+                encoder.encode(&pcm, plan, &mut packet).unwrap();
+                let opus = encoder.opus.as_ref().unwrap();
+                assert_eq!(opus.fec_and_bitrate_for_test(), (i32::from(loss != 0), primary));
+                assert_eq!(opus.packet_loss_for_test(), if loss == 40 { 4 } else { 0 });
+            }
+            let expected = |total| RttDecisionCounts {
+                total,
+                comparable: if comparable { total } else { 0 },
+                ingress_clear: if ingress_clear { total } else { 0 },
+            };
+            assert_eq!(decisions.cuts, expected(5));
+            assert_eq!(decisions.floor_clamps, expected(1));
+        }
+    }
+
     #[test]
     fn opus_fec_uses_reported_loss_across_protection_bitrates() {
         let mut encoder = PrimaryEncoder::new().unwrap();

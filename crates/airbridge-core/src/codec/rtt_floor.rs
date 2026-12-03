@@ -37,6 +37,15 @@ pub(super) struct RttFloor {
 }
 
 impl RttFloor {
+    fn clear_limit(floor_us: u64) -> u64 {
+        floor_us.saturating_add(15_000.max(floor_us / 2))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn clear_limit_us(&self) -> Option<u64> {
+        self.floor_us.map(Self::clear_limit)
+    }
+
     pub(super) fn observe(&mut self, sample: Option<(u64, u64)>, clean: bool) -> Delay {
         let Some((at_ms, rtt_us)) = sample else {
             // Only measured delay can advance a plateau. The next real sample
@@ -47,7 +56,7 @@ impl RttFloor {
             return Delay::Unmeasured;
         };
         let floor = self.floor_us.get_or_insert(rtt_us);
-        if rtt_us <= floor.saturating_add(15_000.max(*floor / 2)) {
+        if rtt_us <= Self::clear_limit(*floor) {
             *floor = (*floor).min(rtt_us);
             self.plateau = None;
             return Delay::Clear;

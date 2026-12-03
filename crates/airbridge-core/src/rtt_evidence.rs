@@ -3,6 +3,8 @@
 //! repair's original report (500/750 ms) and capacity (5 s) receipts govern its
 //! allowances; this does not add a second RTT expiry policy to each packet.
 use crate::evidence_time::{Stamp, Time};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroU32;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,6 +20,10 @@ pub(crate) struct Sample {
     // The separately bracketed ingress interval establishes suspend eligibility.
     pub(crate) rtt_us: u64,
     pub(crate) received_at: Stamp,
+    // Optional diagnostic from the same probe send stamp to the existing
+    // userspace receive sample. Never used to qualify or control the link.
+    #[cfg(target_os = "linux")]
+    pub(crate) ingress_rtt_us: Option<NonZeroU32>,
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) enum Echo { Basic, Timed(u64) }
@@ -66,7 +72,18 @@ fn qualify(probe: Probe, pong: Pong) -> Option<Sample> {
         || wall > active.checked_add(probe.sent.uncertainty)?
         || wall >= Duration::from_secs(3) || pong.rtt_us == 0 || pong.rtt_us >= 3_000_000
     { return None; }
-    Some(Sample { generation: probe.generation, rtt_us: pong.rtt_us, received_at: received })
+    #[cfg(target_os = "linux")]
+    let ingress_rtt_us = u32::try_from(active.as_micros())
+        .ok()
+        .and_then(NonZeroU32::new)
+        .filter(|ingress| u64::from(ingress.get()) <= pong.rtt_us);
+    Some(Sample {
+        generation: probe.generation,
+        rtt_us: pong.rtt_us,
+        received_at: received,
+        #[cfg(target_os = "linux")]
+        ingress_rtt_us,
+    })
 }
 impl Evidence {
     // No lock is held over a send; contention loses an observation, never blocks audio.
@@ -155,7 +172,13 @@ impl Evidence {
     }
     #[cfg(test)]
     pub(crate) fn seed(&self, generation: u64, rtt_us: u64, now: Time) {
-        self.0.lock().unwrap().latest = now.age.map(|received_at| Sample { generation, rtt_us, received_at });
+        self.0.lock().unwrap().latest = now.age.map(|received_at| Sample {
+            generation,
+            rtt_us,
+            received_at,
+            #[cfg(target_os = "linux")]
+            ingress_rtt_us: None,
+        });
     }
 }
 

@@ -203,6 +203,40 @@ pub struct TransitionAges {
     pub(crate) rx_worker_iteration_gap_ms: Option<u64>,
 }
 
+/// Sender feedback decisions with fresh handled RTT and zero reported loss.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ZeroLossRttDecisions {
+    pub(crate) cuts: RttDecisionCounts,
+    pub(crate) floor_clamps: RttDecisionCounts,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RttDecisionCounts {
+    pub(crate) total: u64,
+    // The remaining decisions have no qualified ingress comparison.
+    pub(crate) comparable: u64,
+    // Handled RTT exceeded the previous floor's clear limit; ingress did not.
+    pub(crate) ingress_clear: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ZeroLossRttDecisions {
+    pub(crate) fn record(&mut self, reduced: bool, ingress_clear: Option<bool>) {
+        let counts = if reduced {
+            &mut self.cuts
+        } else {
+            &mut self.floor_clamps
+        };
+        counts.total = counts.total.saturating_add(1);
+        if let Some(ingress_clear) = ingress_clear {
+            counts.comparable = counts.comparable.saturating_add(1);
+            counts.ingress_clear = counts.ingress_clear.saturating_add(u64::from(ingress_clear));
+        }
+    }
+}
+
 /// Cumulative codec, render and receive scheduling counters for one native session.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioEvidence {
@@ -373,6 +407,19 @@ impl fmt::Display for AudioDiagnostic {
                 metric(consumed.map(|(loss, _)| loss)),
                 age.map_or(-1, |age| age.as_millis() as i128),
                 loss.opus_expected_loss_pct.map_or(-1, i32::from),
+            )?;
+            let log_counts = |counts: Option<RttDecisionCounts>| {
+                counts.map_or([-1; 3], |counts| {
+                    [counts.total, counts.comparable, counts.ingress_clear].map(i128::from)
+                })
+            };
+            let [cuts, cuts_comparable, cuts_ingress_clear] =
+                log_counts(loss.rtt_decisions.map(|decisions| decisions.cuts));
+            let [clamps, clamps_comparable, clamps_ingress_clear] =
+                log_counts(loss.rtt_decisions.map(|decisions| decisions.floor_clamps));
+            write!(f,
+                " tx_zero_loss_rtt_cuts_total={} tx_zero_loss_rtt_cuts_comparable_total={} tx_zero_loss_rtt_cuts_ingress_clear_total={} tx_zero_loss_rtt_floor_clamps_total={} tx_zero_loss_rtt_floor_clamps_comparable_total={} tx_zero_loss_rtt_floor_clamps_ingress_clear_total={}",
+                cuts, cuts_comparable, cuts_ingress_clear, clamps, clamps_comparable, clamps_ingress_clear,
             )?;
         }
         if let Some((codec, bitrate)) = self.tx_audio_encoding {

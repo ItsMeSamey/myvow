@@ -193,7 +193,39 @@ impl RateControl {
         if self.primary_kbps == 0 { MAX_RATE } else { self.start() }
     }
 
+    #[cfg(any(test, not(target_os = "linux")))]
     pub(crate) fn observe(&mut self, loss_permille: u16, rtt: Option<(u64, u64)>) {
+        self.apply_feedback(
+            loss_permille,
+            rtt,
+            #[cfg(target_os = "linux")]
+            |_| {},
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_with_rtt_diagnostics(
+        &mut self,
+        loss_permille: u16,
+        rtt: Option<(u64, u64)>,
+        ingress_rtt_us: Option<std::num::NonZeroU32>,
+        decisions: &mut crate::diagnostics::ZeroLossRttDecisions,
+    ) {
+        let clear_limit = self.rtt_floor.clear_limit_us();
+        self.apply_feedback(loss_permille, rtt, |reduced| {
+            let ingress_clear = clear_limit
+                .zip(ingress_rtt_us)
+                .map(|(limit, ingress)| u64::from(ingress.get()) <= limit);
+            decisions.record(reduced, ingress_clear);
+        });
+    }
+
+    fn apply_feedback(
+        &mut self,
+        loss_permille: u16,
+        rtt: Option<(u64, u64)>,
+        #[cfg(target_os = "linux")] record_rtt_decision: impl FnOnce(bool),
+    ) {
         let clean = loss_permille <= 10;
         let delay = self.rtt_floor.observe(rtt, clean);
         self.rate.loss_percent = i32::from(loss_permille.div_ceil(10)).min(25);
@@ -220,8 +252,14 @@ impl RateControl {
             self.clean = 0;
             self.recovery_target = self.recovery_target.max(self.rate.bitrate);
             let retained_percent = if loss_permille >= 180 { 60 } else { 80 };
+            #[cfg(target_os = "linux")]
+            let previous_bitrate = self.rate.bitrate;
             self.rate.bitrate =
                 (self.rate.bitrate * retained_percent / 100 / 1000 * 1000).max(MIN_RATE);
+            #[cfg(target_os = "linux")]
+            if loss_permille == 0 && delay == Delay::Rising {
+                record_rtt_decision(self.rate.bitrate < previous_bitrate);
+            }
         } else if clean && delay == Delay::Clear {
             self.clean = self.clean.saturating_add(1);
             if self.clean >= 8 {
