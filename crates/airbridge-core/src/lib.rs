@@ -3723,7 +3723,11 @@ fn transmit_with_clock_guarded(
                 }
             };
             s.routes.transmit(peer.epoch, now, &mut send_control);
-            s.media.transmit(peer.epoch, now, &mut send_control);
+            if recovering {
+                s.media.transmit(peer.epoch, now, &mut send_control);
+            } else {
+                s.media.try_transmit(peer.epoch, now, &mut send_control);
+            }
             s.preferences.transmit(peer.epoch, now, send_control);
             if recovering {
                 repair.discard_source(evidence_time(now));
@@ -3792,7 +3796,7 @@ fn transmit_with_clock_guarded(
                 continue;
             }
             // Artwork uses the nonblocking socket path after fresh and repair audio.
-            s.media.transmit_artwork(peer.epoch, clock(), |kind, body| {
+            s.media.try_transmit_artwork(peer.epoch, clock(), |kind, body| {
                 let allowed = || {
                     !s.return_path.recovering(generation) && s.capture.len() < codec::FRAME_SAMPLES
                 };
@@ -3818,8 +3822,7 @@ fn transmit_with_clock_guarded(
         wait(if peer.is_some() {
             delay
                 .min(repair.repeat_wait(evidence_time(now)))
-                .min(s.media.wait_time(now))
-                .min(s.media.artwork_wait_time(now))
+                .min(s.media.sender_wait_time(now))
                 .min(s.routes.wait_time(now))
                 .min(s.preferences.wait_time(now))
         } else {

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    sync::{Arc, Condvar, Mutex},
+    sync::{atomic::{AtomicU8, Ordering}, Arc, Condvar, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,12 @@ use snapshot::SnapshotDelivery;
 #[cfg(test)]
 mod command_retry_tests;
 #[cfg(test)]
+mod playback_projection_tests;
+#[cfg(test)]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod sender_contention_tests;
 
 type ItemScopes = BTreeMap<u32, u64>;
 
@@ -49,6 +54,10 @@ const MAX_INBOUND_CONTROLS: usize = MAX_QUEUED_CONTROLS + 1;
 // Reserve result retention at admission, including when published players change.
 const MAX_RECEIPTS_PER_PLAYER: usize = 128;
 const MAX_RECEIPTS: usize = 512;
+// Only outstanding socket callbacks need this storage. Bound it independently
+// of callbacks whose original control has since left its lane.
+const MAX_PENDING_OFFERS: usize = MAX_RECEIPTS + MAX_QUEUED_CONTROLS;
+const MEDIA_CONTENTION_RECHECK: Duration = Duration::from_millis(10);
 const UNKNOWN_TIME: u32 = u32::MAX;
 const MAX_TIME_MS: u64 = UNKNOWN_TIME as u64 - 1;
 
@@ -496,10 +505,13 @@ impl Session {
 pub(crate) struct MediaState {
     data: Mutex<MediaData>,
     control_ready: Condvar,
+    #[cfg(test)]
+    sender_contentions: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct MediaData {
+    pending_offers: Vec<PendingOffer>,
     local: Arc<[MediaPlayer]>,
     snapshot_id: u64,
     snapshots: SnapshotDelivery,
@@ -516,6 +528,7 @@ struct MediaData {
     waiting_for_ack: Vec<PendingReply>,
     batch_failure: Option<MediaActionStatus>,
     acknowledged: Vec<PlaybackConfirmation>,
+    playback_handoffs: Vec<PlaybackHandoff>,
     inbound: VecDeque<Inbound>,
     next_control_class: ControlClass,
     last_ack_id: [u64; 2],
@@ -538,7 +551,7 @@ struct MediaObserver {
 }
 
 impl MediaObserver {
-    fn artwork_changed(&mut self) {
+    fn presentation_changed(&mut self) {
         if self.presentation_visible {
             self.pending.media_changed = true;
             if let Some(ready) = &self.ready {
@@ -629,6 +642,93 @@ struct PlaybackConfirmation {
     expires: Instant,
     next_playback: MediaPlayback,
     remaining_transitions: u32,
+    uncertainty: PlaybackUncertainty,
+}
+
+impl PlaybackConfirmation {
+    fn active(&self, now: Instant) -> bool {
+        now < self.expires && (self.remaining_transitions != 0 || self.uncertainty.is_uncertain())
+    }
+}
+
+#[derive(Default)]
+struct PlaybackUncertainty {
+    // Accepted sends can affect snapshot order throughout the existing grace.
+    // Unresolved first offers count provisionally and settle by command ID.
+    accepted_until: Option<Instant>,
+    pending_offers: Vec<PlaybackOffer>,
+}
+
+#[derive(Clone, Copy)]
+struct PlaybackOffer {
+    id: u64,
+    admit_until: Instant,
+}
+
+struct PlaybackHandoff {
+    player_id: u32,
+    // Older ACKs cannot consume a handoff made by a newer retired request.
+    through_id: u64,
+    uncertainty: PlaybackUncertainty,
+}
+
+impl PlaybackUncertainty {
+    fn is_uncertain(&self) -> bool {
+        self.accepted_until.is_some() || !self.pending_offers.is_empty()
+    }
+
+    fn add_offer(&mut self, offer: PlaybackOffer, first_offer_pending: bool) {
+        if !first_offer_pending {
+            self.mark_accepted(offer.admit_until);
+        } else if self.accepted_until < Some(offer.admit_until)
+            && !self.pending_offers.iter().any(|pending| pending.id == offer.id)
+        {
+            self.pending_offers.push(offer);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if self.is_uncertain() {
+            self.extend(&other, None);
+        } else {
+            *self = other;
+        }
+    }
+
+    fn extend(&mut self, other: &Self, admitted_at: Option<Instant>) {
+        if let Some(until) = other.accepted_until.filter(|until| admitted_at.is_none_or(|at| at < *until)) {
+            self.mark_accepted(until);
+        }
+        for &offer in &other.pending_offers {
+            if admitted_at.is_none_or(|at| at < offer.admit_until) {
+                self.add_offer(offer, true);
+            }
+        }
+    }
+
+    fn prune_admission(&mut self, now: Instant) {
+        self.accepted_until = self.accepted_until.filter(|until| now < *until);
+        self.pending_offers.retain(|offer| now < offer.admit_until);
+    }
+
+    fn allows_admission(&self, now: Instant) -> bool {
+        self.accepted_until.is_some_and(|until| now < until)
+            || self.pending_offers.iter().any(|offer| now < offer.admit_until)
+    }
+
+    fn mark_accepted(&mut self, admit_until: Instant) {
+        self.accepted_until = self.accepted_until.max(Some(admit_until));
+        self.pending_offers.retain(|offer| admit_until < offer.admit_until);
+    }
+
+    fn resolve_offer(&mut self, id: u64, accepted: bool) {
+        if let Some(index) = self.pending_offers.iter().position(|pending| pending.id == id) {
+            let offer = self.pending_offers.swap_remove(index);
+            if accepted {
+                self.mark_accepted(offer.admit_until);
+            }
+        }
+    }
 }
 
 struct Outbound {
@@ -637,7 +737,8 @@ struct Outbound {
     action: MediaAction,
     seek: Option<MediaSeek>,
     absolute_playback: bool,
-    superseded_sent_playback: bool,
+    playback_current: bool,
+    playback_uncertainty: PlaybackUncertainty,
     deadline: Instant,
     service_until: Instant,
     last_sent: Option<Instant>,
@@ -658,11 +759,20 @@ enum ControlToken {
     Ack(u64),
 }
 
+struct PendingOffer {
+    token: ControlToken,
+    offered_at: Instant,
+    // A unique cell belongs to this exact offer, even after its work is retired.
+    // 0 is still in the callback, 1 refused, and 2 accepted.
+    result: Arc<AtomicU8>,
+}
+
 struct PendingReply {
     id: u64,
     player_id: u32,
     playback: Option<MediaPlayback>,
-    uncertain_playback: bool,
+    first_offer_pending: bool,
+    playback_uncertainty: PlaybackUncertainty,
     deadline: Instant,
 }
 
@@ -681,7 +791,8 @@ impl Outbound {
             action,
             seek,
             absolute_playback,
-            superseded_sent_playback: false,
+            playback_current: true,
+            playback_uncertainty: PlaybackUncertainty::default(),
             deadline,
             service_until: deadline,
             last_sent: None,
@@ -710,6 +821,10 @@ impl Outbound {
 
     fn may_have_reached_peer(&self) -> bool {
         self.last_sent.is_some() || self.offer == CommandOffer::InFlight
+    }
+
+    fn playback_offer(&self) -> PlaybackOffer {
+        PlaybackOffer { id: self.id, admit_until: self.deadline }
     }
 }
 
@@ -944,6 +1059,7 @@ impl MediaState {
         data.waiting_for_ack.clear();
         data.batch_failure = None;
         data.acknowledged.clear();
+        data.playback_handoffs.clear();
         data.connected = epoch.is_some();
         data.remote = MediaSnapshot::default();
         let local_items = std::mem::take(&mut data.snapshots.local_items);
@@ -1116,7 +1232,8 @@ impl MediaState {
         // A toggle, relative command or different player is an ordering barrier.
         let tail = data.outbound.back();
         let replace = absolute_playback && tail.is_some_and(|old| {
-            old.id == data.outgoing_id && old.absolute_playback && old.player_id == player_id && now < old.deadline
+            old.id == data.outgoing_id && old.absolute_playback && old.playback_current
+                && old.player_id == player_id && now < old.deadline
         });
         if let Some(old) = tail.filter(|old| replace && old.action == action) {
             return if now < old.service_until
@@ -1137,11 +1254,25 @@ impl MediaState {
         data.outgoing_id = next_id(data.outgoing_id)?;
         let mut request = Outbound::new(data.outgoing_id, player_id, action, seek,
             absolute_playback, now + COMMAND_TIMEOUT);
-        request.superseded_sent_playback = data.waiting_for_ack.iter().any(|old|
-            old.player_id == player_id && old.playback.is_some());
+        if let Some(handoff) = data.playback_handoffs.iter().find(|old| old.player_id == player_id) {
+            request.playback_uncertainty.extend(&handoff.uncertainty, Some(now));
+        }
+        for old in &data.waiting_for_ack {
+            if old.player_id == player_id && old.playback.is_some() {
+                request.playback_uncertainty.extend(&old.playback_uncertainty, Some(now));
+                request.playback_uncertainty.add_offer(
+                    PlaybackOffer { id: old.id, admit_until: old.deadline },
+                    old.first_offer_pending,
+                );
+            }
+        }
         if replace {
             let old = data.outbound.back_mut().unwrap();
-            request.superseded_sent_playback |= old.may_have_reached_peer() || old.superseded_sent_playback;
+            old.playback_uncertainty.prune_admission(now);
+            request.playback_uncertainty.merge(std::mem::take(&mut old.playback_uncertainty));
+            if old.may_have_reached_peer() {
+                request.playback_uncertainty.add_offer(old.playback_offer(), old.last_sent.is_none());
+            }
             *old = request;
         } else {
             data.outbound.push_back(request);
@@ -1256,7 +1387,7 @@ impl MediaState {
                         &players,
                         &snapshots.remote_items,
                     ) {
-                        observer.artwork_changed();
+                        observer.presentation_changed();
                     }
                     data.replace_snapshot(players);
                 }
@@ -1322,7 +1453,7 @@ impl MediaState {
             Kind::Artwork => {
                 let (wake, changed) = data.artwork.ingest(payload, now);
                 if changed {
-                    data.observer.artwork_changed();
+                    data.observer.presentation_changed();
                 }
                 wake
             }
@@ -1350,50 +1481,105 @@ impl MediaState {
     ) {
         let (packet, control_token) = {
             let mut data = self.data.lock().unwrap();
-            if !data.connected || data.dedup_epoch != Some(epoch) {
-                return;
-            }
-            // At most one media datagram per audio worker turn, with controls before metadata.
-            self.expire_and_notify(&mut data, now);
-            data.expire_commands(now);
-            data.prune_saved_results(now);
-            if let Some((packet, token)) = data.next_control(now) {
-                (Some(packet), Some(token))
-            } else {
-                let packet = data.snapshot_receipt(now)
-                    .map(|body| Packet::short(Kind::MediaSnapshotReceipt, body))
-                    .or_else(|| {
-                        std::mem::take(&mut data.snapshots.advertise_state)
-                            .then(|| Packet::short(Kind::MediaStateCapability, []))
-                    })
-                    .or_else(|| data.snapshots.item_capability(now))
-                    .or_else(|| data.snapshot_part(now));
-                (packet, None)
-            }
+            data.settle_pending_offers();
+            self.prepare_transmission(&mut data, epoch, now, true)
         };
         if let Some(packet) = packet {
             let sent = send(packet.kind, &packet.body[..packet.len]);
-            if let Some(ControlToken::Command { id, first }) = control_token {
-                let mut data = self.data.lock().unwrap();
-                data.finish_command_offer(id, first, sent, now);
-            } else if let Some(ControlToken::Ack(token)) = control_token {
-                let mut data = self.data.lock().unwrap();
-                if let Some((request, _)) = data.ack_records_mut(true)
-                    .find(|(r, _)| r.token == token && r.in_flight)
-                {
-                    request.in_flight = false;
-                    if sent && request.retry_in_scope {
-                        request.replay = true;
-                    } else if !sent && request.retry_in_scope && now < request.deadline {
-                        request.due = true;
-                        request.retry_after = Some((now + COMMAND_RETRY).min(request.deadline));
-                    }
-                };
-                if data.saved_ack_work {
-                    data.saved_ack_work = data.saved_results.iter().any(|r| r.ack.due || r.ack.in_flight);
+            if let Some(token) = control_token {
+                self.data.lock().unwrap().finish_control_offer(token, sent, now);
+            }
+        }
+    }
+
+    fn prepare_transmission(
+        &self, data: &mut MediaData, epoch: [u8; 16], now: Instant, controls_fit: bool,
+    ) -> (Option<Packet>, Option<ControlToken>) {
+        if !data.connected || data.dedup_epoch != Some(epoch) { return (None, None); }
+        self.expire_and_notify(data, now);
+        data.expire_commands(now);
+        data.prune_saved_results(now);
+        // Decide capacity before selecting a control or advancing fairness.
+        // A full callback set can still service independent snapshot work.
+        if let Some((packet, token)) = controls_fit.then(|| data.next_control(now)).flatten() {
+            return (Some(packet), Some(token));
+        }
+        let packet = data.snapshot_receipt(now)
+            .map(|body| Packet::short(Kind::MediaSnapshotReceipt, body))
+            .or_else(|| std::mem::take(&mut data.snapshots.advertise_state)
+                .then(|| Packet::short(Kind::MediaStateCapability, [])))
+            .or_else(|| data.snapshots.item_capability(now))
+            .or_else(|| data.snapshot_part(now));
+        (packet, None)
+    }
+
+    fn try_sender_data(&self) -> Option<MutexGuard<'_, MediaData>> {
+        match self.data.try_lock() {
+            Ok(data) => Some(data),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                self.sender_contentions.fetch_add(1, Ordering::Release);
+                None
+            }
+            Err(TryLockError::Poisoned(error)) => panic!("media state poisoned: {error}"),
+        }
+    }
+
+    /// Ordinary outgoing service must not wait behind a platform media reader.
+    /// Completion stays shared so another service owner can finish the exact
+    /// offer after this sender stops, or after the same peer is rebound.
+    pub(crate) fn try_transmit(
+        &self,
+        epoch: [u8; 16],
+        now: Instant,
+        mut send: impl FnMut(Kind, &[u8]) -> bool,
+    ) {
+        let (packet, result) = {
+            let Some(mut data) = self.try_sender_data() else { return; };
+            data.settle_pending_offers();
+            let controls_fit = data.pending_offers.len() < MAX_PENDING_OFFERS;
+            let (packet, token) = self.prepare_transmission(&mut data, epoch, now, controls_fit);
+            let result = token.map(|token| {
+                let result = Arc::new(AtomicU8::new(0));
+                data.pending_offers.push(PendingOffer {
+                    token, offered_at: now, result: Arc::clone(&result),
+                });
+                result
+            });
+            (packet, result)
+        };
+        if let Some(packet) = packet {
+            let sent = send(packet.kind, &packet.body[..packet.len]);
+            if let Some(result) = result {
+                result.store(if sent { 2 } else { 1 }, Ordering::Release);
+                if let Some(mut data) = self.try_sender_data() {
+                    data.settle_pending_offers();
                 }
             }
         }
+    }
+
+    pub(crate) fn try_transmit_artwork(
+        &self, epoch: [u8; 16], now: Instant, mut send: impl FnMut(Kind, &[u8]) -> bool,
+    ) {
+        let Some(mut data) = self.try_sender_data() else { return; };
+        data.settle_pending_offers();
+        if !data.connected || data.dedup_epoch != Some(epoch) { return; }
+        data.artwork.transmit(now, |p| send(p.kind, &p.body[..p.len]));
+    }
+
+    pub(crate) fn sender_wait_time(&self, now: Instant) -> Duration {
+        let Some(mut data) = self.try_sender_data() else { return MEDIA_CONTENTION_RECHECK; };
+        data.settle_pending_offers();
+        let artwork = data.artwork.deadline(now)
+            .map_or(MEDIA_IDLE_WAIT, |due| due.saturating_duration_since(now));
+        if data.pending_offers.len() == MAX_PENDING_OFFERS {
+            // An immediately due control cannot be selected until a callback
+            // returns. Do not turn that state into a zero-duration busy loop.
+            return artwork.min(MEDIA_CONTENTION_RECHECK).max(Duration::from_millis(1));
+        }
+        let wait = data.wait_time(now).min(artwork);
+        if data.pending_offers.is_empty() { wait } else { wait.min(MEDIA_CONTENTION_RECHECK) }
     }
 
     pub(crate) fn transmit_artwork(
@@ -1431,6 +1617,41 @@ impl MediaState {
 }
 
 impl MediaData {
+    fn finish_control_offer(&mut self, token: ControlToken, sent: bool, now: Instant) {
+        match token {
+            ControlToken::Command { id, first } => self.finish_command_offer(id, first, sent, now),
+            ControlToken::Ack(token) => {
+                if let Some((request, _)) = self.ack_records_mut(true)
+                    .find(|(r, _)| r.token == token && r.in_flight)
+                {
+                    request.in_flight = false;
+                    if sent && request.retry_in_scope {
+                        request.replay = true;
+                    } else if !sent && request.retry_in_scope && now < request.deadline {
+                        request.due = true;
+                        request.retry_after = Some((now + COMMAND_RETRY).min(request.deadline));
+                    }
+                };
+                if self.saved_ack_work {
+                    self.saved_ack_work = self.saved_results.iter().any(|r| r.ack.due || r.ack.in_flight);
+                }
+            }
+        }
+    }
+
+    fn settle_pending_offers(&mut self) {
+        let mut index = 0;
+        while index < self.pending_offers.len() {
+            let result = self.pending_offers[index].result.load(Ordering::Acquire);
+            if result == 0 { index += 1; continue; }
+            let offer = self.pending_offers.remove(index);
+            // Existing IDs never reset or wrap. Across a rebind an absent
+            // command is ignored, while an exact surviving ACK loses only its
+            // in-flight claim when its old retry authority has been withdrawn.
+            self.finish_control_offer(offer.token, result == 2, offer.offered_at);
+        }
+    }
+
     fn scoped_media(&self, now: Instant) -> (Option<u64>, MediaSnapshot) {
         (self.connected.then_some(self.peer_revision), self.projected_media(now))
     }
@@ -1471,7 +1692,7 @@ impl MediaData {
     fn projected_media(&self, now: Instant) -> MediaSnapshot {
         let mut snapshot = self.remote.clone();
         for confirmation in &self.acknowledged {
-            if now < confirmation.expires {
+            if confirmation.active(now) {
                 set_playback(
                     &mut snapshot.players,
                     confirmation.player_id,
@@ -1487,7 +1708,7 @@ impl MediaData {
         let actions = self
             .outbound
             .iter()
-            .filter(|request| now < request.deadline);
+            .filter(|request| now < request.deadline && request.playback_current);
         for request in actions {
             if let Some(playback) = target_playback(request.action) {
                 set_playback(&mut snapshot.players, request.player_id, playback);
@@ -1565,6 +1786,20 @@ impl MediaData {
 
     fn replace_snapshot(&mut self, players: Vec<MediaPlayer>) {
         let now = Instant::now();
+        let present = |id| players.iter().any(|player| player.id == id);
+        self.playback_handoffs.retain(|handoff| present(handoff.player_id));
+        for command in &mut self.outbound {
+            if !present(command.player_id) {
+                command.playback_current = false;
+                command.playback_uncertainty = PlaybackUncertainty::default();
+            }
+        }
+        for reply in &mut self.waiting_for_ack {
+            if !present(reply.player_id) {
+                reply.playback = None;
+                reply.playback_uncertainty = PlaybackUncertainty::default();
+            }
+        }
         self.acknowledged.retain_mut(|confirmation| {
             let Some(player) = players
                 .iter()
@@ -1572,8 +1807,10 @@ impl MediaData {
             else {
                 return false;
             };
+            // A first offer can still be refused. Track the ordinary confirmation
+            // in parallel so a refusal can release an already observed transition.
             if confirmation.next_playback == player.playback
-                && confirmation.remaining_transitions != u32::MAX
+                && confirmation.remaining_transitions != 0
             {
                 confirmation.remaining_transitions -= 1;
                 confirmation.next_playback = if player.playback == MediaPlayback::Playing {
@@ -1582,7 +1819,7 @@ impl MediaData {
                     MediaPlayback::Playing
                 };
             }
-            now < confirmation.expires && confirmation.remaining_transitions != 0
+            confirmation.active(now)
         });
         self.observer
             .snapshot_replaced(&self.remote.players, &players);
@@ -1603,27 +1840,69 @@ impl MediaData {
 
     fn retire_command(&mut self, index: usize, now: Instant) {
         let active = self.outbound.remove(index).unwrap();
-        if active.may_have_reached_peer() && target_playback(active.action).is_some() {
+        let may_have_reached_peer = active.may_have_reached_peer();
+        let playback = target_playback(active.action).filter(|_| active.playback_current);
+        let first_offer_pending = active.last_sent.is_none();
+        self.handoff_playback(active.id, active.player_id, &active.playback_uncertainty, now);
+        if may_have_reached_peer && playback.is_some() {
             for pending in &mut self.outbound {
-                if pending.player_id == active.player_id {
-                    pending.superseded_sent_playback = true;
+                if pending.player_id == active.player_id && pending.playback_current {
+                    // This lane was already queued when the previous command
+                    // yielded. Its own command window still permits completion.
+                    pending.playback_uncertainty.add_offer(active.playback_offer(), first_offer_pending);
                 }
             }
         }
-        if now < active.deadline && active.may_have_reached_peer() {
+        if now < active.deadline && may_have_reached_peer {
             // Yield the wire to the next ID. A reply already in flight still
             // resolves this request until its original deadline.
             self.waiting_for_ack.push(PendingReply {
                 id: active.id,
                 player_id: active.player_id,
-                playback: target_playback(active.action),
-                uncertain_playback: active.superseded_sent_playback,
+                playback,
+                first_offer_pending,
+                playback_uncertainty: active.playback_uncertainty,
                 deadline: active.deadline,
             });
         } else {
             self.record_result(MediaActionStatus::TimedOut);
         }
         self.share_command_time(active.player_id, now);
+    }
+
+    fn handoff_playback(
+        &mut self,
+        id: u64,
+        player_id: u32,
+        uncertainty: &PlaybackUncertainty,
+        now: Instant,
+    ) {
+        if !uncertainty.is_uncertain() {
+            return;
+        }
+        for request in &mut self.outbound {
+            if request.id > id && request.player_id == player_id && request.playback_current {
+                request.playback_uncertainty.extend(uncertainty, Some(request.deadline - COMMAND_TIMEOUT));
+            }
+        }
+        if !uncertainty.allows_admission(now) {
+            return;
+        }
+        // At most one handoff per published player. Each inherited cutoff
+        // belongs to its original command and is never renewed by a handoff.
+        if let Some(handoff) = self.playback_handoffs.iter_mut().find(|item| item.player_id == player_id) {
+            handoff.uncertainty.prune_admission(now);
+            handoff.uncertainty.extend(uncertainty, Some(now));
+            handoff.through_id = handoff.through_id.max(id);
+        } else {
+            let mut handoff = PlaybackHandoff {
+                player_id,
+                through_id: id,
+                uncertainty: PlaybackUncertainty::default(),
+            };
+            handoff.uncertainty.extend(uncertainty, Some(now));
+            self.playback_handoffs.push(handoff);
+        }
     }
 
     fn expire_commands(&mut self, now: Instant) {
@@ -1705,6 +1984,37 @@ impl MediaData {
                 self.waiting_for_ack.remove(index);
                 self.record_result(MediaActionStatus::TimedOut);
             }
+        }
+        if first {
+            self.resolve_playback_offer(id, sent, now);
+        }
+    }
+
+    fn resolve_playback_offer(&mut self, id: u64, accepted: bool, now: Instant) {
+        for command in &mut self.outbound {
+            command.playback_uncertainty.resolve_offer(id, accepted);
+        }
+        for reply in &mut self.waiting_for_ack {
+            if reply.id == id && accepted {
+                reply.first_offer_pending = false;
+            }
+            reply.playback_uncertainty.resolve_offer(id, accepted);
+        }
+        self.playback_handoffs.retain_mut(|handoff| {
+            handoff.uncertainty.resolve_offer(id, accepted);
+            handoff.uncertainty.prune_admission(now);
+            handoff.uncertainty.is_uncertain()
+        });
+        let mut released = false;
+        self.acknowledged.retain_mut(|confirmation| {
+            let was_active = confirmation.active(now);
+            confirmation.uncertainty.resolve_offer(id, accepted);
+            let active = confirmation.active(now);
+            released |= was_active && !active;
+            active
+        });
+        if released {
+            self.observer.presentation_changed();
         }
     }
 
@@ -1866,10 +2176,13 @@ impl MediaData {
         };
         let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
         self.expire_old_replies(now);
+        // An ACK proves that its offer reached the peer, even when that offer
+        // was superseded before the local callback could report its result.
+        self.resolve_playback_offer(id, true, now);
         if let Some(index) = self.waiting_for_ack.iter().position(|old| old.id == id) {
             let old = self.waiting_for_ack.remove(index);
             if let Some(playback) = old.playback.filter(|_| result == MediaControlResult::Applied) {
-                self.acknowledge_playback(old.id, old.player_id, playback, old.uncertain_playback, now);
+                self.acknowledge_playback(old.id, old.player_id, playback, old.playback_uncertainty, now);
             }
             self.record_result(result.into());
             return;
@@ -1879,42 +2192,48 @@ impl MediaData {
         };
         if now >= self.outbound[index].deadline {
             self.retire_command(index, now);
+            self.resolve_playback_offer(id, true, now);
             return;
         }
         let request = self.outbound.remove(index).unwrap();
-        if result == MediaControlResult::Applied {
-            if let Some(playback) = target_playback(request.action) {
-                self.acknowledge_playback(id, request.player_id, playback, request.superseded_sent_playback, now);
-            }
+        if let Some(playback) = target_playback(request.action)
+            .filter(|_| request.playback_current && result == MediaControlResult::Applied)
+        {
+            self.acknowledge_playback(id, request.player_id, playback, request.playback_uncertainty, now);
+        } else {
+            self.handoff_playback(id, request.player_id, &request.playback_uncertainty, now);
         }
         self.share_command_time(request.player_id, now);
         self.record_result(result.into());
     }
 
     fn acknowledge_playback(&mut self, id: u64, player_id: u32, playback: MediaPlayback,
-        uncertain: bool, now: Instant) {
+        uncertainty: PlaybackUncertainty, now: Instant) {
         for old in &mut self.waiting_for_ack {
             if old.id < id && old.player_id == player_id {
                 old.playback = None;
+                old.playback_uncertainty = PlaybackUncertainty::default();
             }
         }
-        if uncertain {
-            // An older snapshot may follow this ACK even if the current snapshot
-            // already matches the target. Its intermediate transitions are unknown.
-            self.acknowledged.retain(|item| item.player_id != player_id && now < item.expires);
-            self.acknowledged.push(PlaybackConfirmation {
-                player_id, playback, expires: now + CONFIRMATION_GRACE,
-                next_playback: playback, remaining_transitions: u32::MAX,
-            });
-        } else {
-            self.confirm_playback(player_id, playback, now);
-        }
+        self.playback_handoffs.retain(|handoff| handoff.player_id != player_id || id < handoff.through_id);
+        self.confirm_playback(player_id, playback, uncertainty, now);
     }
 
-    fn confirm_playback(&mut self, player_id: u32, playback: MediaPlayback, now: Instant) {
+    fn confirm_playback(
+        &mut self,
+        player_id: u32,
+        playback: MediaPlayback,
+        uncertainty: PlaybackUncertainty,
+        now: Instant,
+    ) {
         self.acknowledged
-            .retain(|confirmation| now < confirmation.expires);
+            .retain(|confirmation| confirmation.active(now));
         let expires = now + CONFIRMATION_GRACE;
+        let needs_confirmation = self
+            .remote
+            .players
+            .iter()
+            .any(|player| player.id == player_id && player.playback != playback);
         if let Some(confirmation) = self
             .acknowledged
             .iter_mut()
@@ -1923,24 +2242,26 @@ impl MediaData {
             // Playback transitions alternate between Playing and Paused. Keep their order so an
             // earlier matching snapshot cannot confirm the latest reversal. If intermediate
             // states are coalesced, the ordinary grace period still bounds the projection.
-            if confirmation.playback != playback {
+            if confirmation.remaining_transitions == 0 {
+                confirmation.remaining_transitions = u32::from(needs_confirmation);
+                confirmation.next_playback = playback;
+            } else if confirmation.playback != playback {
                 confirmation.remaining_transitions =
                     confirmation.remaining_transitions.saturating_add(1);
-                confirmation.playback = playback;
             }
+            confirmation.playback = playback;
+            confirmation.uncertainty.merge(uncertainty);
             confirmation.expires = expires;
-        } else if self
-            .remote
-            .players
-            .iter()
-            .any(|player| player.id == player_id && player.playback != playback)
-        {
+        } else if needs_confirmation || uncertainty.is_uncertain() {
+            // An earlier admitted send can reorder snapshots even if the
+            // current snapshot already agrees with the latest ACK.
             self.acknowledged.push(PlaybackConfirmation {
                 player_id,
                 playback,
                 expires,
                 next_playback: playback,
-                remaining_transitions: 1,
+                remaining_transitions: u32::from(needs_confirmation),
+                uncertainty,
             });
         }
     }
@@ -2943,11 +3264,11 @@ mod tests {
         let player = player(42, "A");
         let now = Instant::now();
         media.replace_snapshot(vec![player.clone()]);
-        media.confirm_playback(42, MediaPlayback::Playing, now);
+        media.confirm_playback(42, MediaPlayback::Playing, PlaybackUncertainty::default(), now);
         assert!(media.acknowledged.is_empty());
-        media.confirm_playback(42, MediaPlayback::Paused, now);
-        media.confirm_playback(42, MediaPlayback::Playing, now);
-        media.confirm_playback(42, MediaPlayback::Playing, now);
+        media.confirm_playback(42, MediaPlayback::Paused, PlaybackUncertainty::default(), now);
+        media.confirm_playback(42, MediaPlayback::Playing, PlaybackUncertainty::default(), now);
+        media.confirm_playback(42, MediaPlayback::Playing, PlaybackUncertainty::default(), now);
         assert_eq!(media.acknowledged[0].remaining_transitions, 2);
 
         media.replace_snapshot(vec![player.clone()]);
