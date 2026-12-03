@@ -3114,12 +3114,22 @@ mod tests {
                 let mut view = View::with_motion(false, false);
                 let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
                 let service = ServiceStatus::default();
-                let mut render = |app: &mut App, at, attached| {
+                let mut render = |app: &mut App, at, phase: &str, attached, stale| {
                     terminal
                         .draw(|frame| view.draw_at(frame, app, &service, at))
                         .unwrap();
                     let buffer = terminal.backend().buffer();
                     let targets = [Field::PeerAudio, Field::Disconnect, first_play, second_play];
+                    assert_eq!(app.status_is_stale(), stale, "{width} columns, {phase}");
+                    if stale {
+                        assert!(matches!(app.visible_notice(), Some(Notice::Error(text))
+                            if text.contains("Showing last known status.")),
+                            "{width} columns, {phase}: missing stale notice");
+                        if width == 76 {
+                            assert!(buffer_contains(buffer, "Showing last known status."),
+                                "{width} columns, {phase}: stale notice did not render");
+                        }
+                    }
                     if attached {
                         let row = |text: &str| {
                             let mut matches = buffer
@@ -3133,8 +3143,8 @@ mod tests {
                                         .collect::<String>()
                                         .contains(text)
                                 });
-                            let (y, _) = matches.next().unwrap_or_else(|| panic!("Missing {text}"));
-                            assert!(matches.next().is_none(), "Repeated {text}");
+                            let (y, _) = matches.next().unwrap_or_else(|| panic!("{width} columns, {phase}: missing {text}"));
+                            assert!(matches.next().is_none(), "{width} columns, {phase}: repeated {text}");
                             y as u16
                         };
                         let [phone, warning, music, radio, tablet] =
@@ -3147,7 +3157,7 @@ mod tests {
                                 .hits
                                 .iter()
                                 .find(|(_, hit)| *hit == Hit::Field(field))
-                                .unwrap_or_else(|| panic!("Missing {field:?}"));
+                                .unwrap_or_else(|| panic!("{width} columns, {phase}: missing {field:?}"));
                             assert!(view.hit_at(rect.x, rect.y) == Some(Hit::Field(field)));
                             rect.y
                         });
@@ -3157,11 +3167,12 @@ mod tests {
                         assert!((radio + 1..tablet).contains(&play_radio));
                     } else {
                         for text in ["Music", "Radio", "Rejected"] {
-                            assert!(!buffer_contains(buffer, text));
+                            assert!(!buffer_contains(buffer, text), "{width} columns, {phase}: retained {text}");
                         }
-                        assert!(targets.iter().all(|&field| {
-                            !view.hits.iter().any(|(_, hit)| *hit == Hit::Field(field))
-                        }));
+                        for field in targets {
+                            assert!(!view.hits.iter().any(|(_, hit)| *hit == Hit::Field(field)),
+                                "{width} columns, {phase}: retained {field:?} hitbox");
+                        }
                     }
                 };
 
@@ -3170,6 +3181,7 @@ mod tests {
                 let mut actions = app.take_actions();
                 assert_eq!(actions.len(), 1);
                 let action = actions.pop().unwrap();
+                let expected_command = action.command.clone();
                 daemon.tick(
                     &mut app,
                     Some(true),
@@ -3177,19 +3189,19 @@ mod tests {
                     vec![Update::Action(action, Err(io::Error::other("Rejected")))],
                     now,
                 );
-                render(&mut app, now, true);
+                render(&mut app, now, "initial rejection", true, false);
 
                 let first_miss = now + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], first_miss);
                 let grace_elapsed = first_miss + DAEMON_STATUS_GRACE;
                 for at in [grace_elapsed, grace_elapsed + UI_POLL_INTERVAL] {
                     daemon.tick(&mut app, Some(true), false, vec![], at);
-                    render(&mut app, at, true);
+                    render(&mut app, at, "single missed poll", true, false);
                 }
 
                 let recovered = grace_elapsed + 2 * UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![connected()], recovered);
-                render(&mut app, recovered, true);
+                render(&mut app, recovered, "fresh status", true, false);
 
                 let next_miss = recovered + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], next_miss);
@@ -3199,7 +3211,21 @@ mod tests {
                     (true, vec![retry()], next_miss + DAEMON_STATUS_GRACE)
                 };
                 daemon.tick(&mut app, Some(running), false, updates, at);
-                render(&mut app, at, false);
+                if manager_stopped {
+                    render(&mut app, at, "confirmed stop", false, false);
+                    assert!(app.take_actions().is_empty(), "{width} columns: stop retained commands");
+                } else {
+                    render(&mut app, at, "repeated status timeout", true, true);
+                    assert!(app.take_actions().is_empty(), "{width} columns: timeout replayed a command");
+                    app.activate(first_play);
+                    let actions = app.take_actions();
+                    assert_eq!(actions.len(), 1, "{width} columns: stale click must dispatch once");
+                    assert_eq!(actions[0].command, expected_command,
+                        "{width} columns: stale click changed the command scope");
+                    daemon.tick(&mut app, Some(true), false, vec![connected()], at + UI_POLL_INTERVAL);
+                    render(&mut app, at + UI_POLL_INTERVAL, "status recovered from stale", true, false);
+                    assert!(app.take_actions().is_empty(), "{width} columns: recovery replayed a command");
+                }
             }
         }
     }
