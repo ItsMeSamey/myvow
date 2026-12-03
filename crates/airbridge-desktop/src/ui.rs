@@ -3181,7 +3181,15 @@ mod tests {
                 let mut actions = app.take_actions();
                 assert_eq!(actions.len(), 1);
                 let action = actions.pop().unwrap();
-                let expected_command = action.command.clone();
+                assert_eq!(
+                    action.command,
+                    DaemonCommand::MediaAction {
+                        session_id: "media-layout".into(),
+                        player_id: 17,
+                        action: MediaAction::PlayPause,
+                    },
+                    "{width} columns: fresh click must dispatch a scoped toggle"
+                );
                 daemon.tick(
                     &mut app,
                     Some(true),
@@ -3220,8 +3228,15 @@ mod tests {
                     app.activate(first_play);
                     let actions = app.take_actions();
                     assert_eq!(actions.len(), 1, "{width} columns: stale click must dispatch once");
-                    assert_eq!(actions[0].command, expected_command,
-                        "{width} columns: stale click changed the command scope");
+                    assert_eq!(
+                        actions[0].command,
+                        DaemonCommand::MediaAction {
+                            session_id: "media-layout".into(),
+                            player_id: 17,
+                            action: MediaAction::Play,
+                        },
+                        "{width} columns: stale click must dispatch scoped explicit Play"
+                    );
                     daemon.tick(&mut app, Some(true), false, vec![connected()], at + UI_POLL_INTERVAL);
                     render(&mut app, at + UI_POLL_INTERVAL, "status recovered from stale", true, false);
                     assert!(app.take_actions().is_empty(), "{width} columns: recovery replayed a command");
