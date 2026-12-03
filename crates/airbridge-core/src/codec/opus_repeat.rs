@@ -28,7 +28,8 @@ pub(super) struct OpusCapacityRetry {
     sequence: u64,
     deadline: Instant,
     opened: Instant,
-    ingress_end: Instant,
+    // The original short window bounds opening and gives its receipts precedence.
+    first_window_end: Instant,
     expires: Instant,
     // First qualifying current-head receipt, which can follow a buffered future copy.
     received: Option<Instant>,
@@ -63,12 +64,12 @@ impl Playback {
         capacity: OutputCapacity,
     ) -> Option<OpusCapacityRetry> {
         let owner = self.opus_retry_owner(Some(capacity))?;
-        let ingress_end = wake.min(deadline + crate::ACTIVE_RECEIVE_WAIT).min(expires);
-        (now <= ingress_end).then_some(OpusCapacityRetry {
+        let first_window_end = wake.min(deadline + crate::ACTIVE_RECEIVE_WAIT).min(expires);
+        (now <= first_window_end).then_some(OpusCapacityRetry {
             sequence,
             deadline,
             opened: now,
-            ingress_end,
+            first_window_end,
             expires,
             received: None,
             owner,
@@ -108,7 +109,7 @@ impl Playback {
             || sequence - next >= OPUS_REPEAT_WINDOW as u64
             || (during_retry && (!self.schedule.waiting_for_output
                 || self.current_opus_retry(self.schedule.opus_retry, sequence, deadline, capacity)
-                    .is_none_or(|retry| now < retry.opened || now > retry.ingress_end)))
+                    .is_none_or(|retry| now < retry.opened || now > retry.expires)))
             || !self.can_repeat_opus()
             || word & (SIGNAL | REPAIR | LONG_NEXT) != SIGNAL
             || self.blocks.iter().any(|block| block.sequence == sequence)
@@ -125,9 +126,14 @@ impl Playback {
             .as_mut()
             .filter(|repeat| repeat.route == route && repeat.sequence == sequence)
         {
-            // The nominal slot keeps its ordinary priority, including any earlier
-            // conflict. Only a post-deadline future record needs a fresh receipt.
-            if during_retry && repeat.first_received <= deadline {
+            // A later class of receipt cannot invalidate a higher-priority
+            // copy. A buffered future observation alone earns no retry priority.
+            if during_retry && (repeat.first_received <= deadline
+                || self.schedule.opus_retry.is_some_and(|retry| {
+                    now > retry.first_window_end
+                        && retry.received.is_some_and(|received| received <= retry.first_window_end)
+                }))
+            {
                 return Arrival::Ignored;
             }
             repeat.conflicting |= &repeat.data[..repeat.len] != bytes || repeat.tag != tag;
@@ -188,11 +194,9 @@ impl Playback {
         let received = if repeat.during_retry {
             let retry = self.current_opus_retry(retry, sequence, deadline, retry_capacity)?;
             let received = retry.received?;
-            // Admission of the packet and ordinary admission of its PCM have
-            // separate limits. Only a still-pending capacity stall can reach here.
-            if received < retry.opened || received > retry.ingress_end
-                || now < received || now > retry.expires
-            {
+            // Both the packet and its ordinary Ready decision belong to this
+            // uncommitted head, bounded by the expiry frozen on its first refusal.
+            if received < retry.opened || now < received || now > retry.expires {
                 return None;
             }
             received
