@@ -464,3 +464,389 @@ fn exact_copy_precedes_real_bundled_fec_without_becoming_a_fec_carrier() {
     assert_eq!(first, 3);
     assert!(!render(&mut later_copy_only, due).1);
 }
+
+const SLOT_FRAMES: usize = FRAME_SAMPLES / CHANNELS;
+const CALLBACK_FRAMES: usize = 192;
+
+#[derive(PartialEq, Eq)]
+struct RetryCallback {
+    at: Instant,
+    read: usize,
+    write: usize,
+    pcm: [i16; CALLBACK_FRAMES * CHANNELS],
+}
+
+struct RetryCommit {
+    start: usize,
+    pcm: Vec<i16>,
+    concealed: bool,
+    tag: Option<AudioTag>,
+}
+
+struct RetryPlayback {
+    playback: Playback,
+    playout: crate::playout::Playout,
+    fifo: crate::SampleRing,
+    last_event: Instant,
+    callbacks: Vec<RetryCallback>,
+}
+
+impl RetryPlayback {
+    fn new(start: Instant, packets: &[Vec<u8>], phase: Duration, native_head: bool) -> Self {
+        let mut speaker = Self {
+            playback: Playback::new(PrimaryDecoder::new().unwrap(), start)
+                .with_protection_floor(100),
+            playout: crate::playout::Playout::new(),
+            fifo: crate::SampleRing::new(crate::playout::BUFFER_SAMPLES),
+            last_event: start,
+            callbacks: Vec::new(),
+        };
+        // Model prior PCM already owned by this route. The same prefix in
+        // each arm lets two real pulls qualify the route before a callback
+        // pause leaves the write ceiling too full for another whole source.
+        let prefix = [0; 1_200 * CHANNELS];
+        assert_eq!(speaker.fifo.push(&prefix), prefix.len());
+        let mut receive = |sequence: usize| {
+            let at = start + FRAME_TIME * sequence as u32;
+            assert_eq!(
+                speaker.ingest(&packets[sequence], at, false, None),
+                Arrival::Accepted { signal: true },
+            );
+        };
+        receive(0);
+        receive(1);
+        if native_head {
+            receive(2);
+        }
+        receive(3);
+
+        let first_due = start + Duration::from_millis(36);
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((0, first_due)));
+        assert!(!speaker.poll(first_due).unwrap().concealed);
+        speaker.callback(first_due + phase);
+        speaker.callback(first_due + phase + Duration::from_millis(4));
+        assert!(!speaker.poll(first_due + FRAME_TIME).unwrap().concealed);
+        let capacity = speaker.capacity();
+        assert_eq!(capacity.playing_route, Some(speaker.playout.recovery_epoch()));
+        assert_eq!(capacity.stable_callback, Some((speaker.playout.device_generation(), CALLBACK_FRAMES)));
+        assert_eq!(speaker.playback.hold(), Duration::from_millis(36));
+        assert_eq!(speaker.playback.effective_target_extra(), speaker.playback.applied_extra);
+        assert!(speaker.playback.can_repeat_opus());
+        let evidence = speaker.playback.take_decode_evidence();
+        assert_eq!(evidence.original_frames, 2 * SLOT_FRAMES as u64);
+        assert_eq!(evidence.plc_frames, 0);
+        speaker
+    }
+
+    fn advance(&mut self, at: Instant) {
+        assert!(at >= self.last_event);
+        self.last_event = at;
+    }
+
+    fn capacity(&self) -> OutputCapacity {
+        let epoch = self.playout.recovery_epoch();
+        OutputCapacity {
+            playing_route: self.playout.playing_route(),
+            callback_frames: self.playout.device_callback_frames(),
+            stable_callback: self.playout.stable_callback(),
+            staging_advance: self.playout.buffered_staging_advance(epoch),
+            ..crate::output_capacity(&self.fifo, 0)
+        }
+    }
+
+    fn ingest(&mut self, body: &[u8], at: Instant, repeat: bool, tag: Option<AudioTag>) -> Arrival {
+        self.advance(at);
+        let capacity = self.capacity();
+        self.playback.ingest_record(body, at, tag, repeat, Some(capacity))
+    }
+
+    fn poll(&mut self, at: Instant) -> Option<RetryCommit> {
+        self.advance(at);
+        let capacity = self.capacity();
+        let playout = &self.playout;
+        let fifo = &self.fifo;
+        let route = playout.recovery_epoch();
+        let mut published = None;
+        self.playback.drain_to_route_budget(
+            at,
+            None,
+            1,
+            || (route, capacity),
+            |_, _, _| 0,
+            |route, pcm, concealed, recovery, tag, state| {
+                assert_eq!(recovery, 0);
+                assert_eq!(pcm.len(), FRAME_SAMPLES);
+                let start = fifo.write_cursor();
+                assert_eq!(fifo.push(pcm), pcm.len());
+                playout.set_buffered_source(route, state.buffered);
+                if state.interrupts_clean_playback {
+                    playout.interrupt_buffered_qualification();
+                }
+                published = Some(RetryCommit { start, pcm: pcm.to_vec(), concealed, tag });
+                Some(route)
+            },
+        );
+        published
+    }
+
+    fn callback(&mut self, at: Instant) {
+        self.advance(at);
+        let mut pcm = [0; CALLBACK_FRAMES * CHANNELS];
+        let generation = self.playout.device_generation();
+        let rendered = self.playout.render(&self.fifo, &mut pcm, crate::PLAYOUT_TARGET_FRAMES);
+        self.playout.finish_device_buffer(&mut pcm, &rendered, generation);
+        assert_eq!(rendered.samples, pcm.len());
+        assert_eq!(rendered.dropped_frames, 0);
+        assert!(!rendered.underrun);
+        self.callbacks.push(RetryCallback {
+            at,
+            read: self.fifo.read_cursor(),
+            write: self.fifo.write_cursor(),
+            pcm,
+        });
+    }
+
+    fn retry(&mut self, at: Instant, due: Instant) {
+        assert_eq!(self.playback.source_deadline_for_test(), Some((2, due)));
+        assert!(self.playback.schedule.protection.is_none());
+        let capacity = self.capacity();
+        assert!(capacity.writable_frames >= SLOT_FRAMES);
+        assert!(capacity.route_frames + SLOT_FRAMES > OUTPUT_CEILING);
+        let cursors = (self.fifo.read_cursor(), self.fifo.write_cursor());
+        assert!(self.poll(at).is_none());
+        assert_eq!((self.fifo.read_cursor(), self.fifo.write_cursor()), cursors);
+        assert_eq!(self.playback.source_deadline_for_test(), Some((2, due)));
+        assert!(self.playback.schedule.waiting_for_output);
+        assert_eq!(self.playback.next_wake(), Some(at + crate::ACTIVE_RECEIVE_WAIT));
+    }
+
+    fn release(&mut self, at: Instant, due: Instant) -> RetryCommit {
+        self.callback(at);
+        assert!(self.capacity().route_frames + SLOT_FRAMES <= OUTPUT_CEILING);
+        assert_eq!(self.playback.source_deadline_for_test(), Some((2, due)));
+        let head = self.poll(at).unwrap();
+        assert_eq!(self.fifo.write_cursor(), head.start + FRAME_SAMPLES);
+        assert_eq!(self.playback.next, Some(3));
+        head
+    }
+
+    fn finish_successor(&mut self, settled: Instant) -> RetryCommit {
+        for ms in [4, 8] {
+            self.callback(settled + Duration::from_millis(ms));
+        }
+        assert_eq!(self.playback.source_deadline_for_test(), Some((3, settled + FRAME_TIME)));
+        let successor = self.poll(settled + FRAME_TIME).unwrap();
+        assert!(!successor.concealed);
+        // After the final source decision, keep reading until the callbacks
+        // have crossed the head and entered its committed successor.
+        for ms in (12..=48).step_by(4) {
+            self.callback(settled + Duration::from_millis(ms));
+        }
+        assert!(self.fifo.read_cursor() > successor.start);
+        successor
+    }
+
+    fn successor_expiry(&self) -> Instant {
+        self.playback.blocks.iter().find(|block| block.sequence == 3).unwrap().expires
+    }
+}
+
+fn copy_during_capacity_retry(callback_phase_ms: u64) {
+    let packets = packets();
+    assert_eq!(Decoder::packet_lbrr(&packets[3][HEADER..]), 0);
+    let start = Instant::now();
+    let due = start + Duration::from_millis(56);
+    let phase = Duration::from_millis(callback_phase_ms);
+    let mut plc = RetryPlayback::new(start, &packets, phase, false);
+    let mut copy = RetryPlayback::new(start, &packets, phase, false);
+    let mut native = RetryPlayback::new(start, &packets, phase, true);
+    let mut late_native = RetryPlayback::new(start, &packets, phase, false);
+    for speaker in [&mut plc, &mut copy, &mut native, &mut late_native] {
+        speaker.retry(due, due);
+    }
+
+    let successor_expiry = copy.successor_expiry();
+    let wake = copy.playback.next_wake();
+    let arrival = copy.ingest(&packets[2], due + Duration::from_micros(500), true, None);
+    assert_eq!(copy.playback.next_wake(), wake);
+    assert_eq!(copy.successor_expiry(), successor_expiry);
+    late_native.ingest(&packets[2], due + Duration::from_micros(500), true, None);
+    assert_eq!(
+        late_native.ingest(&packets[2], due + Duration::from_micros(750), false, None),
+        Arrival::Accepted { signal: true },
+    );
+
+    let settle = due + phase;
+    let plc_head = plc.release(settle, due);
+    let copy_head = copy.release(settle, due);
+    let native_head = native.release(settle, due);
+    let late_native_head = late_native.release(settle, due);
+    assert!(plc_head.concealed && !native_head.concealed);
+    assert!(!late_native_head.concealed);
+    assert!(late_native_head.pcm == native_head.pcm);
+    assert_eq!(late_native.playback.take_decode_evidence().repeat_frames, 0);
+    assert_eq!(copy_head.start, native_head.start);
+    assert_eq!(plc_head.start, native_head.start);
+    assert_eq!(copy.successor_expiry(), successor_expiry);
+    assert_eq!(copy.playback.highest_received, plc.playback.highest_received);
+    let plc_successor = plc.finish_successor(settle);
+    let copy_successor = copy.finish_successor(settle);
+    let native_successor = native.finish_successor(settle);
+    assert_eq!(copy_successor.start, native_successor.start);
+    assert_eq!(plc_successor.start, native_successor.start);
+    assert_eq!(copy.playback.source_deadline_for_test(), native.playback.source_deadline_for_test());
+    assert_eq!(plc.playback.source_deadline_for_test(), native.playback.source_deadline_for_test());
+    for (actual, expected) in copy.callbacks.iter().zip(&native.callbacks) {
+        assert_eq!((actual.at, actual.read, actual.write), (expected.at, expected.read, expected.write));
+    }
+
+    let plc_evidence = plc.playback.take_decode_evidence();
+    assert_eq!((plc_evidence.repeat_frames, plc_evidence.plc_frames), (0, SLOT_FRAMES as u64));
+    assert_eq!(plc_evidence.deadline_misses.slots, 1);
+    let evidence = copy.playback.take_decode_evidence();
+    // On ec81 the late arrival is ignored and this arm also plays one PLC
+    // block. Keep the nominal decision and the actual ingress time.
+    assert_eq!(
+        (evidence.repeat_frames, evidence.repair_after_deadline_frames, evidence.plc_frames),
+        (SLOT_FRAMES as u64, SLOT_FRAMES as u64, 0),
+        "late exact-copy arrival: {arrival:?}",
+    );
+    assert_eq!(arrival, Arrival::Repeat);
+    assert_eq!(evidence.deadline_misses.slots, 1);
+    assert_eq!(evidence.fec_frames, SLOT_FRAMES as u64);
+    assert_eq!(evidence.original_frames, SLOT_FRAMES as u64);
+    assert_eq!((evidence.direct_expiry_discarded_slots, evidence.reorder_discarded_slots), (0, 0));
+    assert!(!copy_head.concealed);
+    assert!(copy_head.pcm == native_head.pcm);
+    assert!(copy_successor.pcm == native_successor.pcm);
+    assert!(copy.callbacks == native.callbacks);
+}
+
+#[test]
+fn opus_copy_during_existing_capacity_retry_phase_1_ms() {
+    copy_during_capacity_retry(1);
+}
+
+#[test]
+fn opus_copy_during_existing_capacity_retry_phase_3_ms() {
+    copy_during_capacity_retry(3);
+}
+
+#[test]
+fn opus_capacity_retry_does_not_renew_late_copy_eligibility() {
+    let packets = packets();
+    let start = Instant::now();
+    let due = start + Duration::from_millis(56);
+    let phase = Duration::from_millis(1);
+    let mut on_time = RetryPlayback::new(start, &packets, phase, false);
+    let mut early_late = RetryPlayback::new(start, &packets, phase, false);
+    let mut expired = RetryPlayback::new(start, &packets, phase, false);
+    assert_eq!(on_time.ingest(&packets[2], due - phase, true, None), Arrival::Repeat);
+    for speaker in [&mut on_time, &mut early_late, &mut expired] {
+        speaker.retry(due, due);
+    }
+    early_late.ingest(&packets[2], due + Duration::from_micros(500), true, None);
+    let cutoff = due + crate::ACTIVE_RECEIVE_WAIT;
+    for speaker in [&mut on_time, &mut early_late, &mut expired] {
+        speaker.retry(cutoff, due);
+    }
+    assert_eq!(expired.ingest(&packets[2], cutoff + Duration::from_nanos(1), true, None), Arrival::Ignored);
+    let settle = cutoff + phase;
+    assert!(!on_time.release(settle, due).concealed);
+    assert!(early_late.release(settle, due).concealed);
+    assert!(expired.release(settle, due).concealed);
+    for speaker in [&on_time, &early_late, &expired] {
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((3, settle + FRAME_TIME)));
+    }
+    let evidence = on_time.playback.take_decode_evidence();
+    assert_eq!((evidence.repeat_frames, evidence.repair_after_deadline_frames), (SLOT_FRAMES as u64, 0));
+}
+
+#[test]
+fn opus_capacity_retry_keeps_nominal_and_late_copy_conflicts_separate() {
+    let packets = packets();
+    let mut different = packets[3].clone();
+    different[..HEADER].copy_from_slice(&packets[2][..HEADER]);
+    assert_ne!(&different[HEADER..], &packets[2][HEADER..]);
+    let start = Instant::now();
+    let due = start + Duration::from_millis(56);
+    let phase = Duration::from_millis(1);
+    let mut native = RetryPlayback::new(start, &packets, phase, true);
+    let mut on_time = RetryPlayback::new(start, &packets, phase, false);
+    let mut poisoned = RetryPlayback::new(start, &packets, phase, false);
+    let mut late = RetryPlayback::new(start, &packets, phase, false);
+    for speaker in [&mut on_time, &mut poisoned] {
+        assert_eq!(speaker.ingest(&packets[2], due - phase, true, source_tag()), Arrival::Repeat);
+    }
+    assert_eq!(poisoned.ingest(&different, due - phase, true, source_tag()), Arrival::Ignored);
+    for speaker in [&mut native, &mut on_time, &mut poisoned, &mut late] {
+        speaker.retry(due, due);
+    }
+    let first_late = due + Duration::from_micros(500);
+    assert_eq!(poisoned.ingest(&packets[2], first_late, true, source_tag()), Arrival::Ignored);
+    assert_eq!(on_time.ingest(&different, first_late, true, source_tag()), Arrival::Ignored);
+    #[cfg(feature = "audio-latency")]
+    {
+        let changed_tag = source_tag().map(|mut tag| {
+            tag.frame += 1;
+            tag
+        });
+        assert_eq!(on_time.ingest(&packets[2], first_late, true, changed_tag), Arrival::Ignored);
+    }
+    late.ingest(&packets[2], first_late, true, source_tag());
+    assert_eq!(
+        late.ingest(&different, due + Duration::from_micros(750), true, source_tag()),
+        Arrival::Ignored,
+    );
+
+    let settle = due + phase;
+    let native_pcm = native.release(settle, due).pcm;
+    let selected = on_time.release(settle, due);
+    assert!(!selected.concealed);
+    assert!(selected.pcm == native_pcm);
+    assert_eq!(selected.tag, source_tag());
+    assert!(poisoned.release(settle, due).concealed);
+    assert!(late.release(settle, due).concealed);
+}
+
+#[test]
+fn opus_capacity_retry_is_invalidated_by_continuity_route_or_policy_change() {
+    let packets = packets();
+    let start = Instant::now();
+    let due = start + Duration::from_millis(56);
+    let phase = Duration::from_millis(1);
+    let mut reset = RetryPlayback::new(start, &packets, phase, false);
+    let mut policy = RetryPlayback::new(start, &packets, phase, false);
+    let mut retired = RetryPlayback::new(start, &packets, phase, false);
+    for speaker in [&mut reset, &mut policy, &mut retired] {
+        speaker.retry(due, due);
+    }
+
+    // Recreate the same numeric source/deadline/route after a local reset.
+    // Restore only a warm predictor and normal eligibility, so cold-start
+    // gating cannot hide a stale capacity decision in this control.
+    let route = reset.playout.recovery_epoch();
+    reset.playback.restart_decode(2, due);
+    assert!(policy.playback.decoder.copy_quiet_state_to(&mut reset.playback.decoder));
+    reset.playback.set_measured_hold_route(route);
+    reset.playback.fade_in = false;
+    reset.playback.opus_repeat_ready = true;
+
+    policy.playback.set_protection_preference(0);
+    policy.playback.set_protection_preference(100);
+
+    let arrival = due + Duration::from_micros(500);
+    for speaker in [&mut reset, &mut policy] {
+        assert!(speaker.playback.can_repeat_opus());
+        assert_eq!(speaker.playback.source_deadline_for_test(), Some((2, due)));
+        assert_eq!(speaker.capacity().playing_route, Some(route));
+        assert_eq!(speaker.ingest(&packets[2], arrival, true, None), Arrival::Ignored);
+        assert!(speaker.release(due + phase, due).concealed);
+    }
+    retired.playout.request_reset();
+    let replacement = retired.playout.recovery_epoch();
+    assert_ne!(replacement, route);
+    retired.playback.set_measured_hold_route(replacement);
+    assert_eq!(retired.capacity().playing_route, None);
+    assert_eq!(retired.ingest(&packets[2], arrival, true, None), Arrival::Ignored);
+}
