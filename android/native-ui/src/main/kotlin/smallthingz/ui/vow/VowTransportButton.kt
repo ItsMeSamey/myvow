@@ -16,9 +16,9 @@ enum class VowTransportRole { PLAYBACK, SEEK, TRACK }
 /** Shared button semantics and ripple within a non-overlapping transport lane. */
 class VowTransportButton(
     context: Context,
-    theme: ReverbTheme,
+    private val theme: ReverbTheme,
     internal val role: VowTransportRole,
-    onClick: (() -> Unit)?,
+    private val onClick: (() -> Unit)?,
 ) : NativeMaterialButtonView(context, transportRecipe(theme, role), theme.density, theme.fontResolver, onClick = onClick ?: {}) {
     private var overflowed = false
     private var glyph: Drawable? = null
@@ -38,6 +38,23 @@ class VowTransportButton(
         isClickable = false
         accessibilityDelegate = null
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    /** Keep the same themed face while removing every input path during unavailable playback. */
+    internal fun setActionAvailable(available: Boolean) {
+        val enabled = available && onClick != null
+        if (isEnabled != enabled) {
+            cancelTransportInput()
+            if (!enabled) clearFocus()
+            bind("", enabled = enabled, palette = theme.palette.buttonPalette, onClick = {
+                if (isEnabled && !overflowed) onClick?.invoke()
+            })
+        }
+        isClickable = enabled
+        isFocusable = enabled && !overflowed
+        isFocusableInTouchMode = enabled && !overflowed
+        importantForAccessibility = if (enabled && !overflowed) IMPORTANT_FOR_ACCESSIBILITY_YES
+            else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
     fun setTransportIcon(icon: Drawable) {

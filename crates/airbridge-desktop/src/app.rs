@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -84,14 +84,41 @@ pub fn media_actions(
         ("⏭", MediaAction::Next),
     ]
     .into_iter()
-    .filter(|&(_, action)| player.supports(action))
+    .filter(|&(_, action)| player.playback != MediaPlayback::Unknown && player.supports(action))
 }
 
 pub fn seek_window(player: &MediaPlayer) -> Option<(u32, u64, u64)> {
+    if player.playback == MediaPlayback::Unknown {
+        return None;
+    }
     let token = player.seek_token.filter(|&value| value != 0)?;
     let position = player.position_ms?;
     let duration = player.duration_ms?;
     (duration > 0 && position <= duration).then_some((token, position, duration))
+}
+
+// Frontend paint history only: never a MediaPlayer or a command capability cache.
+// One current presentation owner and at most the protocol's sixteen player rows.
+const MAX_MEDIA_CONTROL_LAYOUTS: usize = 16;
+
+pub(crate) struct MediaControlLayout {
+    pub(crate) actions: Vec<(&'static str, MediaAction)>,
+    pub(crate) seekable: bool,
+    pub(crate) position_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
+    unavailable: bool,
+}
+
+impl MediaControlLayout {
+    fn from_known(player: &MediaPlayer) -> Self {
+        Self {
+            actions: media_actions(player).collect(),
+            seekable: seek_window(player).is_some(),
+            position_ms: player.position_ms,
+            duration_ms: player.duration_ms.filter(|&duration| duration > 0),
+            unavailable: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1045,6 +1072,8 @@ pub struct App {
     direction_edits: Vec<PendingDirectionEdit>,
     next_direction_attempt: u64,
     playback_clocks: BTreeMap<u32, PlaybackClock>,
+    media_control_layouts: BTreeMap<u32, MediaControlLayout>,
+    media_control_view: Option<Weak<()>>,
     pub quit: bool,
 }
 
@@ -1082,6 +1111,8 @@ impl Default for App {
             direction_edits: Vec::new(),
             next_direction_attempt: 0,
             playback_clocks: BTreeMap::new(),
+            media_control_layouts: BTreeMap::new(),
+            media_control_view: None,
             quit: false,
         }
     }
@@ -1224,8 +1255,13 @@ impl App {
 
     fn update_state(&mut self, mut state: DaemonSnapshot, now: Instant) -> bool {
         state.request_started = None;
+        let disposed_layout = !self.media_control_layouts.is_empty()
+            && self.media_control_view.as_ref().is_some_and(|view| view.strong_count() == 0);
+        if disposed_layout {
+            self.media_control_layouts.clear();
+        }
         if self.state == state {
-            return false;
+            return disposed_layout;
         }
 
         let before = std::mem::replace(&mut self.state, state);
@@ -1270,6 +1306,7 @@ impl App {
         });
         self.displayed_metrics
             .update(&before, &self.state, now, airbridge_core::monotonic_ns());
+        self.update_media_control_layouts(&before, now);
         self.update_playback_clocks(&before, now);
         if self
             .seek
@@ -1371,15 +1408,101 @@ impl App {
         true
     }
 
+    fn update_media_control_layouts(&mut self, before: &DaemonSnapshot, now: Instant) {
+        let live = self.state.active_live();
+        let same_owner = live.is_some_and(|live| {
+            before.active_live().is_some_and(|prior| {
+                prior.session_id == live.session_id
+                    && prior.id == live.id
+                    && prior.peer.as_ref().map(|peer| &peer.id)
+                        == live.peer.as_ref().map(|peer| &peer.id)
+                    && prior.stats.peer == live.stats.peer
+            })
+        });
+        let view_disposed = self.media_control_view.as_ref().is_some_and(|view| view.strong_count() == 0);
+        if !same_owner || view_disposed {
+            self.media_control_layouts.clear();
+        }
+        // A queued UI event must not survive an explicit unavailable row, removal,
+        // or owner replacement. New input still consults current fields/capabilities.
+        self.actions.retain(|queued| {
+            let (session_id, player_id) = match &queued.command {
+                DaemonCommand::MediaAction { session_id, player_id, .. }
+                | DaemonCommand::SeekMedia { session_id, player_id, .. } => (session_id, player_id),
+                _ => return true,
+            };
+            same_owner && live.is_some_and(|live| {
+                &live.session_id == session_id && live.media.players.iter().any(|player| {
+                    player.id == *player_id && player.playback != MediaPlayback::Unknown
+                })
+            })
+        });
+        let Some(live) = live.filter(|_| !view_disposed) else {
+            return;
+        };
+        self.media_control_layouts.retain(|id, _| {
+            live.media.players.iter().any(|player| player.id == *id)
+        });
+        for player in &live.media.players {
+            if player.playback == MediaPlayback::Unknown {
+                if let Some(layout) = self.media_control_layouts.get_mut(&player.id) {
+                    if !layout.unavailable {
+                        // Freeze once at admission of Unknown, before clock reconciliation.
+                        // Repeated unavailable snapshots must never advance elapsed time.
+                        if let Some(clock) = self.playback_clocks.get(&player.id) {
+                            layout.position_ms = Some(clock.at(now));
+                        }
+                        layout.unavailable = true;
+                    }
+                }
+            } else if self.media_control_layouts.contains_key(&player.id)
+                || self.media_control_layouts.len() < MAX_MEDIA_CONTROL_LAYOUTS
+            {
+                self.media_control_layouts.insert(player.id, MediaControlLayout::from_known(player));
+            }
+        }
+    }
+
+    pub(crate) fn bind_media_control_view(&mut self, view: &Arc<()>) {
+        let owner = Arc::downgrade(view);
+        if self.media_control_view.as_ref().is_some_and(|prior| prior.ptr_eq(&owner)) {
+            return;
+        }
+        self.media_control_view = Some(owner);
+        self.media_control_layouts.clear();
+        // A replacement painter may seed fresh known metadata, never old Unknown
+        // geometry from a disposed view. No command or daemon state is changed.
+        if let Some(live) = self.state.active_live() {
+            for player in live.media.players.iter()
+                .filter(|player| player.playback != MediaPlayback::Unknown)
+                .take(MAX_MEDIA_CONTROL_LAYOUTS)
+            {
+                self.media_control_layouts.insert(player.id, MediaControlLayout::from_known(player));
+            }
+        }
+    }
+
+    pub(crate) fn unavailable_media_layout(&self, player: &MediaPlayer) -> Option<&MediaControlLayout> {
+        (player.playback == MediaPlayback::Unknown
+            && self.media_control_view.as_ref().is_none_or(|view| view.strong_count() > 0))
+            .then(|| self.media_control_layouts.get(&player.id))
+            .flatten()
+            .filter(|layout| layout.unavailable)
+    }
+
     fn update_playback_clocks(&mut self, before: &DaemonSnapshot, now: Instant) {
         let clocks = &mut self.playback_clocks;
         let Some(live) = self.state.active_live() else {
             clocks.clear();
             return;
         };
-        let previous = before
-            .active_live()
-            .filter(|prior| prior.session_id == live.session_id);
+        let previous = before.active_live().filter(|prior| {
+            prior.session_id == live.session_id
+                && prior.id == live.id
+                && prior.peer.as_ref().map(|peer| &peer.id)
+                    == live.peer.as_ref().map(|peer| &peer.id)
+                && prior.stats.peer == live.stats.peer
+        });
         match previous {
             Some(prior) if prior.media == live.media => return,
             None => clocks.clear(),
@@ -2819,6 +2942,10 @@ impl App {
         player: &MediaPlayer,
         now: Instant,
     ) -> (Option<u64>, Option<MediaAdvance>) {
+        if player.playback == MediaPlayback::Unknown {
+            return (self.unavailable_media_layout(player)
+                .map_or(player.position_ms, |layout| layout.position_ms), None);
+        }
         if let Some(position) = self.seek_preview_at(player.id, now) {
             return (Some(position), None);
         }
@@ -6044,6 +6171,156 @@ mod tests {
             }),
             ..DaemonSnapshot::default()
         }
+    }
+
+    #[test]
+    fn unavailable_media_layout_keeps_shapes_but_rejects_every_input_until_recovery() {
+        let now = Instant::now();
+        let mut known = seek_snapshot("layout-owner", Some(91));
+        let player = &mut known.live.as_mut().unwrap().media.players[0];
+        player.playback = MediaPlayback::Playing;
+        player.can_pause = true;
+        player.can_next = true;
+        let mut app = App::new();
+        app.apply_snapshot_at(known.clone(), now);
+        app.activate(Field::Media(17, MediaAction::Pause));
+        assert_eq!(app.actions.len(), 1);
+        app.begin_pointer_seek(17, 1, 2);
+        assert!(app.pointer_seek_player().is_some());
+
+        let mut unavailable = known.clone();
+        let player = &mut unavailable.live.as_mut().unwrap().media.players[0];
+        player.playback = MediaPlayback::Unknown;
+        player.can_pause = false;
+        player.can_next = false;
+        player.position_ms = None;
+        player.duration_ms = None;
+        player.seek_token = None;
+        app.apply_snapshot_at(unavailable.clone(), now + Duration::from_millis(500));
+        let player = &app.live.as_ref().unwrap().media.players[0];
+        let layout = app.unavailable_media_layout(player).unwrap();
+        assert!(layout.actions.iter().any(|(_, action)| *action == MediaAction::Pause));
+        assert!(layout.actions.iter().any(|(_, action)| *action == MediaAction::Next));
+        assert!(layout.seekable);
+        assert_eq!(layout.position_ms, Some(20_500));
+        assert_eq!(layout.duration_ms, Some(100_000));
+        assert_eq!(app.media_position_at(player, now + Duration::from_secs(30)).0, Some(20_500));
+        assert!(app.media_position_at(player, now + Duration::from_secs(30)).1.is_none());
+        assert!(!player.can_pause && !player.can_next && player.seek_token.is_none());
+        assert!(app.actions.is_empty());
+        assert!(app.pointer_seek_player().is_none());
+        assert!(!app.fields().iter().any(|field| matches!(field, Field::Media(..) | Field::Seek(_))));
+        assert!(!matches!(app.focus, Field::Media(..) | Field::Seek(_)));
+        app.activate(Field::Media(17, MediaAction::Pause));
+        app.activate(Field::Media(17, MediaAction::Next));
+        app.begin_pointer_seek(17, 1, 2);
+        app.finish_pointer_seek();
+        app.focus = Field::Media(17, MediaAction::Pause); // stale keyboard event
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for _ in 0..app.fields().len() + 1 {
+            app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            assert!(!matches!(app.focus, Field::Media(..) | Field::Seek(_)));
+        }
+        assert!(app.take_actions().is_empty());
+        unavailable.live.as_mut().unwrap().peer_name.push('!');
+        app.apply_snapshot_at(unavailable, now + Duration::from_secs(40));
+        assert_eq!(app.media_control_layouts[&17].position_ms, Some(20_500));
+        app.apply_snapshot_at(known, now + Duration::from_secs(41));
+        assert!(!app.media_control_layouts[&17].unavailable);
+        app.activate(Field::Media(17, MediaAction::Pause));
+        assert_eq!(app.take_actions().len(), 1);
+        assert!(app.fields().contains(&Field::Seek(17)));
+    }
+
+    #[test]
+    fn unavailable_media_freezes_only_the_replacement_owner_clock() {
+        let now = Instant::now();
+        for owner_change in 0..3 {
+            let mut known = seek_snapshot("same-session", Some(91));
+            known.live.as_mut().unwrap().media.players[0].playback = MediaPlayback::Playing;
+            known.live.as_mut().unwrap().media.players[0].can_pause = true;
+            let mut app = App::new();
+            app.apply_snapshot_at(known.clone(), now);
+            let mut replacement = known.clone();
+            match owner_change {
+                0 => replacement.live.as_mut().unwrap().id.push('!'),
+                1 => replacement.live.as_mut().unwrap().peer = Some(Peer {
+                    id: "replacement-peer".into(), name: "Replacement".into(), kind: PeerKind::Unknown,
+                }),
+                _ => replacement.live.as_mut().unwrap().stats.peer = Some("127.0.0.1:49761".parse().unwrap()),
+            }
+            // Same Session and identical media must still establish a new clock owner.
+            app.apply_snapshot_at(replacement.clone(), now + Duration::from_secs(2));
+            let player = &app.live.as_ref().unwrap().media.players[0];
+            assert_eq!(app.media_position_at(player, now + Duration::from_secs(2)).0, Some(20_000));
+            let player = &mut replacement.live.as_mut().unwrap().media.players[0];
+            player.playback = MediaPlayback::Unknown;
+            player.can_pause = false;
+            player.position_ms = None;
+            player.duration_ms = None;
+            player.seek_token = None;
+            app.apply_snapshot_at(replacement, now + Duration::from_millis(2_500));
+            let player = &app.live.as_ref().unwrap().media.players[0];
+            assert_eq!(app.unavailable_media_layout(player).unwrap().position_ms, Some(20_500));
+            assert_eq!(app.media_position_at(player, now + Duration::from_secs(30)).0, Some(20_500));
+            assert!(app.media_position_at(player, now + Duration::from_secs(30)).1.is_none());
+        }
+    }
+
+    #[test]
+    fn unavailable_media_layout_is_bounded_and_never_crosses_absence_or_owner_replacement() {
+        let mut known = seek_snapshot("layout-owner", Some(91));
+        known.live.as_mut().unwrap().media.players[0].can_play = true;
+        let mut unknown = known.clone();
+        unknown.live.as_mut().unwrap().media.players[0].playback = MediaPlayback::Unknown;
+        // Even malformed Unknown input with old capabilities cannot become actionable.
+        let player = &unknown.live.as_ref().unwrap().media.players[0];
+        assert!(media_actions(player).next().is_none());
+        assert!(seek_window(player).is_none());
+        let mut first = App::new();
+        first.apply_snapshot(unknown.clone());
+        assert!(first.media_control_layouts.is_empty());
+        for replacement in 0..6 {
+            let mut app = App::new();
+            app.apply_snapshot(known.clone());
+            let mut next = unknown.clone();
+            match replacement {
+                0 => {
+                    let mut removed = known.clone();
+                    removed.live.as_mut().unwrap().media.players.clear();
+                    app.apply_snapshot(removed);
+                }
+                1 => next.live.as_mut().unwrap().session_id.push('!'),
+                2 => next.live.as_mut().unwrap().id.push('!'),
+                3 => next.live.as_mut().unwrap().stats.peer = Some("127.0.0.1:49761".parse().unwrap()),
+                4 => next.live.as_mut().unwrap().peer = Some(Peer {
+                    id: "another-peer".into(), name: "Replacement".into(), kind: PeerKind::Unknown,
+                }),
+                _ => { app.apply_snapshot(DaemonSnapshot::default()); }
+            }
+            app.apply_snapshot(next);
+            assert!(app.media_control_layouts.is_empty(), "replacement {replacement}");
+        }
+        let mut disposed = App::new();
+        disposed.apply_snapshot(known.clone());
+        let painter = Arc::new(());
+        disposed.bind_media_control_view(&painter);
+        disposed.apply_snapshot(unknown.clone());
+        assert_eq!(disposed.media_control_layouts.len(), 1);
+        drop(painter);
+        // Even an otherwise identical snapshot must retire disposed view state.
+        disposed.apply_snapshot(unknown);
+        assert!(disposed.media_control_layouts.is_empty());
+        let mut many = known;
+        let sample = many.live.as_ref().unwrap().media.players[0].clone();
+        many.live.as_mut().unwrap().media.players = (0..40).map(|id| {
+            let mut player = sample.clone(); player.id = id; player
+        }).collect();
+        let mut app = App::new();
+        app.apply_snapshot(many);
+        assert_eq!(app.media_control_layouts.len(), MAX_MEDIA_CONTROL_LAYOUTS);
+        drop(app);
+        assert!(App::new().media_control_layouts.is_empty());
     }
 
     fn direction_fixture(saved: bool) -> (App, DaemonSnapshot) {

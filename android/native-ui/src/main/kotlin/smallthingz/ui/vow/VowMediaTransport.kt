@@ -107,6 +107,22 @@ class VowMediaTransport(
         setPlayerLabel("")
     }
 
+    fun setControlsAvailable(available: Boolean) {
+        val enabled = available && canUseControls != null
+        if (!enabled) closeOverflow()
+        isEnabled = enabled
+        descendantFocusability = if (enabled) FOCUS_BEFORE_DESCENDANTS else FOCUS_BLOCK_DESCENDANTS
+        actions.forEach { it.setActionAvailable(enabled) }
+        more.setActionAvailable(enabled)
+        val disabled = theme.appearance.buttons.filled.disabledPaint
+        val color = if (enabled) theme.palette.primary
+            else disabled.container.resolve(theme.palette.buttonPalette, disabled.containerOpacity)
+        if (primaryFill.color != color) {
+            primaryFill.color = color
+            invalidate()
+        }
+    }
+
     fun setPlayerLabel(name: String) {
         if (canUseControls == null) return
         if (playerLabel != name) {
@@ -196,7 +212,7 @@ class VowMediaTransport(
         val moveFocus = next.any { it.hasFocus() }
         actions.forEach { it.markOverflowed(it in next) }
         more.visibility = if (next.isEmpty()) GONE else VISIBLE
-        if (moveFocus) post { if (more.isShown) more.requestFocus() }
+        if (moveFocus) post { if (more.isShown && more.isEnabled) more.requestFocus() }
         val old = presentation
         if (old != null) post { if (presentation === old) closeOverflow() }
     }

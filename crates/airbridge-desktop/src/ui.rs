@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use airbridge_core::{
     discovery::{Device as Peer, DeviceKind},
@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::{
         media_actions, seek_window, App, Direction, DisplayedMetrics, Field, Live, MediaAdvance,
-        Notice, OfferDirection, Overlay, Page, Picker, Scroll,
+        MediaControlLayout, Notice, OfferDirection, Overlay, Page, Picker, Scroll,
     },
     service::{ServiceState, ServiceStatus},
     APP_NAME,
@@ -122,6 +122,7 @@ pub struct View {
     refresh_started: Option<Instant>,
     transition: Option<Transition>,
     next_media_frame: Option<Instant>,
+    media_control_owner: Arc<()>,
     theme: Theme,
 }
 
@@ -146,6 +147,7 @@ impl View {
                 ..Transition::default()
             }),
             next_media_frame: None,
+            media_control_owner: Arc::new(()),
             theme: if colorless {
                 theme.without_colors()
             } else {
@@ -212,6 +214,7 @@ impl View {
         now: Instant,
     ) {
         app.sync_service_controls(service);
+        app.bind_media_control_view(&self.media_control_owner);
         let scene = (
             Screen::current(app),
             app.peer_audio_device().map(|peer| peer.id.clone()),
@@ -1723,8 +1726,12 @@ impl Rows {
                 } else if !details.compact {
                     details.blank();
                 }
-                let (position, advancing) = app.media_position_at(player, now);
-                details.media_player(player, position, advancing);
+                if let Some(layout) = app.unavailable_media_layout(player) {
+                    details.unavailable_media_player(player, layout);
+                } else {
+                    let (position, advancing) = app.media_position_at(player, now);
+                    details.media_player(player, position, advancing);
+                }
             }
             if let Some(error) = live.media_error() {
                 details.note(error, self.theme.dim);
@@ -1879,6 +1886,30 @@ impl Rows {
         self.media_controls(player);
     }
 
+    fn unavailable_media_player(&mut self, player: &MediaPlayer, layout: &MediaControlLayout) {
+        self.media_header(&player.name, player.title.as_deref().unwrap_or_default());
+        let start = self.rows.len();
+        match (layout.position_ms, layout.duration_ms) {
+            (_, Some(duration)) => self.media_progress(
+                layout.seekable.then_some(player.id), layout.position_ms, duration, None,
+            ),
+            (Some(position), None) => self.note(&format!("Elapsed {}", media_time(position)), self.theme.dim),
+            _ => (),
+        }
+        self.media_control_actions(player.id, layout.actions.iter().copied());
+        // Preserve the exact existing control geometry, but publish no actionable
+        // hitboxes or animation deadlines. Use the theme's existing disabled treatment.
+        for row in &mut self.rows[start..] {
+            row.targets.clear();
+            row.focus_group = None;
+            row.next_update = None;
+            for span in &mut row.line.spans {
+                span.style = span.style.patch(self.theme.dim)
+                    .remove_modifier(Modifier::BOLD).add_modifier(Modifier::DIM);
+            }
+        }
+    }
+
     fn media_header(&mut self, name: &str, title: &str) {
         if title.is_empty() || self.width < 16 {
             self.note(name, self.theme.strong);
@@ -1973,8 +2004,16 @@ impl Rows {
     }
 
     fn media_controls(&mut self, player: &MediaPlayer) {
+        self.media_control_actions(player.id, media_actions(player));
+    }
+
+    fn media_control_actions(
+        &mut self,
+        player_id: u32,
+        actions: impl Iterator<Item = (&'static str, MediaAction)>,
+    ) {
         let [mut left, mut primary, mut right] = [Vec::new(), Vec::new(), Vec::new()];
-        for (label, action) in media_actions(player) {
+        for (label, action) in actions {
             let group = match action {
                 MediaAction::Previous | MediaAction::Rewind | MediaAction::SeekBackward => {
                     &mut left
@@ -1982,7 +2021,7 @@ impl Rows {
                 MediaAction::Play | MediaAction::Pause => &mut primary,
                 _ => &mut right,
             };
-            group.push((label, Field::Media(player.id, action)));
+            group.push((label, Field::Media(player_id, action)));
         }
         if left.is_empty() && primary.is_empty() && right.is_empty() {
             return;
@@ -3073,6 +3112,64 @@ mod tests {
             "dropped_frames": 0,
         })).unwrap());
         snapshot
+    }
+
+    #[test]
+    fn unknown_media_retains_disabled_control_geometry_without_hits_or_animation() {
+        for width in [27, 88] {
+            let mut player = media_fixture();
+            player.seek_token = Some(91);
+            let known = connected_media_state(vec![player]);
+            let mut app = App::new();
+            app.apply_snapshot(known.clone());
+            let mut view = View::with_motion(false, false);
+            let mut terminal = Terminal::new(TestBackend::new(width, 60)).unwrap();
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            let before = terminal.backend().buffer().clone();
+            let controls: Vec<_> = view.hits.iter().copied().filter(|(_, hit)| {
+                matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))
+            }).collect();
+            assert!(!controls.is_empty());
+            let mut unavailable = known.clone();
+            let player = &mut unavailable.live.as_mut().unwrap().media.players[0];
+            player.playback = MediaPlayback::Unknown;
+            player.can_play = false;
+            player.can_previous = false;
+            player.can_next = false;
+            player.can_seek_backward = false;
+            player.position_ms = None;
+            player.duration_ms = None;
+            player.seek_token = None;
+            app.apply_snapshot(unavailable);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            let after = terminal.backend().buffer();
+            for (rect, _) in controls {
+                assert!(view.hit_at(rect.x, rect.y).is_none());
+                for y in rect.y..rect.bottom() {
+                    for x in rect.x..rect.right() {
+                        assert_eq!(before[(x, y)].symbol(), after[(x, y)].symbol(), "{width} columns at{x},{y}");
+                        assert!(after[(x, y)].modifier.contains(Modifier::DIM));
+                    }
+                }
+            }
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            assert!(view.seek_offset(17, 12).is_none());
+            let live = app.active_live().unwrap();
+            let player = &live.media.players[0];
+            let mut rows = Rows::new(23, Theme::new());
+            rows.unavailable_media_player(player, app.unavailable_media_layout(player).unwrap());
+            assert!(rows.rows.iter().all(|row| row.targets.is_empty() && row.next_update.is_none()));
+            drop(view);
+            assert!(app.unavailable_media_layout(player).is_none());
+            let mut view = View::with_motion(false, false);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            assert!(!buffer_contains(terminal.backend().buffer(), "▶"));
+            assert!(!view.hits.iter().any(|(_, hit)| matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))));
+            app.apply_snapshot(known);
+            terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
+            assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
+            assert!(view.seek_offset(17, 12).is_some());
+        }
     }
 
     #[test]

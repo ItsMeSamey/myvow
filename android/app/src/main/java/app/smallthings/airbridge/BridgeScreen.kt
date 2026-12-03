@@ -1800,7 +1800,7 @@ internal class BridgeScreen(
         val rows = mediaRows.iterator()
         while (rows.hasNext()) {
             val (id, row) = rows.next()
-            if (id !in present || row.owner !== owner) {
+            if (id !in present || row.owner !== owner || row.selectionId != mediaSelectionId) {
                 row.close()
                 mediaPlayerRows.removeView(row.view)
                 rows.remove()
@@ -1808,7 +1808,7 @@ internal class BridgeScreen(
         }
         for (player in players) {
             mediaRows.getOrPut(player.id) {
-                RemoteMediaRow(player.id, owner).also { mediaPlayerRows.addItem(it.view, 0) }
+                RemoteMediaRow(player.id, owner, mediaSelectionId).also { mediaPlayerRows.addItem(it.view, 0) }
             }.bind(player)
         }
         if (players.indices.any { mediaPlayerRows.getChildAt(it) !== mediaRows.getValue(players[it].id).view }) {
@@ -1875,7 +1875,10 @@ internal class BridgeScreen(
         }
     }
 
-    private inner class RemoteMediaRow(private val id: Long?, val owner: RemoteMediaLink?) : AutoCloseable {
+    private inner class RemoteMediaRow(private val id: Long?, val owner: RemoteMediaLink?, val selectionId: String? = null) : AutoCloseable {
+        private val layoutMemory = MediaControlLayoutMemory(owner, selectionId, id)
+        private var controlLayout = MediaControlLayout()
+        private var playbackKnown = false
         private var closed = false
         private val playIcon = iconDrawable(ReverbIcon.Play)
         private val pauseIcon = iconDrawable(ReverbIcon.Pause)
@@ -1918,7 +1921,7 @@ internal class BridgeScreen(
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (fromUser) timeline?.let { showTime(it.toPosition(progress), it.durationMs) }
+                    if (fromUser && canUseControls()) timeline?.let { showTime(it.toPosition(progress), it.durationMs) }
                 }
             })
             onInteractionFinished = { _, _ ->
@@ -1997,7 +2000,9 @@ internal class BridgeScreen(
             filterTouchesWhenObscured = true
         }
 
-        private fun canUseControls() = !closed && id != null && mediaRows[id] === this && canUseMedia(owner) &&
+        private fun canUseControls() = !closed && playbackKnown && id != null && mediaRows[id] === this &&
+            layoutMemory.accepts(lastState.remoteMediaOwner, mediaSelection?.commandId,
+                lastState.remoteMedia.players.firstOrNull { it.id == id }) && canUseMedia(owner) &&
             canUseHomePanel(mediaSection)
 
         private fun mediaAction(icon: Int, label: String, command: RemoteMediaCommand): VowTransportButton {
@@ -2048,7 +2053,33 @@ internal class BridgeScreen(
 
         fun bind(player: RemoteMediaPlayer) {
             val name = player.label.ifBlank { "Media player" }
-            bindPresentation(name, player.title, player::showsControl)
+            val now = SystemClock.elapsedRealtime()
+            controlLayout = layoutMemory.bind(owner, selectionId, player, positionClock.positionAt(now))
+            playbackKnown = player.playbackKnown
+            transport.setControlsAvailable(playbackKnown)
+            if (!playbackKnown) {
+                seek.cancelUserInteraction()
+                clearSeekPreview()
+                timeline = null
+                // Retire the old forecast so a fresh known sample can establish playback again.
+                positionClock.observe(MediaPositionSample(null, null, controlLayout.durationMs,
+                    controlLayout.positionMs, false), now)
+                view.removeCallbacks(timelineFrame)
+            }
+            seek.isEnabled = playbackKnown
+            seek.isFocusable = playbackKnown
+            seek.isFocusableInTouchMode = playbackKnown
+            seek.isClickable = playbackKnown
+            seek.importantForAccessibility = if (playbackKnown) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            if (!playbackKnown) seek.clearFocus()
+            bindPresentation(name, player.title, controlLayout.controls::contains)
+            if (!playbackKnown) {
+                seek.visibility = if (controlLayout.wasSeekable) View.VISIBLE else View.GONE
+                track.visibility = if (!controlLayout.wasSeekable && controlLayout.durationMs != null) View.VISIBLE else View.GONE
+                renderTimeline(now)
+                return
+            }
             val duration = player.displayedDurationMs
             val position = player.displayedPositionMs
             val next = if (position != null && duration != null) {
@@ -2068,7 +2099,6 @@ internal class BridgeScreen(
                 val description = activity.getString(R.string.media_seek_control, name)
                 if (seek.contentDescription != description) seek.contentDescription = description
             }
-            val now = SystemClock.elapsedRealtime()
             val pending = seekPreview
             val seekConfirmed = pending?.confirms(position, now, positionClock.reportedPositionMs) == true
             if (seekConfirmed || pending?.expired(now) == true) clearSeekPreview()
@@ -2085,6 +2115,16 @@ internal class BridgeScreen(
         private fun renderTimeline(now: Long = SystemClock.elapsedRealtime(), cancelPending: Boolean = true) {
             if (closed || id == null) return
             if (cancelPending) view.removeCallbacks(timelineFrame)
+            if (!playbackKnown) {
+                val position = controlLayout.positionMs
+                val duration = controlLayout.durationMs
+                if (controlLayout.wasSeekable && duration != null && position != null) {
+                    seek.max = MediaTimeline.steps(duration)
+                    seek.progress = MediaTimeline.stepAt(position, duration)
+                } else if (duration != null) track.bind(((position ?: 0L).toDouble() / duration).toFloat())
+                showTime(position, duration)
+                return
+            }
             if (seek.isUserInteractionActive) return
             val position = seekPreview?.positionMs ?: positionClock.positionAt(now)
             val duration = positionClock.durationMs
@@ -2159,6 +2199,8 @@ internal class BridgeScreen(
         override fun close() {
             if (closed) return
             closed = true
+            layoutMemory.close()
+            controlLayout = MediaControlLayout()
             transport.close()
             seek.cancelUserInteraction()
             clearSeekPreview()
