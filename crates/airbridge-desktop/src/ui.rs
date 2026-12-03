@@ -3114,13 +3114,21 @@ mod tests {
                 let mut view = View::with_motion(false, false);
                 let mut terminal = Terminal::new(TestBackend::new(width, 48)).unwrap();
                 let service = ServiceStatus::default();
-                let mut render = |app: &mut App, at, phase: &str, attached, stale| {
+                let mut render = |app: &mut App, at, phase: &str, attached, stale, rejected| {
                     terminal
                         .draw(|frame| view.draw_at(frame, app, &service, at))
                         .unwrap();
                     let buffer = terminal.backend().buffer();
                     let targets = [Field::PeerAudio, Field::Disconnect, first_play, second_play];
                     assert_eq!(app.status_is_stale(), stale, "{width} columns, {phase}");
+                    assert_eq!(
+                        app.peer_notices().any(|notice| matches!(&notice.message,
+                            Notice::Error(text) if text == "Rejected")),
+                        rejected,
+                        "{width} columns, {phase}: wrong peer rejection state",
+                    );
+                    assert_eq!(buffer_contains(buffer, "Rejected"), rejected,
+                        "{width} columns, {phase}: wrong rendered rejection state");
                     if stale {
                         assert!(matches!(app.visible_notice(), Some(Notice::Error(text))
                             if text.contains("Showing last known status.")),
@@ -3147,11 +3155,16 @@ mod tests {
                             assert!(matches.next().is_none(), "{width} columns, {phase}: repeated {text}");
                             y as u16
                         };
-                        let [phone, warning, music, radio, tablet] =
-                            ["Phone", "Rejected", "Music", "Radio", "Tablet"].map(row);
-                        assert!(
-                            phone < warning && warning < music && music < radio && radio < tablet
-                        );
+                        let [phone, music, radio, tablet] =
+                            ["Phone", "Music", "Radio", "Tablet"].map(row);
+                        assert!(phone < music && music < radio && radio < tablet);
+                        let controls_end = if rejected {
+                            let warning = row("Rejected");
+                            assert!(phone < warning && warning < music);
+                            warning
+                        } else {
+                            music
+                        };
                         let [audio, disconnect, play_music, play_radio] = targets.map(|field| {
                             let (rect, _) = view
                                 .hits
@@ -3161,8 +3174,8 @@ mod tests {
                             assert!(view.hit_at(rect.x, rect.y) == Some(Hit::Field(field)));
                             rect.y
                         });
-                        assert!((phone..warning).contains(&audio));
-                        assert!((phone..warning).contains(&disconnect));
+                        assert!((phone..controls_end).contains(&audio));
+                        assert!((phone..controls_end).contains(&disconnect));
                         assert!((music + 1..radio).contains(&play_music));
                         assert!((radio + 1..tablet).contains(&play_radio));
                     } else {
@@ -3197,19 +3210,19 @@ mod tests {
                     vec![Update::Action(action, Err(io::Error::other("Rejected")))],
                     now,
                 );
-                render(&mut app, now, "initial rejection", true, false);
+                render(&mut app, now, "initial rejection", true, false, true);
 
                 let first_miss = now + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], first_miss);
                 let grace_elapsed = first_miss + DAEMON_STATUS_GRACE;
                 for at in [grace_elapsed, grace_elapsed + UI_POLL_INTERVAL] {
                     daemon.tick(&mut app, Some(true), false, vec![], at);
-                    render(&mut app, at, "single missed poll", true, false);
+                    render(&mut app, at, "single missed poll", true, false, true);
                 }
 
                 let recovered = grace_elapsed + 2 * UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![connected()], recovered);
-                render(&mut app, recovered, "fresh status", true, false);
+                render(&mut app, recovered, "fresh status", true, false, true);
 
                 let next_miss = recovered + UI_POLL_INTERVAL;
                 daemon.tick(&mut app, Some(true), false, vec![retry()], next_miss);
@@ -3220,12 +3233,13 @@ mod tests {
                 };
                 daemon.tick(&mut app, Some(running), false, updates, at);
                 if manager_stopped {
-                    render(&mut app, at, "confirmed stop", false, false);
+                    render(&mut app, at, "confirmed stop", false, false, false);
                     assert!(app.take_actions().is_empty(), "{width} columns: stop retained commands");
                 } else {
-                    render(&mut app, at, "repeated status timeout", true, true);
+                    render(&mut app, at, "repeated status timeout", true, true, true);
                     assert!(app.take_actions().is_empty(), "{width} columns: timeout replayed a command");
                     app.activate(first_play);
+                    render(&mut app, at, "new stale click", true, true, false);
                     let actions = app.take_actions();
                     assert_eq!(actions.len(), 1, "{width} columns: stale click must dispatch once");
                     assert_eq!(
@@ -3238,7 +3252,7 @@ mod tests {
                         "{width} columns: stale click must dispatch scoped explicit Play"
                     );
                     daemon.tick(&mut app, Some(true), false, vec![connected()], at + UI_POLL_INTERVAL);
-                    render(&mut app, at + UI_POLL_INTERVAL, "status recovered from stale", true, false);
+                    render(&mut app, at + UI_POLL_INTERVAL, "status recovered from stale", true, false, false);
                     assert!(app.take_actions().is_empty(), "{width} columns: recovery replayed a command");
                 }
             }
