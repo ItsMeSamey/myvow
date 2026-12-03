@@ -4069,15 +4069,16 @@ mod tests {
             assert_eq!(u32::from_le_bytes(receipt[24..28].try_into().unwrap()) as u64, time_ns - lower);
             assert_eq!(u32::from_le_bytes(receipt[28..32].try_into().unwrap()) as u64, upper - time_ns);
             sender.record_feedback_timing(1, parsed, now);
-            let peer = sender.peer_presentation_snapshot(|| 1, || now, 2, 0).observation.unwrap();
+            let peer_at = |at| sender.peer_presentation_snapshot(|| 1, || at, 2, 0).observation;
+            let peer = peer_at(now).unwrap();
             assert_eq!((peer.event.id, peer.event.source_time), (time_ns, capture * MS));
             assert_eq!(peer.reading.bounds, bounds);
             let LatencyOrigin::MappedEarliest(earliest) = peer.event.origin else { panic!("missing mapped origin"); };
             assert!(earliest <= lower);
             assert_eq!(peer.reading.expires_at_ns, earliest + MIRRORED_LIFETIME_NS);
             sender.record_feedback_timing(1, parsed, now + 5 * MS);
-            assert_eq!(sender.latest_peer(peer.reading.expires_at_ns - 1), Some(peer.reading));
-            assert_eq!(sender.latest_peer(peer.reading.expires_at_ns), None);
+            assert_eq!(peer_at(peer.reading.expires_at_ns - 1), Some(peer));
+            assert_eq!(peer_at(peer.reading.expires_at_ns), None);
         }
     }
 
@@ -4168,12 +4169,13 @@ mod tests {
             sample[24..28].copy_from_slice(&u32::try_from(t - remote(truth_lower)).unwrap().to_le_bytes());
             sample[28..].copy_from_slice(&u32::try_from(remote(truth_upper) - t).unwrap().to_le_bytes());
             sender.record_feedback_timing(1, Timing::Sample(1, sample), 2_160 * MS);
-            let p = sender.peer_presentation_snapshot(|| 1, || 2_160 * MS, 1, 0).observation.unwrap();
+            let peer_at = |at| sender.peer_presentation_snapshot(|| 1, || at, 1, 0).observation;
+            let p = peer_at(2_160 * MS).unwrap();
             let LatencyOrigin::MappedEarliest(earliest) = p.event.origin else { unreachable!() };
             assert!(earliest <= truth_lower);
             assert!(remote(p.reading.expires_at_ns) <= remote(truth_lower) + MAX_ANCHOR_AGE_NS);
-            assert_eq!(sender.latest_peer(p.reading.expires_at_ns - 1), Some(p.reading));
-            assert!(sender.latest_peer(p.reading.expires_at_ns).is_none());
+            assert_eq!(peer_at(p.reading.expires_at_ns - 1), Some(p));
+            assert!(peer_at(p.reading.expires_at_ns).is_none());
         }
     }
 
