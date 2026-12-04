@@ -13,17 +13,14 @@ Use Gradle 9.7.1, AGP 9.4.0, and JDK 21 or newer. Install Android SDK Platform 3
 From the repository root, prepare the pinned organization UI source and assemble the debug APK.
 
 ```sh
-mkdir -p .dependencies
-git clone https://github.com/SmallThingz/kotlin-ui.git .dependencies/kotlin-ui
-ui_revision=$(awk -F '"' '/^val nativeUiRevision[[:space:]]*=/ { print $2 }' android/settings.gradle.kts)
-git -C .dependencies/kotlin-ui checkout --detach "$ui_revision"
+python3 tools/android-host/prepare-reverb.py
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk --locked
 cd android
 ./gradlew :app:assembleDebug
 ```
 
-Gradle checks the `SmallThingz/kotlin-ui` revision and includes the checkout as project `:native-ui`. VOW’s `smallthingz.ui.vow` source set lives in `android/native-ui/src/main/kotlin` and compiles into that project. The app uses Reverb’s window appearance, toolbar slots, permission cards, and shared controls.
+The setup command uses the official `SmallThingz/kotlin-ui` revision, applies VOW’s checked-in `android/reverb/opaque-dropdown-back.patch`, and creates a separate detached worktree at `.dependencies/kotlin-ui-effective`. It keeps any existing upstream checkout intact. Gradle verifies the patch digest, upstream parent, and effective tree, then includes that worktree as project `:native-ui`. VOW’s `smallthingz.ui.vow` source set lives in `android/native-ui/src/main/kotlin` and compiles into that project. The app uses Reverb’s window appearance, toolbar slots, permission cards, and shared controls.
 
 The native task builds `crates/airbridge-android` for `arm64-v8a` and `x86_64`. It places `libairbridge_android.so` under `app/build/generated/airbridge/jniLibs/<ABI>/`. If those two files are built separately, package them using `./gradlew :app:assembleDebug -x :app:buildRustAndroid`. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
