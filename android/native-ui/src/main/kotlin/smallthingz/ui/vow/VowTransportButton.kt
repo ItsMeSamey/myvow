@@ -5,8 +5,10 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.DrawableWrapper
+import android.os.Bundle
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import smallthingz.ui.common.nativeSurfaceInputAllowed
 import smallthingz.ui.components.NativeButtonColorRole
 import smallthingz.ui.components.NativeButtonRecipe
 import smallthingz.ui.components.NativeMaterialButtonView
@@ -53,11 +55,16 @@ class VowTransportButton(
                 if (isEnabled && !overflowed) onClick?.invoke()
             })
         }
-        isClickable = enabled
-        isFocusable = enabled && !overflowed
-        isFocusableInTouchMode = enabled && !overflowed
-        importantForAccessibility = if ((onClick != null || readOnlyPresentation) && !overflowed) IMPORTANT_FOR_ACCESSIBILITY_YES
-            else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        updateRailInput()
+    }
+
+    internal fun invokeOverflowAction(onAccepted: () -> Unit) {
+        val action = onClick ?: return
+        if (!overflowed || readOnlyPresentation || !isEnabled || !isAttachedToWindow || !isShown ||
+            !nativeSurfaceInputAllowed(this)
+        ) return
+        onAccepted()
+        action()
     }
 
     fun setTransportIcon(icon: Drawable) {
@@ -98,9 +105,16 @@ class VowTransportButton(
         overflowed = value
         cancelTransportInput()
         if (value) clearFocus()
-        isFocusable = !value && isEnabled
-        importantForAccessibility = if (value || (onClick == null && !readOnlyPresentation)) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            else IMPORTANT_FOR_ACCESSIBILITY_YES
+        updateRailInput()
+    }
+
+    private fun updateRailInput() {
+        val acceptsInput = isEnabled && !overflowed
+        isClickable = acceptsInput
+        isFocusable = acceptsInput
+        isFocusableInTouchMode = acceptsInput
+        importantForAccessibility = if ((onClick != null || readOnlyPresentation) && !overflowed)
+            IMPORTANT_FOR_ACCESSIBILITY_YES else IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
     private fun containsFace(x: Float, y: Float): Boolean =
@@ -110,15 +124,20 @@ class VowTransportButton(
     override fun containsPointerLayer(x: Float, y: Float): Boolean = isEnabled && containsFace(x, y)
 
     override fun createAccessibilityNodeInfo(): AccessibilityNodeInfo? = super.createAccessibilityNodeInfo()?.apply {
-        // The shared delegate retains source OnClick semantics on disabled controls. Keep its
-        // label, role, bounds and exploration focus, but expose this retained face as read-only.
-        if (!this@VowTransportButton.isEnabled) {
+        // Keep the shared delegate's descriptive semantics while removing unavailable or omitted actions.
+        if (overflowed || !this@VowTransportButton.isEnabled) {
             isClickable = false
             isLongClickable = false
             removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
             removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK)
         }
     }
+
+    override fun performClick(): Boolean = !overflowed && super.performClick()
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean =
+        if (overflowed && (action == AccessibilityNodeInfo.ACTION_CLICK || action == AccessibilityNodeInfo.ACTION_LONG_CLICK))
+            false else super.performAccessibilityAction(action, arguments)
 
     fun cancelTransportInput() = cancelInput()
 

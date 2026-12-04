@@ -464,8 +464,7 @@ class VowMediaTransport(
                     if (presentation === this && sheet.canAcceptSensitiveAction && action in omitted &&
                         action.isShown && label == action.contentDescription && canUseControls?.invoke() == true
                     ) {
-                        sheet.requestAnimatedDismiss()
-                        action.performClick()
+                        action.invokeOverflowAction(sheet::requestAnimatedDismiss)
                     }
                 }
             }
