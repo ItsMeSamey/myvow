@@ -231,7 +231,7 @@ class ReverbReleaseFixture {
             it.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_YES && label in nodeLabels(it)
         }
 
-        val child = open()
+        val child = open() as ViewGroup
         frames(32)
         assertTrue("Automatic starts as the selected option", option(child, automatic).isSelected)
         press(decor, KeyEvent.KEYCODE_DPAD_DOWN)
@@ -240,17 +240,65 @@ class ReverbReleaseFixture {
         val browsedBounds = screenBounds(browsed)
         assertEquals("Browsing moves 32 kb/s into the original choice slot", screenBounds(choice).top, browsedBounds.top)
         assertFalse(browsed.isSelected)
+        val scrim = child.getChildAt(0)
+        val wheel = child.getChildAt(1)
+        fun wheelExtents(): Pair<Float, Float> = ReflectionHelpers.callInstanceMethod(wheel, "extents")
+
+        val fullExtents = wheelExtents()
+        val slotTop = (browsedBounds.top - screenBounds(wheel).top).toFloat()
+        val slotBottom = slotTop + browsed.height
+        assertTrue("The chooser extends beyond the original slot", fullExtents.first < slotTop && fullExtents.second > slotBottom)
+        val scrimAlpha = scrim.alpha
+        assertTrue("The chooser paints its own scrim", scrimAlpha > 0f)
         val childPresentation = presentation(child)
-        assertEquals(1f, childPresentation.alpha, 0f)
+        val wheelPresentation = presentation(wheel)
+        assertEquals("The chooser starts opaque", 1f, childPresentation.alpha, 0f)
+        assertEquals("The wheel starts opaque", 1f, wheelPresentation.alpha, 0f)
+        assertEquals("The browsed option starts opaque", 1f, browsed.alpha, 0f)
         assertNoSettingsWrite()
         assertParentUnchanged()
+
+        // Sample the retained row's title and value inside its clip, away from corners and overflow cues.
+        val labelCrop = Rect(
+            browsedBounds.left + browsed.width / 32,
+            browsedBounds.top + browsed.height / 4,
+            browsedBounds.left + browsed.width * 3 / 5,
+            browsedBounds.bottom - browsed.height / 8,
+        )
+        val decorBounds = screenBounds(decor)
+        labelCrop.offset(-decorBounds.left, -decorBounds.top)
+        fun labelPixels(): IntArray {
+            val bitmap = Bitmap.createBitmap(labelCrop.width(), labelCrop.height(), Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                canvas.translate(-labelCrop.left.toFloat(), -labelCrop.top.toFloat())
+                decor.draw(canvas)
+                return IntArray(bitmap.width * bitmap.height).also {
+                    bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        val fullLabelPixels = labelPixels()
+        assertTrue("The label crop contains painted text", fullLabelPixels.toSet().size > 10)
+        assertTrue("The label crop is opaque", fullLabelPixels.all { Color.alpha(it) == 255 })
+        capture(decor, "settings-predictive-open")
 
         fun progressBack() {
             dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 100f, 0f, BackEventCompat.EDGE_LEFT))
             dispatcher.dispatchOnBackProgressed(BackEventCompat(12f, 100f, .5f, BackEventCompat.EDGE_LEFT))
             frames(2)
-            assertEquals("Only the chooser reveals the underlying sheet",
-                childPresentation.copy(alpha = .5f), presentation(child))
+            val (top, bottom) = wheelExtents()
+            assertEquals("The top clip moves toward the trigger", (fullExtents.first + slotTop) / 2f, top, .01f)
+            assertEquals("The bottom clip moves toward the trigger", (fullExtents.second + slotBottom) / 2f, bottom, .01f)
+            assertEquals("Only the scrim fades", scrimAlpha / 2f, scrim.alpha, .001f)
+            assertEquals(childPresentation, presentation(child))
+            assertEquals(wheelPresentation, presentation(wheel))
+            assertEquals("The browsed option remains opaque", 1f, browsed.alpha, 0f)
+            assertEquals("The browsed option remains in its slot", browsedBounds, screenBounds(browsed))
+            assertArrayEquals("The painted label has no blend with the obscured trigger",
+                fullLabelPixels, labelPixels())
             assertTrue(decor.getTag(previewTag) is NativeBackPreview)
             assertTrue(child.isAttachedToWindow && group.isExpanded && child.hasFocus())
             assertNoSettingsWrite()
@@ -263,6 +311,9 @@ class ReverbReleaseFixture {
         frames(2)
         assertNull(decor.getTag(previewTag))
         assertEquals(childPresentation, presentation(child))
+        assertEquals(fullExtents, wheelExtents())
+        assertEquals(scrimAlpha, scrim.alpha, 0f)
+        assertArrayEquals(fullLabelPixels, labelPixels())
         assertSame(child, field<View?>(screen, "sourceOverlay"))
         assertTrue(child.isAttachedToWindow && group.isExpanded && child.hasFocus())
         assertSame(browsed, option(child, quality32))
@@ -273,7 +324,17 @@ class ReverbReleaseFixture {
         assertParentUnchanged()
 
         progressBack()
+        val commitExtents = wheelExtents()
         dispatcher.onBackPressed()
+        assertEquals("Commit starts from the sought clip", commitExtents, wheelExtents())
+        assertEquals(scrimAlpha / 2f, scrim.alpha, .001f)
+        frames(1)
+        if (child.isAttachedToWindow) {
+            val (top, bottom) = wheelExtents()
+            assertTrue("The next frame continues collapsing from the sought clip",
+                bottom - top <= commitExtents.second - commitExtents.first + .01f)
+            assertTrue(scrim.alpha <= scrimAlpha / 2f + .001f)
+        }
         advanceUntil("Committed Back closes only the chooser") {
             !group.isExpanded && !child.isAttachedToWindow && field<View?>(screen, "sourceOverlay") == null
         }
@@ -283,9 +344,44 @@ class ReverbReleaseFixture {
         assertEquals(originalLabels, textLabels(choice))
         assertNoSettingsWrite()
         assertParentUnchanged()
+        val triggerPixels = labelPixels()
+        assertTrue("The underlying Automatic label has different painted pixels in the same crop",
+            triggerPixels.indices.count { triggerPixels[it] != fullLabelPixels[it] } > 10)
         capture(decor, "settings-predictive-dismissed")
 
-        val deliberate = open()
+        val deliberate = open() as ViewGroup
+        frames(32)
+        val deliberateWheel = deliberate.getChildAt(1)
+        val session = field<Any>(deliberateWheel, "this\$0")
+        fun position(): Float = field(session, "position")
+        val anchor = screenBounds(choice)
+        val downTime = SystemClock.uptimeMillis()
+        val x = (anchor.left - decorBounds.left + anchor.width() / 3).toFloat()
+        val y = anchor.exactCenterY() - decorBounds.top
+        val dragY = y - anchor.height() * .72f
+        fun dragEvent(action: Int, eventY: Float) {
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, eventY, 0)
+            try { assertTrue(decor.dispatchTouchEvent(event)) } finally { event.recycle() }
+        }
+        dragEvent(MotionEvent.ACTION_DOWN, y)
+        dragEvent(MotionEvent.ACTION_MOVE, dragY)
+        assertTrue(field<Boolean>(deliberateWheel, "dragging"))
+        val interruptedPosition = position()
+        assertTrue("The drag puts 32 kb/s nearest the slot before it is centered",
+            interruptedPosition > .5f && interruptedPosition < 1f)
+        dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 100f, 0f, BackEventCompat.EDGE_LEFT))
+        dragEvent(MotionEvent.ACTION_CANCEL, dragY)
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(12f, 100f, .5f, BackEventCompat.EDGE_LEFT))
+        frames(2)
+        assertEquals("The wheel position holds during Back", interruptedPosition, position(), 0f)
+        dispatcher.dispatchOnBackCancelled()
+        assertEquals("Cancellation restores the interrupted position before settlement", interruptedPosition, position(), 0f)
+        advanceUntil("The interrupted wheel finishes at the same browsed 32 kb/s slot") { position() == 1f }
+        assertSame(deliberate, field<View?>(screen, "sourceOverlay"))
+        assertTrue(deliberate.hasFocus() && group.isExpanded)
+        assertNoSettingsWrite()
+        assertParentUnchanged()
+
         actions.onCodec = { id, next ->
             assertEquals(peer.id, id)
             assertFalse(group.isExpanded)
@@ -293,8 +389,6 @@ class ReverbReleaseFixture {
             assertFalse(deliberate.isAttachedToWindow)
             assertEquals(32, next.selectedOptions.bitrateKbps)
         }
-        press(decor, KeyEvent.KEYCODE_DPAD_DOWN)
-        frames(32)
         press(decor, KeyEvent.KEYCODE_ENTER)
         advanceUntil("A deliberate selection commits once after dismissal") { actions.codecCommits.size == 1 }
         frames(32)
@@ -306,8 +400,11 @@ class ReverbReleaseFixture {
         assertParentUnchanged()
         File(resultPath, "settings-predictive-assertions.txt").writeText(
             "Settings entered from top=$entryTop px to top=${surface.top} px and kept its opaque fill and layer transforms. " +
-                "Half-progress Back faded the chooser to 50%. Cancel restored its paint, focus and browsed row. " +
+                "Half-progress Back halved the wheel's clip extensions and scrim opacity. " +
+                "The painted bitrate label matched its open pixels over the different underlying Automatic label. " +
+                "Cancel restored the clip, scrim, focus and browsed row. Commit continued from the sought clip. " +
                 "Committed Back closed the chooser, restored bitrate-row focus and kept Automatic with zero writes. " +
+                "Cancelling Back during a partial drag settled the browsed row without writing. " +
                 "Confirming 32 kb/s then wrote it once after the chooser detached.\n")
     }
 
