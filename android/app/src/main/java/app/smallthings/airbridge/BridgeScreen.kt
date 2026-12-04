@@ -232,8 +232,11 @@ internal class BridgeScreen(
                 MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED -> null
                 duplex && standardWidth -> (availableWidth - preferredGap) / 2 to preferredGap
                 duplex -> null
-                else -> compactColumns(availableWidth, preferredGap, if (standardWidth) preferredGap else dp(4))
+                else -> singleRouteColumns(availableWidth, preferredGap, compact = !standardWidth)
             }
+            val showCompactCaption = !standardWidth && columns != null
+            receiveLatency.setCompact(showCompactCaption)
+            sendLatency.setCompact(showCompactCaption)
             val params = metricReadingGap.layoutParams as LayoutParams
             orientation = if (columns == null) VERTICAL else HORIZONTAL
             params.width = columns?.second ?: 0
@@ -244,26 +247,19 @@ internal class BridgeScreen(
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
 
-        private fun compactColumns(availableWidth: Int, preferredGap: Int, minimumGap: Int): Pair<Int, Int>? {
+        private fun singleRouteColumns(availableWidth: Int, preferredGap: Int, compact: Boolean): Pair<Int, Int>? {
             val latency = if (receiveLatency.view.visibility == View.GONE) sendLatency else receiveLatency
             val leftMinimum = latency.columnWidth()
             val rightMinimum = errorRate.columnWidth()
             val gap = minOf(preferredGap, availableWidth - leftMinimum - rightMinimum)
+            val minimumGap = if (compact) dp(4) else preferredGap
             if (gap < minimumGap) return null
             val contentWidth = availableWidth - gap
             val leftMaximum = contentWidth - rightMinimum
             val left = (contentWidth / 2).coerceIn(leftMinimum, leftMaximum)
-            val columnHeight = maxOf(measureReading(latencyReadings, left),
-                measureReading(errorRate.view, contentWidth - left))
-            val stackedHeight = measureReading(latencyReadings, availableWidth) +
-                measureReading(errorRate.view, availableWidth) + dp(8)
+            val columnHeight = maxOf(latency.heightAt(left, compact), errorRate.heightAt(contentWidth - left))
+            val stackedHeight = latency.heightAt(availableWidth) + errorRate.heightAt(availableWidth) + dp(8)
             return (left to gap).takeIf { columnHeight < stackedHeight }
-        }
-
-        private fun measureReading(reading: View, width: Int): Int {
-            reading.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            return reading.measuredHeight
         }
     }.apply {
         addView(latencyReadings, LinearLayout.LayoutParams(MATCH, WRAP))
@@ -1793,19 +1789,33 @@ internal class BridgeScreen(
         private val pausedText = activity.getString(R.string.connection_measurement_unavailable)
         private val markerWidth = dp(18)
         private val markerMargin = dp(6)
+        private val markerHeight = dp(12)
+        private var historical = false
+        private var compact = false
         private val value = text(unavailableText, TextRole.TITLE_MEDIUM)
         private val numericReserve = maximumReading?.let { text(it, TextRole.TITLE_MEDIUM) }
         private val heading = text(activity.getString(title), TextRole.BODY_SMALL, colors.muted)
         private val historicalHeading = lastMeasuredTitle?.let {
             text(activity.getString(it), TextRole.BODY_SMALL, colors.muted).apply { visibility = View.INVISIBLE }
         }
+        private val historicalCaption = lastMeasuredTitle?.let {
+            text(activity.getString(R.string.connection_latency_last_measured), TextRole.BODY_SMALL, colors.muted)
+                .apply { visibility = View.GONE }
+        }
+        private val statusReserves = if (numericReserve == null) emptyList() else {
+            listOf(unavailableText, pausedText).map { status ->
+                text(status, TextRole.TITLE_MEDIUM).apply {
+                    visibility = View.INVISIBLE
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            }
+        }
         private val label = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(metricGraph.legendMarker(series), LinearLayout.LayoutParams(markerWidth, dp(12)).apply {
+            addView(metricGraph.legendMarker(series), LinearLayout.LayoutParams(markerWidth, markerHeight).apply {
                 marginEnd = markerMargin
             })
-            // Both possible headings reserve their wrapped height. Changing freshness never
-            // moves the graph or the controls below it, even at a large text size.
+            // Full-width and wide columns reserve both headings. Compact columns reserve the caption below the value.
             val headings = historicalHeading?.let { last ->
                 FrameLayout(activity).apply {
                     addView(heading, FrameLayout.LayoutParams(MATCH, WRAP))
@@ -1817,17 +1827,23 @@ internal class BridgeScreen(
         val view = column().apply {
             isScreenReaderFocusable = true
             addItem(label, 0)
-            val reading = if (numericReserve == null) value else FrameLayout(activity).apply {
+            val reading = if (statusReserves.isEmpty()) value else FrameLayout(activity).apply {
                 addView(value, FrameLayout.LayoutParams(MATCH, WRAP))
                 // Error expires independently of Latency. Reserve the wrapped status in either layout.
-                for (status in listOf(unavailableText, pausedText)) {
-                    addView(text(status, TextRole.TITLE_MEDIUM).apply {
-                        visibility = View.INVISIBLE
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    }, FrameLayout.LayoutParams(MATCH, WRAP))
-                }
+                for (status in statusReserves) addView(status, FrameLayout.LayoutParams(MATCH, WRAP))
             }
             addItem(reading, 0)
+            historicalCaption?.let { addItem(it, 0) }
+        }
+
+        fun heightAt(width: Int, compact: Boolean = false): Int {
+            val titleWidth = (width - markerWidth - markerMargin).coerceAtLeast(0)
+            val titleHeight = maxOf(markerHeight, heading.intrinsicTextHeight(titleWidth),
+                if (compact) 0 else historicalHeading?.intrinsicTextHeight(titleWidth) ?: 0)
+            val readingHeight = maxOf(value.intrinsicTextHeight(width),
+                statusReserves.maxOfOrNull { it.intrinsicTextHeight(width) } ?: 0)
+            val captionHeight = if (compact) historicalCaption?.intrinsicTextHeight(width) ?: 0 else 0
+            return titleHeight + readingHeight + captionHeight
         }
 
         fun columnWidth(): Int {
@@ -1840,10 +1856,32 @@ internal class BridgeScreen(
             return maxOf(markerWidth + markerMargin + heading.maxIntrinsicTextWidth(), readingWidth)
         }
 
+        fun setCompact(enabled: Boolean) {
+            if (compact == enabled) return
+            compact = enabled
+            updateHeading()
+        }
+
+        private fun updateHeading() {
+            heading.visibility = if (historical && !compact) View.INVISIBLE else View.VISIBLE
+            historicalHeading?.visibility = when {
+                compact -> View.GONE
+                historical -> View.VISIBLE
+                else -> View.INVISIBLE
+            }
+            historicalCaption?.visibility = when {
+                !compact -> View.GONE
+                historical -> View.VISIBLE
+                else -> View.INVISIBLE
+            }
+        }
+
         fun bindLatency(legend: LatencyLegend?) {
-            val historical = legend?.historical == true && !metricHistory.paused
-            heading.visibility = if (historical) View.INVISIBLE else View.VISIBLE
-            historicalHeading?.visibility = if (historical) View.VISIBLE else View.INVISIBLE
+            val showHistory = legend?.historical == true && !metricHistory.paused
+            if (historical != showHistory) {
+                historical = showHistory
+                updateHeading()
+            }
             bind(legend?.reading?.let(::formatAudioLatency), metricHistory.paused)
         }
 

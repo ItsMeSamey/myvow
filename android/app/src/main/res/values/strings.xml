@@ -93,6 +93,7 @@
     <string name="connection_latency_range">%1$d–%2$d\u00a0ms</string>
     <string name="connection_last_latency">Last measured latency</string>
     <string name="connection_last_send_latency">Last measured send latency</string>
+    <string name="connection_latency_last_measured">Last measured</string>
     <string name="connection_error_rate">Error</string>
     <string name="connection_error_rate_value">%1$.1f%%</string>
     <string name="connection_no_recent_audio">No recent audio</string>
