@@ -1203,7 +1203,7 @@ impl MediaState {
             ));
         }
         data.expire_commands(now);
-        let snapshot = data.projected_media(now);
+        let snapshot = data.projected_media_for_control(now);
         let Some(player) = snapshot
             .players
             .iter()
@@ -1690,6 +1690,18 @@ impl MediaData {
 
 impl MediaData {
     fn projected_media(&self, now: Instant) -> MediaSnapshot {
+        let mut snapshot = self.projected_media_for_control(now);
+        for (player, raw) in snapshot.players.iter_mut().zip(&self.remote.players) {
+            // An optimistic command does not make the provider observable again.
+            if raw.playback == MediaPlayback::Unknown {
+                player.playback = MediaPlayback::Unknown;
+            }
+        }
+        snapshot
+    }
+
+    fn projected_media_for_control(&self, now: Instant) -> MediaSnapshot {
+        // Preserve pending toggle intent independently of displayed provider state.
         let mut snapshot = self.remote.clone();
         for confirmation in &self.acknowledged {
             if confirmation.active(now) {
