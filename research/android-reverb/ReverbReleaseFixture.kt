@@ -45,10 +45,13 @@ import smallthingz.ui.components.NativeBackPreview
 import smallthingz.ui.components.NativeDropdown
 import smallthingz.ui.components.NativeMaterialButtonView
 import smallthingz.ui.reverb.ReverbEnvironment
+import smallthingz.ui.reverb.ReverbSheetButton
 import smallthingz.ui.scroll.NativeVerticalViewport
 import smallthingz.ui.text.view.ParagraphView
 import smallthingz.ui.vow.VowMediaProgress
 import smallthingz.ui.vow.VowMediaSeekBar
+import smallthingz.ui.vow.VowMediaTransport
+import smallthingz.ui.vow.VowTransportButton
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "en-rUS-w393dp-h850dp-mdpi", application = Application::class,
@@ -518,16 +521,124 @@ class ReverbReleaseFixture {
         return (maxOf(bg, fg) + 0.05) / (minOf(bg, fg) + 0.05)
     }
 
+    @Test
+    @Config(qualifiers = "en-rUS-w320dp-h850dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    fun recoveredOverflowDispatchesSupportedActionOnce() = withScreen(320, 850) { screen, _, actions ->
+        val root = screen.root
+        val owner = remoteFixtureOwner()
+        val plan = SessionPlan(null, true, peer.name)
+        val player = RemoteMediaPlayer(
+            id = 7L, label = "Studio Music", title = "Blue Session", playing = true,
+            canPlay = true, canPause = true, canNext = true, canPrevious = true,
+            canSeekBackward = true, canSeekForward = true, canRewind = true, canFastForward = false,
+            positionMs = 4_000L, durationMs = 30_000L, seekToken = 601L,
+        )
+        val nextLabel = "Next track on ${player.label}"
+        val fastForwardLabel = "Fast forward ${player.label}"
+        val known = BridgeSnapshot(
+            phase = Phase.CONNECTED, listener = ListenerPhase.LISTENING, plan = plan,
+            remoteMediaOwner = owner, remoteMedia = RemoteMediaState(true, listOf(player)),
+        )
+        val previousOwner = BridgeRuntime.mediaLink
+        val previousSelection = BridgeRuntime.desiredLink
+        try {
+            BridgeRuntime.desiredLink = DesiredLink(peer, plan, true, true)
+            BridgeRuntime.mediaLink = owner
+            screen.bindDiscovery(DiscoveryUi(knownDevices = listOf(peer), selectedDevice = peer))
+            screen.render(known, false)
+            frames(32)
+            resize(root, 320, 850)
+            val rail = descendants(root).filterIsInstance<VowMediaTransport>().single { it.isShown }
+            val buttons = descendants(rail).filterIsInstance<VowTransportButton>()
+            val more = buttons.single { it.contentDescription == "More controls for ${player.label}" }
+            val next = buttons.single { it.contentDescription == nextLabel }
+            val fastForward = buttons.single { it.contentDescription == fastForwardLabel }
+            revealHomeControl(more)
+            assertTrue(more.isEnabled && next.isEnabled)
+            assertEquals(0, next.width)
+            assertEquals(0, next.height)
+            assertFalse(next.isFocusable)
+            assertFalse(next.containsPointerLayer(0f, 0f))
+            assertEquals(View.GONE, fastForward.visibility)
+
+            fun openMore(): Pair<NativeActionSheet, View> {
+                focus(root)
+                touch(root, more)
+                val overflow = checkNotNull(field<Any?>(rail, "presentation"))
+                val sheet = field<NativeActionSheet>(overflow, "sheet")
+                val decor = checkNotNull(sheet.window).decorView
+                resize(decor, 320, 850)
+                focus(decor)
+                sheet.onWindowFocusChanged(true)
+                decor.viewTreeObserver.dispatchOnPreDraw()
+                advanceUntil("The More controls sheet accepts actions") { sheet.canAcceptSensitiveAction }
+                assertFalse("Unsupported Fast forward is absent from More", fastForwardLabel in textLabels(decor))
+                val row = descendants(decor).filterIsInstance<ReverbSheetButton>().single {
+                    nextLabel in textLabels(it)
+                }.accessibilitySemanticView
+                assertTrue("Next is reachable in More", fullyVisible(row))
+                return sheet to row
+            }
+
+            val (oldSheet, oldRow) = openMore()
+            screen.render(known.copy(remoteMedia = RemoteMediaState(true, listOf(player.copy(playbackKnown = false)))), false)
+            advanceUntil("Unavailable playback disables More and closes its former sheet") {
+                !more.isEnabled && !next.isEnabled && !oldSheet.isShowing && !oldRow.isAttachedToWindow
+            }
+            oldRow.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+            assertTrue("An unavailable or retired action sends nothing", actions.mediaCommands.isEmpty())
+
+            screen.render(known, false)
+            advanceUntil("The retained More button becomes available") { more.isEnabled && next.isEnabled }
+            assertSame(more, action(root, "More controls for ${player.label}"))
+            assertEquals(0, next.width)
+            assertFalse(next.isFocusable)
+            assertFalse(next.containsPointerLayer(0f, 0f))
+            val (sheet, row) = openMore()
+            assertNotSame(oldSheet, sheet)
+            assertNotSame(oldRow, row)
+            touch(checkNotNull(sheet.window).decorView, row) {
+                assertFalse("The touch closes the sheet's action admission", sheet.canAcceptSensitiveAction)
+                row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+            }
+            advanceUntil("The accepted action closes the replacement More sheet") {
+                !sheet.isShowing && !row.isAttachedToWindow && field<Any?>(rail, "presentation") == null
+            }
+            val expected = listOf(player.id to RemoteMediaCommand.NEXT)
+            assertEquals("The recovered overflow row dispatches the supported command once", expected, actions.mediaCommands)
+            assertFalse(next.isClickable)
+            assertFalse(next.performClick())
+            assertFalse(next.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
+            row.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+            frames(32)
+            assertEquals(expected, actions.mediaCommands)
+            File(resultPath, "media-overflow-assertions.txt").writeText(
+                "At 320 dp, the retained More button was disabled while playback was unavailable. " +
+                    "The old sheet closed and its former row sent nothing. " +
+                    "The restored Reverb sheet's Next row sent exactly one command and closed. " +
+                    "Fast forward was absent and the omitted rail face rejected activation.\n",
+            )
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            BridgeRuntime.desiredLink = previousSelection
+        }
+    }
+
+    private fun remoteFixtureOwner(): RemoteMediaLink {
+        val unsafeType = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        // The view compares this owner by identity. No media worker is started.
+        return unsafeType.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, RemoteMediaLink::class.java) as RemoteMediaLink
+    }
+
     private fun connectedMedia(screen: BridgeScreen, actions: FixtureActions, width: Int, name: String) {
         val root = screen.root
         val plan = SessionPlan(null, true, peer.name)
         val routes = LatencyRoutes()
         val selected = DesiredLink(peer, plan, true, true)
-        val unsafeType = Class.forName("sun.misc.Unsafe")
-        val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        // The view compares this owner by identity. No media worker is started.
-        val owner = unsafeType.getMethod("allocateInstance", Class::class.java)
-            .invoke(unsafe, RemoteMediaLink::class.java) as RemoteMediaLink
+        val owner = remoteFixtureOwner()
         val music = RemoteMediaPlayer(7L, "Studio Music", "Blue Session", true,
             true, true, true, true, true, true, false, false, 4_000L, 30_000L, 601L, "Studio Artist")
         val radio = RemoteMediaPlayer(8L, "Radio", "Local News", false,
