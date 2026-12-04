@@ -354,6 +354,18 @@ impl ArtworkPublication {
             return ArtworkUpdate::Keep;
         };
         if source != &self.source {
+            let same_file = matches!(
+                (&self.source, source),
+                (
+                    LocalArtworkKey::File { path: previous, .. },
+                    LocalArtworkKey::File { path: current, .. },
+                ) if previous == current
+            );
+            if same_file && matches!(item, ArtworkItem::Identified(serial) if serial != 0) {
+                // Revalidate a rewritten cache file for the same item without
+                // withdrawing its last confirmed cover while decoding or retrying.
+                return ArtworkUpdate::Acquire;
+            }
             return ArtworkUpdate::Replace;
         }
         if self.retry_after.is_some_and(|retry| now >= retry) {
