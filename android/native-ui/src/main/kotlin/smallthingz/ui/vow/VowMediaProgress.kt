@@ -3,6 +3,7 @@ package smallthingz.ui.vow
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.view.View
 import smallthingz.ui.components.NativeColorScheme
@@ -59,13 +60,20 @@ private class MediaProgressTrack(private val colors: NativeColorScheme, private 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bounds = RectF()
     private val lip = RectF()
+    private val capsule = Path()
+    private val fillPath = Path()
+    private var radius = 0f
     private val stroke = ceil((colors.surfacePreset?.borderWidthDp
         ?: NativeDefaultColorScheme.THIN_OUTLINE_WIDTH_DP) * density)
 
     fun draw(canvas: Canvas, left: Float, top: Float, right: Float, bottom: Float, fraction: Float, rtl: Boolean) {
-        bounds.set(left, top, right, bottom)
+        if (bounds.left != left || bounds.top != top || bounds.right != right || bounds.bottom != bottom) {
+            bounds.set(left, top, right, bottom)
+            radius = minOf(bounds.width(), bounds.height()) / 2f
+            capsule.rewind()
+            if (!bounds.isEmpty) capsule.addRoundRect(bounds, radius, radius, Path.Direction.CW)
+        }
         if (bounds.isEmpty) return
-        val radius = minOf(bounds.width(), bounds.height()) / 2f
         val progress = fraction.coerceIn(0f, 1f)
         paint.style = Paint.Style.FILL
         if (progress < 1f) {
@@ -89,11 +97,19 @@ private class MediaProgressTrack(private val colors: NativeColorScheme, private 
         val filledWidth = (bounds.width() * progress).coerceAtLeast(density).coerceAtMost(bounds.width())
         val save = canvas.save()
         try {
-            if (rtl) canvas.clipRect(right - filledWidth, top, right, bottom)
-            else canvas.clipRect(left, top, left + filledWidth, bottom)
+            canvas.clipRect(bounds)
             paint.style = Paint.Style.FILL
             paint.color = colors.primary
-            canvas.drawRoundRect(bounds, radius, radius, paint)
+            if (filledWidth == bounds.width()) {
+                canvas.drawRoundRect(bounds, radius, radius, paint)
+            } else {
+                // Draw the intersection so the moving edge receives the paint's antialiasing.
+                val fillLeft = if (rtl) right - filledWidth else left
+                val fillRight = if (rtl) right else left + filledWidth
+                fillPath.rewind()
+                fillPath.addRect(fillLeft, top, fillRight, bottom, Path.Direction.CW)
+                if (fillPath.op(capsule, Path.Op.INTERSECT)) canvas.drawPath(fillPath, paint)
+            }
         } finally {
             canvas.restoreToCount(save)
         }

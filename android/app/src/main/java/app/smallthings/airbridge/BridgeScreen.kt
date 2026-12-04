@@ -215,7 +215,8 @@ internal class BridgeScreen(
         R.string.connection_measurement_unavailable, ConnectionMetricGraph.Series.SEND_LATENCY,
         R.string.connection_last_send_latency)
     private val errorRate = Metric(R.string.connection_error_rate,
-        R.string.connection_no_recent_audio, ConnectionMetricGraph.Series.ERROR_RATE)
+        R.string.connection_no_recent_audio, ConnectionMetricGraph.Series.ERROR_RATE,
+        maximumReading = activity.getString(R.string.connection_error_rate_value, 100f))
     private val latencyReadings = column().apply {
         addItem(receiveLatency.view, 0)
         addItem(sendLatency.view, 0)
@@ -224,25 +225,48 @@ internal class BridgeScreen(
     private val metricReadings = object : LinearLayout(activity) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val availableWidth = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-            val stack = availableWidth < dp(256 * resources.configuration.fontScale)
-            val direction = if (stack) VERTICAL else HORIZONTAL
-            if (orientation != direction) {
-                orientation = direction
-                for (reading in arrayOf(latencyReadings, errorRate.view)) {
-                    val params = reading.layoutParams as LayoutParams
-                    params.width = if (stack) MATCH else 0
-                    params.weight = if (stack) 0f else 1f
-                }
-                val gap = metricReadingGap.layoutParams as LayoutParams
-                gap.width = if (stack) 0 else dp(14)
-                gap.height = if (stack) dp(8) else 0
+            val duplex = receiveLatency.view.visibility != View.GONE && sendLatency.view.visibility != View.GONE
+            val standardWidth = availableWidth >= dp(256 * resources.configuration.fontScale)
+            val columnGap = dp(if (standardWidth) 14 else 8)
+            val columns = when {
+                MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED -> null
+                duplex && standardWidth -> (availableWidth - columnGap) / 2
+                duplex -> null
+                else -> compactLatencyWidth(availableWidth, columnGap)
             }
+            val params = metricReadingGap.layoutParams as LayoutParams
+            orientation = if (columns == null) VERTICAL else HORIZONTAL
+            params.width = if (columns == null) 0 else columnGap
+            params.height = if (columns == null) dp(8) else 0
+            (latencyReadings.layoutParams as LayoutParams).width = columns ?: MATCH
+            (errorRate.view.layoutParams as LayoutParams).width =
+                if (columns == null) MATCH else availableWidth - columnGap - columns
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
+
+        private fun compactLatencyWidth(availableWidth: Int, gap: Int): Int? {
+            val latency = if (receiveLatency.view.visibility == View.GONE) sendLatency else receiveLatency
+            val leftMinimum = latency.columnWidth()
+            val contentWidth = availableWidth - gap
+            val leftMaximum = contentWidth - errorRate.columnWidth()
+            if (leftMinimum > leftMaximum) return null
+            val left = (contentWidth / 2).coerceIn(leftMinimum, leftMaximum)
+            val columnHeight = maxOf(measureReading(latencyReadings, left),
+                measureReading(errorRate.view, contentWidth - left))
+            val stackedHeight = measureReading(latencyReadings, availableWidth) +
+                measureReading(errorRate.view, availableWidth) + dp(8)
+            return left.takeIf { columnHeight < stackedHeight }
+        }
+
+        private fun measureReading(reading: View, width: Int): Int {
+            reading.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            return reading.measuredHeight
+        }
     }.apply {
-        addView(latencyReadings, LinearLayout.LayoutParams(0, WRAP, 1f))
-        addView(metricReadingGap, LinearLayout.LayoutParams(dp(14), 0))
-        addView(errorRate.view, LinearLayout.LayoutParams(0, WRAP, 1f))
+        addView(latencyReadings, LinearLayout.LayoutParams(MATCH, WRAP))
+        addView(metricReadingGap, LinearLayout.LayoutParams(0, dp(8)))
+        addView(errorRate.view, LinearLayout.LayoutParams(MATCH, WRAP))
     }
     private val metrics = column().apply {
         visibility = View.GONE
@@ -1758,19 +1782,25 @@ internal class BridgeScreen(
 
     private inner class Metric(
         title: Int,
-        private val unavailable: Int,
+        unavailable: Int,
         series: ConnectionMetricGraph.Series,
         lastMeasuredTitle: Int? = null,
+        maximumReading: String? = null,
     ) {
-        private val value = text(activity.getString(unavailable), TextRole.TITLE_MEDIUM)
+        private val unavailableText = activity.getString(unavailable)
+        private val pausedText = activity.getString(R.string.connection_measurement_unavailable)
+        private val markerWidth = dp(18)
+        private val markerMargin = dp(6)
+        private val value = text(unavailableText, TextRole.TITLE_MEDIUM)
+        private val numericReserve = maximumReading?.let { text(it, TextRole.TITLE_MEDIUM) }
         private val heading = text(activity.getString(title), TextRole.BODY_SMALL, colors.muted)
         private val historicalHeading = lastMeasuredTitle?.let {
             text(activity.getString(it), TextRole.BODY_SMALL, colors.muted).apply { visibility = View.INVISIBLE }
         }
         private val label = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(metricGraph.legendMarker(series), LinearLayout.LayoutParams(dp(18), dp(12)).apply {
-                marginEnd = dp(6)
+            addView(metricGraph.legendMarker(series), LinearLayout.LayoutParams(markerWidth, dp(12)).apply {
+                marginEnd = markerMargin
             })
             // Both possible headings reserve their wrapped height. Changing freshness never
             // moves the graph or the controls below it, even at a large text size.
@@ -1785,7 +1815,27 @@ internal class BridgeScreen(
         val view = column().apply {
             isScreenReaderFocusable = true
             addItem(label, 0)
-            addItem(value, 0)
+            val reading = if (numericReserve == null) value else FrameLayout(activity).apply {
+                addView(value, FrameLayout.LayoutParams(MATCH, WRAP))
+                // Error expires independently of Latency. Reserve the wrapped status in either layout.
+                for (status in listOf(unavailableText, pausedText)) {
+                    addView(text(status, TextRole.TITLE_MEDIUM).apply {
+                        visibility = View.INVISIBLE
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }, FrameLayout.LayoutParams(MATCH, WRAP))
+                }
+            }
+            addItem(reading, 0)
+        }
+
+        fun columnWidth(): Int {
+            val current = value.getText()
+            val readingWidth = if (numericReserve != null && (current == unavailableText || current == pausedText)) {
+                numericReserve.maxIntrinsicTextWidth()
+            } else {
+                maxOf(value.maxIntrinsicTextWidth(), numericReserve?.maxIntrinsicTextWidth() ?: 0)
+            }
+            return maxOf(markerWidth + markerMargin + heading.maxIntrinsicTextWidth(), readingWidth)
         }
 
         fun bindLatency(legend: LatencyLegend?) {
@@ -1797,9 +1847,9 @@ internal class BridgeScreen(
 
         fun bind(latest: String?, paused: Boolean) {
             val reading = when {
-                paused -> activity.getString(R.string.connection_measurement_unavailable)
+                paused -> pausedText
                 latest != null -> latest
-                else -> activity.getString(unavailable)
+                else -> unavailableText
             }
             value.updateText(reading)
         }
