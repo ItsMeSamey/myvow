@@ -2137,7 +2137,6 @@ internal class BridgeScreen(
                 else -> null
             }
             if (command != playbackCommand) {
-                playback.cancelTransportInput()
                 playbackCommand = command
                 playback.setTransportIcon(if (command == RemoteMediaCommand.PAUSE) pauseIcon else playIcon)
             }
