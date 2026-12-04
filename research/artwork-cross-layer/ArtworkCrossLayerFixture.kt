@@ -42,6 +42,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class,
@@ -55,13 +57,7 @@ class ArtworkCrossLayerFixture {
         val notifications = app.getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Synthetic artwork", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val jpeg = ByteArrayOutputStream().use { stream ->
-            val image = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
-            image.eraseColor(0xff1676b5.toInt())
-            assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 95, stream))
-            image.recycle()
-            stream.toByteArray()
-        }
+        val jpeg = syntheticCover(0xff1676b5.toInt())
         val expected = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
         val decoded = CountDownLatch(1)
         val otherStarted = CountDownLatch(1)
@@ -141,6 +137,233 @@ class ArtworkCrossLayerFixture {
             BridgeRuntime.remove(observer)
             BridgeRuntime.mediaLink = previousOwner
             notifications.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun completedCoverReachesSystemCardAfterSeekTokenChanges() {
+        val app = RuntimeEnvironment.getApplication()
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Synthetic artwork", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val jpeg = syntheticCover(0xff1676b5.toInt())
+        val expected = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
+        try {
+            HeldCoverRead(jpeg, jpeg).use { read ->
+                val initial = read.start()
+                LocalSessionService(app).use {
+                    BridgeMediaSession(app).use { media ->
+                        lateinit var publication: SystemMediaPublication
+                        publication = SystemMediaPublication(
+                            update = media::update,
+                            discard = media::discardPresentation,
+                            reportFailure = { throw AssertionError("Unexpected media publication failure") },
+                            refreshNotification = {
+                                publication.postNotification {
+                                    val note = Notification.Builder(app, CHANNEL)
+                                        .setSmallIcon(android.R.drawable.ic_media_play)
+                                    media.decorate(note, open)
+                                    notifications.notify(NOTIFICATION_ID, note.build())
+                                    true
+                                }
+                            },
+                        )
+                        fun post(player: RemoteMediaPlayer): Notification {
+                            publication.publish(snapshot(read.link, player))
+                            return notifications.activeNotifications.single { it.id == NOTIFICATION_ID }.notification
+                        }
+
+                        val initialNote = post(initial)
+                        val controller = MediaController(app, token(initialNote))
+                        assertPublished(app, "before cover", initialNote, controller, requireNotNull(INITIAL_COVER.title), null)
+                        val changed = INITIAL_COVER.copy(seekToken = 21L)
+                        read.advance(changed)
+                        read.releaseAndDrain()
+                        val covered = read.player { it.artwork != null }
+                        assertEquals(changed.seekToken, covered.seekToken)
+                        assertEquals("The same completed cover transfers and decodes once across a seek-token change",
+                            listOf(INITIAL_COVER), read.fetches.toList())
+                        assertEquals(1, read.decoded.get())
+                        val updatedNote = post(covered)
+                        assertEquals(token(initialNote), token(updatedNote))
+                        assertPublished(app, "after seek-token change", updatedNote, controller, requireNotNull(covered.title), expected)
+                    }
+                }
+            }
+        } finally {
+            expected.recycle()
+            notifications.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun completedCoverStaysWithinItsImageAndPresentation() {
+        val earlier = syntheticCover(0xff1676b5.toInt())
+        val updated = syntheticCover(0xffb54116.toInt())
+        val expected = requireNotNull(BitmapFactory.decodeByteArray(updated, 0, updated.size))
+        try {
+            fun expectReplacement(label: String, key: RemoteArtworkKey, newPresentation: Boolean = false) {
+                HeldCoverRead(earlier, updated).use { read ->
+                    read.start()
+                    read.advance(key, newPresentation)
+                    read.releaseAndDrain()
+                    val covered = read.player { it.artwork != null }
+                    assertBitmap("The $label change publishes the new cover", expected, covered.artwork)
+                    assertEquals("The $label change requires fresh bytes", listOf(INITIAL_COVER, key), read.fetches.toList())
+                }
+            }
+            expectReplacement("player", INITIAL_COVER.copy(id = 18L))
+            expectReplacement("generation", INITIAL_COVER.copy(generation = 2L))
+            expectReplacement("title", INITIAL_COVER.copy(title = "New title"))
+            expectReplacement("artist", INITIAL_COVER.copy(artist = "New artist"))
+            expectReplacement("presentation", INITIAL_COVER, newPresentation = true)
+            HeldCoverRead(earlier, updated).use { read ->
+                read.start()
+                read.advance(INITIAL_COVER.copy(generation = 0L))
+                read.releaseAndDrain()
+                assertTrue("A withdrawn cover cannot reach publication", read.published.none { it.artwork != null })
+                assertEquals(listOf(INITIAL_COVER), read.fetches.toList())
+            }
+        } finally {
+            expected.recycle()
+        }
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun onlyDefinitiveArtworkResultsFollowAChangedSeekToken() {
+        val jpeg = syntheticCover(0xff1676b5.toInt())
+        val changed = INITIAL_COVER.copy(seekToken = 21L)
+        HeldCoverRead(null, jpeg, DiagnosticEvent.COVER_LOOKUP_MISSED).use { read ->
+            read.start()
+            read.advance(changed)
+            read.releaseAndDrain()
+            assertEquals("A stale lookup miss does not delay the current seek token",
+                listOf(INITIAL_COVER, changed), read.fetches.toList())
+            assertEquals(changed.seekToken, read.player { it.artwork != null }.seekToken)
+            assertEquals(1, read.decoded.get())
+        }
+        HeldCoverRead(byteArrayOf(1), jpeg, DiagnosticEvent.COVER_DECODE_REJECTED).use { read ->
+            read.start()
+            read.advance(changed)
+            read.releaseAndDrain()
+            assertEquals("A definitive decode rejection does not retry the same image",
+                listOf(INITIAL_COVER), read.fetches.toList())
+            assertTrue(read.published.none { it.artwork != null })
+        }
+    }
+
+    private class HeldCoverRead(
+        initialBytes: ByteArray?,
+        freshBytes: ByteArray,
+        heldEvent: DiagnosticEvent = DiagnosticEvent.COVER_DECODED,
+    ) : AutoCloseable {
+        private data class Row(val key: RemoteArtworkKey, val position: Long) {
+            fun fields() = arrayOf("1", key.id.toString(), "Player", key.title.orEmpty(), "1", "3",
+                position.toString(), "30000", key.seekToken?.toString().orEmpty(), key.artist.orEmpty(),
+                key.generation.toString())
+        }
+
+        private val row = AtomicReference(Row(INITIAL_COVER, 1_200L))
+        val fetches = ConcurrentLinkedQueue<RemoteArtworkKey>()
+        val published = ConcurrentLinkedQueue<RemoteMediaPlayer>()
+        val decoded = AtomicInteger()
+        private val updates = LinkedBlockingQueue<RemoteMediaPlayer>()
+        private val held = CountDownLatch(1)
+        private val released = CountDownLatch(1)
+        private val observer: (BridgeSnapshot) -> Unit = {}
+        private val previousOwner = BridgeRuntime.mediaLink
+        val link = RemoteMediaLink(RuntimeEnvironment.getApplication(), 1, connectionActive = { true },
+            coverEvent = { event ->
+                if (event == DiagnosticEvent.COVER_DECODED) decoded.incrementAndGet()
+                if (event == heldEvent && held.count != 0L) {
+                    held.countDown()
+                    check(released.await(15, TimeUnit.SECONDS))
+                }
+            },
+            remoteNative = RemoteMediaNative(
+                rows = { row.get().fields() },
+                status = { RemoteMediaStatus.IDLE.ordinal },
+                artwork = { _, key ->
+                    val first = fetches.isEmpty()
+                    fetches.add(key)
+                    if (first) initialBytes else freshBytes
+                },
+            ),
+        ) { _, state, _ ->
+            val player = state.players.single()
+            published.add(player)
+            updates.add(player)
+        }
+
+        init {
+            BridgeRuntime.observe(observer)
+            BridgeRuntime.mediaLink = link
+        }
+
+        fun start(): RemoteMediaPlayer {
+            link.resetPresentation()
+            assertTrue("The first artwork outcome is held", held.await(3, TimeUnit.SECONDS))
+            return player { it.positionMs == 1_200L }.also { assertNull(it.artwork) }
+        }
+
+        fun advance(key: RemoteArtworkKey, newPresentation: Boolean = false) {
+            row.set(Row(key, 1_300L))
+            if (newPresentation) {
+                BridgeRuntime.invalidateMediaCommands()
+                BridgeRuntime.mediaLink = link
+                link.resetPresentation()
+            } else {
+                link.wakeVisibleRemoteMedia()
+            }
+            val current = player { it.positionMs == 1_300L }
+            assertEquals(key.id, current.id)
+            assertEquals(key.title, current.title)
+            assertEquals(key.artist, current.artist)
+            assertEquals(key.seekToken, current.seekToken)
+            assertNull(current.artwork)
+        }
+
+        fun player(matches: (RemoteMediaPlayer) -> Boolean): RemoteMediaPlayer {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (true) {
+                val next = updates.poll((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+                    ?: throw AssertionError("Expected an artwork player readback")
+                if (matches(next)) return next
+            }
+        }
+
+        fun releaseAndDrain() {
+            released.countDown()
+            val drained = CountDownLatch(1)
+            val remote = MediaWorkerLanes.remoteHandler()
+            val artwork = MediaWorkerLanes.remoteArtworkHandler()
+            assertTrue(artwork.post {
+                remote.post {
+                    artwork.post { remote.post { drained.countDown() } }
+                }
+            })
+            assertTrue("Both worker lanes delivered their queued results", drained.await(3, TimeUnit.SECONDS))
+        }
+
+        override fun close() {
+            link.close()
+            released.countDown()
+            BridgeRuntime.remove(observer)
+            BridgeRuntime.mediaLink = previousOwner
+        }
+    }
+
+    private fun syntheticCover(color: Int): ByteArray = ByteArrayOutputStream().use { stream ->
+        val image = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        try {
+            image.eraseColor(color)
+            assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 95, stream))
+            stream.toByteArray()
+        } finally {
+            image.recycle()
         }
     }
 
@@ -652,6 +875,7 @@ class ArtworkCrossLayerFixture {
     private companion object {
         const val CHANNEL = "vow.synthetic.media.artwork"
         const val NOTIFICATION_ID = 9
+        val INITIAL_COVER = RemoteArtworkKey(17L, "Synthetic track", "Synthetic artist", 20L, 1L)
     }
 }
 
