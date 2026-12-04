@@ -1,4 +1,5 @@
 mod artwork_diagnostics;
+mod dispatch;
 pub(crate) mod desktop_bus;
 pub(crate) mod remote;
 pub(crate) mod remote_artwork;
@@ -150,48 +151,54 @@ fn control(
     cache: &Mutex<Vec<RegisteredPlayer>>,
     scanner: &ScanWake,
 ) {
-    while !stopped.load(Ordering::Acquire) {
-        let Some(link) = session.upgrade() else { break };
-        if link.stats().peer.is_none() {
-            drop(link);
-            thread::park_timeout(ACTION_POLL);
-            continue;
-        }
-        let Some(action) = link.wait_for_media_control(ACTION_POLL) else {
-            continue;
-        };
-        if stopped.load(Ordering::Acquire) {
-            break;
-        }
+    dispatch::run(stopped, |busy| {
+        let link = session.upgrade()?;
         let Some(peer) = link.stats().peer else {
-            continue;
+            thread::park_timeout(ACTION_POLL);
+            return None;
         };
-        let player = cache
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|player| player.state.id == action.player_id)
-            .cloned();
-        let result = player.map_or(MediaControlResult::Unavailable, |player| {
-            player.control(
-                action.action,
-                action.seek,
-                player_properties,
-                still_owns_name,
-                |live, require_confirmed| {
+        let action = if busy.is_empty() {
+            link.wait_for_media_control(ACTION_POLL)?
+        } else {
+            let mut excluded: Vec<_> = busy.iter().map(|key| key.id).collect();
+            for player in cache.lock().unwrap().iter() {
+                if busy.iter().any(|key| key.owner.as_deref() == Some(player.owner.as_str())) {
+                    excluded.push(player.state.id);
+                }
+            }
+            link.take_media_controls_excluding(&excluded).into_iter().next()?
+        };
+        let player = cache.lock().unwrap().iter()
+            .find(|player| player.state.id == action.player_id).cloned();
+        let key = dispatch::Key {
+            id: action.player_id,
+            owner: player.as_ref().map(|player| player.owner.clone()),
+        };
+        let completion_link = Arc::clone(&link);
+        Some(dispatch::Work {
+            key,
+            execute: Box::new(move || {
+                let Some(player) = player else { return MediaControlResult::Unavailable };
+                let current = |live: &MediaPlayer, require_confirmed| {
                     !stopped.load(Ordering::Acquire)
                         && link.stats().peer == Some(peer)
                         && cache.lock().unwrap().iter().any(|current| {
                             (!require_confirmed || current.confirmed)
                                 && current.permits_revalidated(&player, action.action, live)
                         })
-                },
-                |arguments| player.invoke(arguments),
-            )
-        });
-        link.complete_media_control(action.request_id, result);
-        scanner.notify();
-    }
+                };
+                if !current(&player.state, false) {
+                    return MediaControlResult::Unavailable;
+                }
+                player.control(action.action, action.seek, player_properties, still_owns_name,
+                    current, |arguments| player.invoke(arguments))
+            }),
+            complete: Box::new(move |result| {
+                completion_link.complete_media_control(action.request_id, result);
+                scanner.notify();
+            }),
+        })
+    }, || session.strong_count() == 0);
 }
 
 #[derive(Deserialize)]
