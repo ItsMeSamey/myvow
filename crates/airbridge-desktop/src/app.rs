@@ -4056,9 +4056,9 @@ impl PeerDirections {
         let mut values: BTreeMap<String, PeerAudio> = read_audio_setting(&path)?;
         for audio in values.values_mut() {
             if audio.send_codec_preference.is_some_and(|preference| preference.validate().is_err()) {
-                // Preserve the installed safe fallback for an invalid present
-                // record; absence alone selects the preferred codec default.
-                audio.send_codec_preference = Some(SendCodecPreference::default());
+                // An invalid record is not a saved codec choice. Leave it unset
+                // so the preferred default applies without migrating an invented choice.
+                audio.send_codec_preference = None;
             }
         }
         Ok(Self {
@@ -8819,6 +8819,105 @@ mod tests {
         assert_eq!(restored.send_codec_preference, Some(SendCodecPreference::default()));
         snapshot.saved_audio.insert("peer".into(), restored);
         assert_eq!(snapshot.send_codec_preference("peer"), SendCodecPreference::default());
+    }
+
+    #[test]
+    fn invalid_legacy_codec_choices_stay_unset_and_preserve_valid_peer_settings() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "vow-invalid-codec-{}-{nonce}", std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("peer-audio.json");
+        let common = PeerAudio {
+            direction: Direction::Duplex,
+            capture: Some("saved-source".into()),
+            duplex_capture: Some("saved-duplex-source".into()),
+            send_explicitly_off: true,
+            receive_explicitly_off: false,
+            ..PeerAudio::default()
+        };
+        let lc3 = SendCodecPreference {
+            codec: airbridge_core::SendCodec::Lc3,
+            lc3_bitrate_kbps: 64,
+            lc3_channels: airbridge_core::SendChannels::Stereo,
+            opus_bitrate_kbps: 96,
+            opus_channels: airbridge_core::SendChannels::Mono,
+            opus_signal: airbridge_core::OpusSignal::Voice,
+        };
+        let opus = SendCodecPreference {
+            codec: airbridge_core::SendCodec::Opus,
+            lc3_bitrate_kbps: 32,
+            lc3_channels: airbridge_core::SendChannels::Mono,
+            opus_bitrate_kbps: 160,
+            opus_channels: airbridge_core::SendChannels::Stereo,
+            opus_signal: airbridge_core::OpusSignal::Auto,
+        };
+        let invalid = [
+            ("invalid-lc3-selected", SendCodecPreference { lc3_bitrate_kbps: 17, ..lc3 }),
+            ("invalid-opus-selected", SendCodecPreference { opus_bitrate_kbps: 17, ..opus }),
+            ("invalid-lc3-inactive", SendCodecPreference { lc3_bitrate_kbps: 17, ..opus }),
+            ("invalid-opus-inactive", SendCodecPreference { opus_bitrate_kbps: 17, ..lc3 }),
+        ];
+        let mut records = BTreeMap::from([("missing".to_owned(), common.clone())]);
+        for (id, preference) in [("valid-lc3", lc3), ("valid-opus", opus)].into_iter().chain(invalid) {
+            records.insert(id.to_owned(), PeerAudio {
+                send_codec_preference: Some(preference),
+                ..common.clone()
+            });
+        }
+        let original = serde_json::to_vec(&records).unwrap();
+        fs::write(&path, &original).unwrap();
+        let (mut loaded, error) = PeerDirections::load(path.clone());
+        assert!(error.is_none());
+        assert!(!loaded.unreadable);
+        assert_eq!(fs::read(&path).unwrap(), original, "loading must not rewrite settings");
+        let snapshot = DaemonSnapshot {
+            saved_audio: loaded.values.clone(),
+            ..DaemonSnapshot::default()
+        };
+        assert!(loaded.get("missing").send_codec_preference.is_none());
+        assert_eq!(snapshot.send_codec_preference("missing"), SendCodecPreference::preferred_default());
+        for (id, preference) in [("valid-lc3", lc3), ("valid-opus", opus)] {
+            assert!(&loaded.get(id) == records.get(id).unwrap(), "saved peer {id} changed");
+            assert_eq!(snapshot.send_codec_preference(id), preference, "saved peer {id} changed");
+        }
+        for (id, _) in invalid {
+            let actual = loaded.get(id);
+            let mut expected = records.get(id).unwrap().clone();
+            expected.send_codec_preference = actual.send_codec_preference;
+            assert!(actual == expected, "unrelated settings changed for peer {id}");
+        }
+        // An unrelated local save must not turn discarded invalid values into
+        // explicit settings that a later synchronized-profile migration can adopt.
+        let mut changed = loaded.values.clone();
+        changed.get_mut("missing").unwrap().capture = Some("updated-source".into());
+        loaded.save(changed).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let reopened = PeerDirections::read(path).unwrap();
+        for id in ["valid-lc3", "valid-opus"] {
+            assert!(&reopened.get(id) == records.get(id).unwrap(), "saved sibling {id} changed");
+        }
+        assert_eq!(reopened.get("missing").capture.as_deref(), Some("updated-source"));
+        assert_eq!(reopened.values.len(), records.len());
+        for (id, _) in invalid {
+            assert!(reopened.get(id) == loaded.get(id), "round-trip changed peer {id}");
+        }
+        let outcomes: Vec<_> = invalid.into_iter().map(|(id, _)| (
+            id,
+            loaded.get(id).send_codec_preference.is_none(),
+            snapshot.send_codec_preference(id) == SendCodecPreference::preferred_default(),
+            reopened.get(id).send_codec_preference.is_none()
+                && saved[id].get("send_codec_preference").is_none(),
+        )).collect();
+        fs::remove_dir_all(directory).unwrap();
+        for (id, unset, preferred, persisted_unset) in outcomes {
+            assert_eq!(
+                (unset, preferred, persisted_unset),
+                (true, true, true),
+                "invalid legacy codec entry {id} must remain unset"
+            );
+        }
     }
 
     #[test]

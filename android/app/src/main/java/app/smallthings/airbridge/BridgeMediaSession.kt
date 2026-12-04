@@ -224,18 +224,10 @@ internal class BridgeMediaSession(
                 }
             })
         }
-        var actions = 0L
-        if (next.canPlay) actions = actions or PlaybackState.ACTION_PLAY
-        if (next.canPause) actions = actions or PlaybackState.ACTION_PAUSE
-        if (next.canNext) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
-        if (next.canRewind) actions = actions or PlaybackState.ACTION_REWIND
-        if (next.canFastForward) actions = actions or PlaybackState.ACTION_FAST_FORWARD
-        if (next.canPrevious) actions = actions or PlaybackState.ACTION_SKIP_TO_PREVIOUS
-        if (next.seekToken != null && next.displayedDurationMs != null) actions = actions or PlaybackState.ACTION_SEEK_TO
-        val state = if (next.playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        media.setPlaybackState(PlaybackState.Builder().setActions(actions)
-            .setState(state, next.displayedPositionMs ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
-                if (next.playing) 1f else 0f).build())
+        // A cover or source-count change has no new playback position to anchor.
+        if (replacing || old == null || old.positionMs != next.positionMs || old.copy(artwork = next.artwork) != next) {
+            publishPlaybackState(media, next)
+        }
         val changed = replacing || old?.copy(positionMs = next.positionMs) != next || sourceCount != nextCount
         val previousCount = sourceCount
         sourceCount = nextCount
@@ -249,6 +241,21 @@ internal class BridgeMediaSession(
             publishedPlayer = PublishedPlayer(link, selected.id)
         }
         return changed
+    }
+
+    private fun publishPlaybackState(media: MediaSession, next: RemoteMediaPlayer) {
+        var actions = 0L
+        if (next.canPlay) actions = actions or PlaybackState.ACTION_PLAY
+        if (next.canPause) actions = actions or PlaybackState.ACTION_PAUSE
+        if (next.canNext) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
+        if (next.canRewind) actions = actions or PlaybackState.ACTION_REWIND
+        if (next.canFastForward) actions = actions or PlaybackState.ACTION_FAST_FORWARD
+        if (next.canPrevious) actions = actions or PlaybackState.ACTION_SKIP_TO_PREVIOUS
+        if (next.seekToken != null && next.displayedDurationMs != null) actions = actions or PlaybackState.ACTION_SEEK_TO
+        val state = if (next.playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        media.setPlaybackState(PlaybackState.Builder().setActions(actions)
+            .setState(state, next.displayedPositionMs ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                if (next.playing) 1f else 0f).build())
     }
 
     private fun publishMetadataIfChanged(

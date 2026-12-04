@@ -33,9 +33,11 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.annotation.SQLiteMode
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.io.ByteArrayOutputStream
 import java.lang.reflect.Proxy
+import java.time.Duration
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -501,6 +503,110 @@ class ArtworkCrossLayerFixture {
         }
     }
 
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun artworkAndSourceCountKeepThePlayingPositionAnchor() {
+        val app = RuntimeEnvironment.getApplication()
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Synthetic artwork", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val link = RemoteMediaLink(app, 0, connectionActive = { false }) { _, _, _ -> }
+        val previousOwner = BridgeRuntime.mediaLink
+        val original = BridgeRuntime.snapshot
+        val previousPublication = BridgeRuntime.systemMediaChanged
+        val observed = mutableListOf<BridgeSnapshot>()
+        val observer: (BridgeSnapshot) -> Unit = { observed.add(it) }
+        val requests = mutableListOf<RemoteMediaCommand>()
+        val first = RemoteMediaPlayer(17, "Music", "First track", true, false, true, true, false,
+            false, false, false, false, 1_200L, 30_000L, 21L, "Artist")
+        val covered = first.copy(artwork = Bitmap.createBitmap(3, 2, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(0xff1676b5.toInt())
+        })
+        try {
+            BridgeRuntime.mediaLink = link
+            BridgeRuntime.observe(observer)
+            LocalSessionService(app).use { framework ->
+                BridgeMediaSession(app, request = { _, _, action -> requests.add(action) }).use { media ->
+                    lateinit var publisher: SystemMediaPublication
+                    publisher = SystemMediaPublication(update = media::update, discard = media::discardPresentation,
+                        reportFailure = { throw AssertionError("Unexpected media publication failure") },
+                        refreshNotification = {
+                            publisher.postNotification {
+                                val note = Notification.Builder(app, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
+                                media.decorate(note, open)
+                                notifications.notify(NOTIFICATION_ID, note.build())
+                                true
+                            }
+                        })
+                    BridgeRuntime.systemMediaChanged = publisher::publish
+                    fun publish(status: RemoteMediaStatus, vararg players: RemoteMediaPlayer, packets: Long = 1L) {
+                        val next = snapshot(link, *players, receivedPackets = packets, receivedSignalPackets = packets)
+                        val update = next.copy(remoteMedia = next.remoteMedia.copy(status = status))
+                        BridgeRuntime.publish(update)
+                        assertTrue("activity observer received this exact update", observed.last() === update)
+                    }
+                    fun posted() = notifications.activeNotifications.single { it.id == NOTIFICATION_ID }.notification
+
+                    publish(RemoteMediaStatus.IDLE, first)
+                    val initial = posted()
+                    val controller = MediaController(app, token(initial))
+                    fun playback() = requireNotNull(controller.playbackState)
+                    val anchor = playback().lastPositionUpdateTime
+                    val oldPause = shadowOf(initial.actions.single { it.title == "Pause" }.actionIntent).savedIntent
+                    assertPublished(app, "initial", initial, controller, "First track", null)
+                    assertEquals(1, framework.playbackWrites)
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(400))
+                    publish(RemoteMediaStatus.PENDING, first)
+                    assertEquals(1, framework.playbackWrites)
+                    publish(RemoteMediaStatus.PENDING, covered)
+                    assertEquals(RemoteMediaStatus.PENDING, observed.last().remoteMedia.status)
+                    assertPublished(app, "arriving cover", posted(), controller, "First track", covered.artwork)
+                    assertEquals("cover refresh preserves the playback position timestamp", anchor, playback().lastPositionUpdateTime)
+                    assertEquals(1, framework.playbackWrites)
+                    val other = first.copy(id = 18L, title = "Other track")
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(150))
+                    publish(RemoteMediaStatus.PENDING, covered, other)
+                    assertEquals("Artist · Music +1", controller.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+                    assertEquals("Artist · Music +1", posted().extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+                    assertEquals(anchor, playback().lastPositionUpdateTime)
+                    assertEquals(1, framework.playbackWrites)
+
+                    val tick = covered.copy(positionMs = 1_750L)
+                    publish(RemoteMediaStatus.APPLIED, tick, other)
+                    assertEquals(2, framework.playbackWrites)
+                    assertEquals(1_750L, playback().position)
+                    assertTrue(playback().lastPositionUpdateTime > anchor)
+                    val paused = tick.copy(playing = false, canPlay = true, canPause = false)
+                    publish(RemoteMediaStatus.APPLIED, paused)
+                    assertEquals(3, framework.playbackWrites)
+                    assertEquals(PlaybackState.STATE_PAUSED, playback().state)
+                    assertEquals(RemoteMediaStatus.APPLIED, observed.last().remoteMedia.status)
+                    val replacementTrack = paused.copy(seekToken = 22L)
+                    publish(RemoteMediaStatus.APPLIED, replacementTrack)
+                    assertEquals(4, framework.playbackWrites)
+                    publish(RemoteMediaStatus.APPLIED, replacementTrack.copy(canNext = false))
+                    assertEquals(5, framework.playbackWrites)
+                    assertEquals(0L, playback().actions and PlaybackState.ACTION_SKIP_TO_NEXT)
+                    BridgeRuntime.publish(snapshot(link).copy(plan = SessionPlan(null, false, "Synthetic peer")))
+                    assertFalse(posted().extras.containsKey(Notification.EXTRA_MEDIA_SESSION))
+                    publish(RemoteMediaStatus.IDLE, first, packets = 2L)
+                    assertEquals(6, framework.playbackWrites)
+                    assertNotEquals(token(initial), token(posted()))
+                    media.handle(oldPause)
+                    assertTrue("retired session control ignored", requests.isEmpty())
+                }
+            }
+        } finally {
+            BridgeRuntime.systemMediaChanged = null
+            BridgeRuntime.remove(observer)
+            BridgeRuntime.mediaLink = previousOwner
+            BridgeRuntime.publish(original)
+            BridgeRuntime.systemMediaChanged = previousPublication
+            link.close()
+            notifications.cancel(NOTIFICATION_ID)
+        }
+    }
+
     private fun assertPublished(app: Context, stage: String, note: Notification, controller: MediaController,
         title: String?, expectedCover: Bitmap?) {
         assertEquals("$stage notification title", title, note.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
@@ -560,6 +666,8 @@ class FrameworkMediaController
 /** Supplies the host system-service boundary. Android still builds the token and publishes and reads metadata. */
 private class LocalSessionService(context: Context) : AutoCloseable {
     var failNextPlaybackState = false
+    var playbackWrites = 0
+        private set
     var metadataWrites = 0
         private set
     private val manager = context.getSystemService(MediaSessionManager::class.java)
@@ -595,6 +703,7 @@ private class LocalSessionService(context: Context) : AutoCloseable {
                         failNextPlaybackState = false
                         throw IllegalStateException("Framework playback state unavailable")
                     }
+                    playbackWrites++
                     playback = args[0] as PlaybackState?
                     null
                 }
