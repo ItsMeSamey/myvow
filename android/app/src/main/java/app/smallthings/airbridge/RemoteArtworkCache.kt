@@ -2,7 +2,11 @@ package app.smallthings.airbridge
 
 internal data class RemoteArtworkKey(
     val id: Long, val title: String?, val artist: String?, val seekToken: Long?, val generation: Long,
-)
+) {
+    fun matchesCompletedImage(other: RemoteArtworkKey): Boolean =
+        generation != 0L && id == other.id && generation == other.generation &&
+            title == other.title && artist == other.artist
+}
 
 /** The native generation identifies completed bytes within this peer link. */
 internal class RemoteArtworkCache<T>(
@@ -14,7 +18,7 @@ internal class RemoteArtworkCache<T>(
     private val entries = mutableMapOf<Long, Entry<T>>()
 
     private fun matching(track: RemoteArtworkKey): Entry<T>? = entries[track.id]?.takeIf {
-        it.key.generation == track.generation && it.key.title == track.title && it.key.artist == track.artist
+        it.key.matchesCompletedImage(track)
     }
 
     fun cached(track: RemoteArtworkKey): T? {

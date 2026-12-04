@@ -1252,8 +1252,14 @@ internal class RemoteMediaLink(
         remoteArtworkGeneration == generation && BridgeRuntime.mediaPresentationGeneration == generation
 
     private fun acceptRemoteArtwork(generation: Long, result: RemoteArtworkRead) {
-        if (!observesRemoteArtwork(generation) || result.key !in remoteArtworkTracks) return
-        artworkCache.record(result.key, result.image, result.retry)
+        if (!observesRemoteArtwork(generation)) return
+        // Completed bytes are tied to the image generation. A lookup miss can depend on the seek token.
+        val current = (if (result.retry) {
+            result.key.takeIf { it in remoteArtworkTracks }
+        } else {
+            remoteArtworkTracks.firstOrNull { it.matchesCompletedImage(result.key) }
+        }) ?: return
+        artworkCache.record(current, result.image, result.retry)
         if (result.image != null) refreshRemote()
     }
 
