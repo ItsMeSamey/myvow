@@ -366,6 +366,35 @@ impl ArtworkPublication {
 
 impl Players {
     fn publish(&mut self, link: &Session, stopped: &AtomicBool) {
+        self.publish_with(
+            Instant::now,
+            || !stopped.load(Ordering::Acquire) && link.stats().peer.is_some(),
+            |players, items| link.publish_media_with_items(players, items),
+            |id, bytes| link.publish_media_artwork(id, bytes),
+            LocalArtwork::thumbnail,
+            |player, track| {
+                // Re-read metadata with its own budget after the decoder has finished.
+                let verify_by = Instant::now() + BUS_TIMEOUT * 2;
+                let current = player_properties(&player.owner, verify_by)
+                    .ok()
+                    .and_then(|reply| {
+                        resolve_artwork(&reply, player.has_track_list, &player.owner, verify_by)
+                    });
+                current.as_ref() == Some(track)
+                    && still_owns_name(&player.service, &player.owner, verify_by)
+            },
+        );
+    }
+
+    fn publish_with(
+        &mut self,
+        now: impl Fn() -> Instant,
+        linked: impl Fn() -> bool,
+        publish_players: impl FnOnce(Vec<MediaPlayer>, &[(u32, u64)]) -> io::Result<()>,
+        mut publish_cover: impl FnMut(u32, Option<&[u8]>) -> io::Result<()>,
+        mut thumbnail: impl FnMut(LocalArtwork) -> (LocalArtworkKey, Thumbnail),
+        current_artwork: impl Fn(&RegisteredPlayer, &ArtworkTrack) -> bool,
+    ) {
         self.artwork
             .retain(|id, _| self.active.iter().any(|player| player.state.id == *id));
         let mut acquisition = Acquisition::default();
@@ -383,7 +412,7 @@ impl Players {
                     track,
                     item,
                     source.as_ref().map(LocalArtwork::key),
-                    Instant::now(),
+                    now(),
                 ) {
                     ArtworkUpdate::Keep => {
                         acquisition.decoded(previous.decode);
@@ -391,7 +420,7 @@ impl Players {
                     }
                     ArtworkUpdate::Acquire => {}
                     ArtworkUpdate::Replace => {
-                        if link.publish_media_artwork(id, None).is_err() {
+                        if publish_cover(id, None).is_err() {
                             continue;
                         }
                         self.artwork.remove(&id);
@@ -413,63 +442,43 @@ impl Players {
                     .map(|item| (player.state.id, item.serial))
             })
             .collect();
-        if link
-            .publish_media_with_items(self.snapshot(), &items)
-            .is_err()
-        {
+        if publish_players(self.snapshot(), &items).is_err() {
             self.artwork_diagnostics.record(acquisition);
             return;
         }
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let deadline = now() + Duration::from_millis(400);
         for (player, track, item, source) in pending {
-            if stopped.load(Ordering::Acquire) || link.stats().peer.is_none() {
+            if !linked() {
                 break;
             }
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 if let Some(previous) = self.artwork.get(&player.state.id) {
                     acquisition.decoded(previous.decode);
                 }
                 continue;
             }
-            let (source, thumbnail) = source.thumbnail();
+            let (source, thumbnail) = thumbnail(source);
             let (decode, retry_after) = match thumbnail {
                 Thumbnail::Jpeg(bytes) => {
-                    if stopped.load(Ordering::Acquire) || link.stats().peer.is_none() {
+                    if !linked() {
                         break;
                     }
-                    // Re-read metadata with its own budget after the decoder has finished.
-                    let verify_by = Instant::now() + BUS_TIMEOUT * 2;
-                    let current =
-                        player_properties(&player.owner, verify_by)
-                            .ok()
-                            .and_then(|reply| {
-                                resolve_artwork(
-                                    &reply,
-                                    player.has_track_list,
-                                    &player.owner,
-                                    verify_by,
-                                )
-                            });
-                    if current.as_ref() != Some(track.as_ref())
-                        || !still_owns_name(&player.service, &player.owner, verify_by)
-                        || stopped.load(Ordering::Acquire)
-                        || link.stats().peer.is_none()
-                        || link
-                            .publish_media_artwork(player.state.id, Some(&bytes))
-                            .is_err()
+                    if !current_artwork(player, &track)
+                        || !linked()
+                        || publish_cover(player.state.id, Some(&bytes)).is_err()
                     {
                         // Signal-driven rescans may arrive while verification is unavailable.
                         // Back off only for this exact registration, track and source key.
-                        (Decode::Produced, Some(Instant::now() + RESCAN))
+                        (Decode::Produced, Some(now() + RESCAN))
                     } else {
                         (Decode::Submitted, None)
                     }
                 }
                 Thumbnail::TimedOut => (
                     Decode::TimedOut,
-                    Some(Instant::now() + ARTWORK_TIMEOUT_RETRY),
+                    Some(now() + ARTWORK_TIMEOUT_RETRY),
                 ),
-                Thumbnail::Unavailable => (Decode::Failed, Some(Instant::now() + ARTWORK_RETRY)),
+                Thumbnail::Unavailable => (Decode::Failed, Some(now() + ARTWORK_RETRY)),
             };
             acquisition.decoded(decode);
             self.artwork.insert(
