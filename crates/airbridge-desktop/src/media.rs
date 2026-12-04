@@ -179,7 +179,7 @@ fn control(
             key,
             execute: Box::new(move || {
                 let Some(player) = player else { return MediaControlResult::Unavailable };
-                let current = |live: &MediaPlayer, require_confirmed| {
+                let current = |live: &MediaPlayer, require_confirmed: bool| {
                     !stopped.load(Ordering::Acquire)
                         && link.stats().peer == Some(peer)
                         && cache.lock().unwrap().iter().any(|current| {
