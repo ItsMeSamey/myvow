@@ -127,6 +127,18 @@ impl MediaControlLayout {
         }
     }
 
+    fn retain_transport_only(&mut self) {
+        self.actions.retain(|(_, action)| matches!(action,
+            MediaAction::Play | MediaAction::Pause | MediaAction::Previous | MediaAction::Next));
+        self.seekable = false;
+        self.position_ms = None;
+        self.duration_ms = None;
+        // A later Unknown must never restore item geometry, even if the old title reappears.
+        self.track_title = None;
+        self.track_token = None;
+        self.unavailable = true;
+    }
+
     fn matches_unknown_track(&self, player: &MediaPlayer) -> bool {
         self.track_name == player.name && self.track_title == player.title
             && (self.track_title.as_ref().is_some_and(|title| !title.is_empty())
@@ -1723,10 +1735,15 @@ impl App {
         });
         for player in &live.media.players {
             if player.playback == MediaPlayback::Unknown {
-                if self.media_control_layouts.get(&player.id)
-                    .is_some_and(|layout| !layout.matches_unknown_track(player))
-                {
-                    self.media_control_layouts.remove(&player.id);
+                if let Some(layout) = self.media_control_layouts.get_mut(&player.id) {
+                    if !layout.matches_unknown_track(player) {
+                        if layout.track_name == player.name && player.title.is_none() && player.seek_token.is_none() {
+                            layout.retain_transport_only();
+                        } else {
+                            self.media_control_layouts.remove(&player.id);
+                        }
+                        continue;
+                    }
                 }
                 if let Some(layout) = self.media_control_layouts.get_mut(&player.id) {
                     if !layout.unavailable {
