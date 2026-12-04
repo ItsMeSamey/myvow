@@ -20,8 +20,8 @@ rootProject.name = "VOW"
 include(":app", ":native-ui")
 
 val nativeUiSource = file("../.dependencies/kotlin-ui-effective")
-val nativeUiRevision = "cbafb22be7ea37ac2d81f6ab1d181abdd85a8b51"
-val nativeUiEffectiveTree = "769dab411bbb4b5206ae2ab15bc0272aa683fbbd"
+val nativeUiRevision = "0c89035943edd2177c7bbef1669957468fec11bc"
+val nativeUiEffectiveTree = "98725f18c8950193e22ddc0bd012cf6a802f869c"
 val nativeUiPatchSha256 = "5c48433b0f24a406f71d4f499c63d2c0ff9a95e4b720ad93b1728d26e8e43701"
 val nativeUiPatch = file("reverb/opaque-dropdown-back.patch")
 val nativeUiSetup = "Run python3 tools/android-host/prepare-reverb.py from the repository root."
