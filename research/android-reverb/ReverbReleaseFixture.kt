@@ -726,6 +726,81 @@ class ReverbReleaseFixture {
         return reading.measuredHeight
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    fun playbackGlyphChangeKeepsAnInFlightTap() = withScreen { screen, _, actions ->
+        val root = screen.root
+        val owner = remoteFixtureOwner()
+        val plan = SessionPlan(null, true, peer.name)
+        val player = RemoteMediaPlayer(
+            id = 7L, label = "Studio Music", title = "Blue Session", playing = false,
+            canPlay = true, canPause = true, canNext = false, canPrevious = false,
+            canSeekBackward = false, canSeekForward = false, canRewind = false, canFastForward = false,
+            positionMs = null, durationMs = null, seekToken = null,
+        )
+        val initial = BridgeSnapshot(
+            phase = Phase.CONNECTED, listener = ListenerPhase.LISTENING, plan = plan,
+            remoteMediaOwner = owner, remoteMedia = RemoteMediaState(true, listOf(player)),
+        )
+        val first = player.id to RemoteMediaCommand.PLAY_PAUSE
+        val previousOwner = BridgeRuntime.mediaLink
+        val previousSelection = BridgeRuntime.desiredLink
+        try {
+            BridgeRuntime.desiredLink = DesiredLink(peer, plan, true, true)
+            BridgeRuntime.mediaLink = owner
+            screen.bindDiscovery(DiscoveryUi(knownDevices = listOf(peer), selectedDevice = peer))
+            screen.render(initial, false)
+            frames(32)
+            resize(root, 393, 850)
+            val toggle = action(root, "Play ${player.label}")
+            revealHomeControl(toggle)
+            touch(root, toggle)
+            assertEquals("The first tap dispatches Play/Pause", listOf(first), actions.mediaCommands)
+
+            val pending = initial.copy(remoteMedia = initial.remoteMedia.copy(status = RemoteMediaStatus.PENDING))
+            screen.render(pending, false)
+            frames(8)
+            revealHomeControl(toggle)
+            val bounds = screenBounds(toggle)
+            val playing = player.copy(playing = true)
+            val projected = pending.copy(remoteMedia = pending.remoteMedia.copy(players = listOf(playing)))
+            dispatchTap(root, toggle) {
+                assertEquals(listOf(first), actions.mediaCommands)
+                screen.render(projected, false)
+                frames(1)
+                assertSame(toggle, action(root, "Pause ${player.label}"))
+                assertEquals("The same Play/Pause tile keeps its touch bounds", bounds, screenBounds(toggle))
+            }
+            frames(2)
+            val expected = listOf(first, first)
+            assertEquals("An in-flight Play/Pause tap survives a glyph change", expected, actions.mediaCommands)
+
+            dispatchTap(root, toggle) {
+                val unavailable = playing.copy(playbackKnown = false)
+                screen.render(projected.copy(remoteMedia = projected.remoteMedia.copy(players = listOf(unavailable))), false)
+                assertFalse("Unavailable playback disables the retained tile", toggle.isEnabled)
+            }
+            frames(2)
+            assertEquals("Unavailable playback cancels the tap", expected, actions.mediaCommands)
+            screen.render(projected, false)
+            frames(2)
+            assertSame(toggle, action(root, "Pause ${player.label}"))
+            dispatchTap(root, toggle) {
+                screen.render(projected.copy(remoteMedia = projected.remoteMedia.copy(players = emptyList())), false)
+                assertFalse("Removing the player detaches its tile", toggle.isAttachedToWindow)
+            }
+            frames(2)
+            assertEquals("Removing the player cancels the tap", expected, actions.mediaCommands)
+            File(resultPath, "media-toggle-input-assertions.txt").writeText(
+                "Two taps each dispatched Play/Pause once, including a tap held through the opposite glyph. " +
+                    "Unavailable playback and player removal each canceled a subsequent held tap.\n",
+            )
+        } finally {
+            BridgeRuntime.mediaLink = previousOwner
+            BridgeRuntime.desiredLink = previousSelection
+        }
+    }
+
     private fun remoteFixtureOwner(): RemoteMediaLink {
         val unsafeType = Class.forName("sun.misc.Unsafe")
         val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
@@ -935,17 +1010,24 @@ class ReverbReleaseFixture {
     }
 
     private fun touch(root: View, target: View, afterDispatch: () -> Unit = {}) {
+        assertTrue(dispatchTap(root, target))
+        afterDispatch()
+        frames(2)
+    }
+
+    private fun dispatchTap(root: View, target: View, beforeRelease: () -> Unit = {}): Boolean {
         val rootPosition = IntArray(2).also(root::getLocationOnScreen)
         val targetPosition = IntArray(2).also(target::getLocationOnScreen)
         val x = targetPosition[0] - rootPosition[0] + target.width / 2f
         val y = targetPosition[1] - rootPosition[1] + target.height / 2f
         val downTime = SystemClock.uptimeMillis()
-        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+        fun dispatch(action: Int): Boolean {
             val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0)
-            try { assertTrue(root.dispatchTouchEvent(event)) } finally { event.recycle() }
+            return try { root.dispatchTouchEvent(event) } finally { event.recycle() }
         }
-        afterDispatch()
-        frames(2)
+        assertTrue(dispatch(MotionEvent.ACTION_DOWN))
+        beforeRelease()
+        return dispatch(MotionEvent.ACTION_UP)
     }
 
     private fun action(root: View, label: String): View = descendants(root).firstOrNull {
