@@ -16,6 +16,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -24,6 +25,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import java.io.File
 import java.time.Duration
+import kotlin.math.roundToInt
 import kotlin.math.pow
 import kotlin.math.sin
 import org.junit.Assert.*
@@ -625,6 +627,105 @@ class ReverbReleaseFixture {
         }
     }
 
+    @Test
+    @Config(qualifiers = "en-rUS-w200dp-h424dp-xhdpi")
+    fun homeMetricsFitCompactColumnsWithoutFreshnessRelayout() {
+        val prior = BridgeRuntime.desiredLink
+        val evidence = mutableListOf<String>()
+        try {
+            withScreen(200, 424) { screen, activity, _ ->
+                val root = screen.root
+                val plan = SessionPlan(null, true, peer.name)
+                val routes = LatencyRoutes()
+                val size = root.width to root.height
+                assertEquals(400 to 848, size)
+                val expiry = bindHomeMetrics(screen, plan, routes, 75, 129, freshMs = 450)
+                val readings = field<LinearLayout>(screen, "metricReadings")
+                val latency = field<View>(screen, "latencyReadings")
+                val error = readings.getChildAt(2)
+                val graph = field<View>(screen, "metricGraph")
+                val value = activity.getString(R.string.connection_latency_range, 75, 129)
+                assertTrue("The Home metric body matches the narrow window", readings.width in 270..304)
+                assertLabels(readings, "Latency", value, "Error", "0.0%")
+                assertEquals("Compact metrics use two columns", LinearLayout.HORIZONTAL, readings.orientation)
+                assertTrue("The latency value gets more room than Error", latency.width > error.width)
+                assertTrue("The columns are separated", screenBounds(latency).right < screenBounds(error).left)
+                fun geometry() = listOf(latency.width, error.width, readings.height, graph.top)
+                val fresh = geometry()
+                val stacked = metricHeightAt(latency, readings.width) + metricHeightAt(error, readings.width) + 16
+                assertTrue("The compact readings move the graph upward", readings.height < stacked)
+                latency.requestLayout()
+                error.requestLayout()
+                resize(root, size.first, size.second)
+                capture(root, "home-metrics-compact-fresh")
+                evidence += "Body width ${readings.width} px, columns ${fresh[0]}/${fresh[1]} px, readings ${fresh[2]} px versus stacked ${stacked} px."
+
+                val looper = Shadows.shadowOf(Looper.getMainLooper())
+                looper.idleFor(Duration.ofMillis(expiry - SystemClock.elapsedRealtime() + 32))
+                resize(root, size.first, size.second)
+                assertLabels(readings, "Last measured latency", value, "0.0%")
+                assertEquals(fresh, geometry())
+                looper.idleFor(Duration.ofMillis(350))
+                resize(root, size.first, size.second)
+                assertLabels(readings, "Last measured latency", value, "No recent audio")
+                assertFalse("The expired number leaves accessibility", "0.0%" in textLabels(readings))
+                assertEquals(fresh, geometry())
+                capture(root, "home-metrics-compact-historical")
+                evidence += "Both freshness deadlines preserved the graph position."
+
+                bindHomeMetrics(screen, plan, routes, 75123, 129456)
+                assertEquals("A long latency range stacks", LinearLayout.VERTICAL, readings.orientation)
+                val duplex = SessionPlan(AudioSource.MICROPHONE, true, peer.name)
+                bindHomeMetrics(screen, duplex, routes, 75, 129)
+                assertLabels(readings, "Latency", "Send latency", "Error")
+                assertEquals("Compact duplex readings stack", LinearLayout.VERTICAL, readings.orientation)
+            }
+            withScreen(200, 424, scale = 1.75f) { screen, _, _ ->
+                bindHomeMetrics(screen, SessionPlan(null, true, peer.name), LatencyRoutes(), 75, 129)
+                val readings = field<LinearLayout>(screen, "metricReadings")
+                assertEquals("Large text keeps the full-width stack", LinearLayout.VERTICAL, readings.orientation)
+                assertLabels(readings, "Latency", "Error", "0.0%")
+            }
+            withScreen(393, 424) { screen, _, _ ->
+                bindHomeMetrics(screen, SessionPlan(null, true, peer.name), LatencyRoutes(), 75, 129)
+                val readings = field<LinearLayout>(screen, "metricReadings")
+                assertEquals("Standard width keeps two columns", LinearLayout.HORIZONTAL, readings.orientation)
+                assertTrue("Standard columns stay equally distributed",
+                    kotlin.math.abs(readings.getChildAt(0).width - readings.getChildAt(2).width) <= 1)
+                assertLabels(readings, "Latency", "Error", "0.0%")
+            }
+            evidence += "Long latency, compact duplex and large text stacked. Standard width kept equal columns."
+            File(resultPath, "home-metrics-assertions.txt").writeText(evidence.joinToString("\n", postfix = "\n"))
+        } finally {
+            BridgeRuntime.desiredLink = prior
+        }
+    }
+
+    private fun bindHomeMetrics(screen: BridgeScreen, plan: SessionPlan, routes: LatencyRoutes,
+        lower: Long, upper: Long, freshMs: Long = 1400): Long {
+        BridgeRuntime.desiredLink = DesiredLink(peer, plan, true, true)
+        screen.bindDiscovery(DiscoveryUi(knownDevices = listOf(peer), selectedDevice = peer))
+        val instant = SystemClock.elapsedRealtime()
+        val now = System.nanoTime()
+        fun observation(route: Long) = longArrayOf(11, 1, route, now, now, now,
+            lower * 1_000_000L, upper * 1_000_000L, now + freshMs * 1_000_000L)
+        val stats = NativeStats("fixture-peer", 0, 670, 1, 1, 2, 0, 0, 230, 960, 9f, 0,
+            false, false, false, receiveObservation = observation(1),
+            sendObservation = plan.source?.let { observation(2) })
+        screen.render(BridgeSnapshot(phase = Phase.CONNECTED, plan = plan, stats = stats,
+            appliedLatencyRoutes = routes, sampledLatencyRoutes = routes, listener = ListenerPhase.LISTENING,
+            metricPollTime = MetricPollTime(instant, now)), false)
+        frames(8)
+        resize(screen.root, screen.root.width, screen.root.height)
+        return instant + freshMs
+    }
+
+    private fun metricHeightAt(reading: View, width: Int): Int {
+        reading.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        return reading.measuredHeight
+    }
+
     private fun remoteFixtureOwner(): RemoteMediaLink {
         val unsafeType = Class.forName("sun.misc.Unsafe")
         val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
@@ -786,8 +887,11 @@ class ReverbReleaseFixture {
             screen.bindDiscovery(DiscoveryUi(devices = listOf(peer), knownDevices = listOf(saved)))
             screen.bindPermissions(true, true, BackgroundUse.OPTIMIZED)
             screen.render(BridgeSnapshot(listener = ListenerPhase.LISTENING), pending = false)
-            resize(activity.window.decorView, width, height)
-            resize(screen.root, width, height)
+            val density = activity.resources.displayMetrics.density
+            val widthPx = (width * density).roundToInt()
+            val heightPx = (height * density).roundToInt()
+            resize(activity.window.decorView, widthPx, heightPx)
+            resize(screen.root, widthPx, heightPx)
             focus(screen.root)
             frames(32)
             run(screen, activity, actions)
