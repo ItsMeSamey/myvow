@@ -227,35 +227,37 @@ internal class BridgeScreen(
             val availableWidth = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
             val duplex = receiveLatency.view.visibility != View.GONE && sendLatency.view.visibility != View.GONE
             val standardWidth = availableWidth >= dp(256 * resources.configuration.fontScale)
-            val columnGap = dp(if (standardWidth) 14 else 8)
+            val preferredGap = dp(if (standardWidth) 14 else 8)
             val columns = when {
                 MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED -> null
-                duplex && standardWidth -> (availableWidth - columnGap) / 2
+                duplex && standardWidth -> (availableWidth - preferredGap) / 2 to preferredGap
                 duplex -> null
-                else -> compactLatencyWidth(availableWidth, columnGap)
+                else -> compactColumns(availableWidth, preferredGap, if (standardWidth) preferredGap else dp(4))
             }
             val params = metricReadingGap.layoutParams as LayoutParams
             orientation = if (columns == null) VERTICAL else HORIZONTAL
-            params.width = if (columns == null) 0 else columnGap
+            params.width = columns?.second ?: 0
             params.height = if (columns == null) dp(8) else 0
-            (latencyReadings.layoutParams as LayoutParams).width = columns ?: MATCH
+            (latencyReadings.layoutParams as LayoutParams).width = columns?.first ?: MATCH
             (errorRate.view.layoutParams as LayoutParams).width =
-                if (columns == null) MATCH else availableWidth - columnGap - columns
+                if (columns == null) MATCH else availableWidth - columns.second - columns.first
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
 
-        private fun compactLatencyWidth(availableWidth: Int, gap: Int): Int? {
+        private fun compactColumns(availableWidth: Int, preferredGap: Int, minimumGap: Int): Pair<Int, Int>? {
             val latency = if (receiveLatency.view.visibility == View.GONE) sendLatency else receiveLatency
             val leftMinimum = latency.columnWidth()
+            val rightMinimum = errorRate.columnWidth()
+            val gap = minOf(preferredGap, availableWidth - leftMinimum - rightMinimum)
+            if (gap < minimumGap) return null
             val contentWidth = availableWidth - gap
-            val leftMaximum = contentWidth - errorRate.columnWidth()
-            if (leftMinimum > leftMaximum) return null
+            val leftMaximum = contentWidth - rightMinimum
             val left = (contentWidth / 2).coerceIn(leftMinimum, leftMaximum)
             val columnHeight = maxOf(measureReading(latencyReadings, left),
                 measureReading(errorRate.view, contentWidth - left))
             val stackedHeight = measureReading(latencyReadings, availableWidth) +
                 measureReading(errorRate.view, availableWidth) + dp(8)
-            return left.takeIf { columnHeight < stackedHeight }
+            return (left to gap).takeIf { columnHeight < stackedHeight }
         }
 
         private fun measureReading(reading: View, width: Int): Int {
