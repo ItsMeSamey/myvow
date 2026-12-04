@@ -227,6 +227,130 @@ class ConnectionMetricsTest {
         assertNull(metrics.receiveLegend(32_600, 38_000_000_000))
     }
 
+    @Test fun cachedRouteRebindDoesNotAddAPointToAnySeries() {
+        for (withdrawn in latencySeries) {
+            val metrics = ConnectionMetrics()
+            val poll = stampedStats(50, 80, 10)
+            metrics.sample("peer", 1_000, 1_000_000_000, poll, receiveRoute, sendRoute, stamp(1_000))
+            val receive = receiveRoute.takeUnless { withdrawn == receiveSeries }
+            val send = sendRoute.takeUnless { withdrawn == sendSeries }
+            val rebound = metrics.sample("peer", 1_500, 1_500_000_000, poll, receive, send, stamp(1_000))!!
+
+            assertEquals("Receive points after withdrawing $withdrawn", listOf(listOf(1_000L to 50f)),
+                plotted(rebound, receiveSeries))
+            assertEquals("Send points after withdrawing $withdrawn", listOf(listOf(1_000L to 80f)),
+                plotted(rebound, sendSeries))
+            assertEquals(listOf(listOf(1_000L to 1f)), plotted(rebound, errorSeries))
+            assertEquals(listOf(1_000L, 1_500L), rebound.map { it.time })
+            assertFalse(rebound.last().hasMeasurement)
+            assertEquals(250L, metrics.errorLegend(1_500)!!.updateInMs)
+            assertNull(metrics.errorLegend(1_750))
+            val receiveLegend = metrics.receiveLegend(1_500, 1_500_000_000)
+            val sendLegend = metrics.sendLegend(1_500, 1_500_000_000)
+            assertEquals(if (withdrawn == receiveSeries) null else 50f, receiveLegend?.reading?.midpointMillis)
+            assertEquals(if (withdrawn == sendSeries) null else 80f, sendLegend?.reading?.midpointMillis)
+        }
+    }
+
+    @Test fun delayedWorkerPollAfterRebindUpdatesTheUnaffectedDirectionAndError() {
+        for (withdrawn in latencySeries) {
+            val metrics = ConnectionMetrics()
+            val first = stampedStats(50, 80, 10)
+            val receive = receiveRoute.takeUnless { withdrawn == receiveSeries }
+            val send = sendRoute.takeUnless { withdrawn == sendSeries }
+            metrics.sample("peer", 1_000, 1_000_000_000, first, receiveRoute, sendRoute, stamp(1_000))
+            metrics.sample("peer", 1_500, 1_500_000_000, first, receive, send, stamp(1_000))
+            metrics.sample("peer", 1_600, 1_600_000_000, stampedStats(60, 90, 20, id = 7), receive, send, stamp(1_400))
+
+            val backfilled = metrics.snapshot()
+            assertEquals("Error samples after the delayed poll", listOf(listOf(1_000L to 1f, 1_400L to 2f)),
+                plotted(backfilled, errorSeries))
+            assertEquals(listOf(1_000L, 1_400L, 1_500L), backfilled.map { it.time })
+            assertEquals(2f, metrics.errorLegend(1_600)!!.percent, 0f)
+            assertNull(metrics.errorLegend(2_150))
+
+            val ordinary = metrics.sample("peer", 1_800, 1_800_000_000, stampedStats(70, 100, 30, id = 8),
+                receive, send, stamp(1_700))!!
+            val rx = listOf(1_000L to 50f, 1_400L to 60f, 1_700L to 70f)
+            val tx = listOf(1_000L to 80f, 1_400L to 90f, 1_700L to 100f)
+            assertEquals(listOf(if (withdrawn == receiveSeries) rx.take(1) else rx), plotted(ordinary, receiveSeries))
+            assertEquals(listOf(if (withdrawn == sendSeries) tx.take(1) else tx), plotted(ordinary, sendSeries))
+            assertEquals(listOf(listOf(1_000L to 1f, 1_400L to 2f, 1_700L to 3f)), plotted(ordinary, errorSeries))
+            assertEquals(if (withdrawn == receiveSeries) null else 70f,
+                metrics.receiveLegend(1_800, 1_800_000_000)?.reading?.midpointMillis)
+            assertEquals(if (withdrawn == sendSeries) null else 100f,
+                metrics.sendLegend(1_800, 1_800_000_000)?.reading?.midpointMillis)
+        }
+    }
+
+    @Test fun reopeningTheSameRouteWaitsPastTheRouteChangeTimestamp() {
+        val metrics = ConnectionMetrics()
+        val latest = stampedStats(50, 80, 10)
+        metrics.sample("peer", 1_000, 1_000_000_000, latest, receiveRoute, sendRoute, stamp(1_000))
+        metrics.sample("peer", 1_500, 1_500_000_100, latest, receiveRoute, null, stamp(1_000))
+        metrics.sample("peer", 1_500, 1_500_000_800, latest, receiveRoute, sendRoute, stamp(1_000))
+        assertNull(metrics.sendLegend(1_500, 1_500_000_800))
+
+        val tied = metrics.sample("peer", 1_600, 1_600_000_000, stampedStats(60, 90, 20, id = 7),
+            receiveRoute, sendRoute, MetricPollTime(1_500, 1_500_000_800))!!
+        assertEquals(listOf(listOf(1_000L to 80f)), plotted(tied, sendSeries))
+        assertEquals(listOf(listOf(1_000L to 50f, 1_500L to 60f)), plotted(tied, receiveSeries))
+        assertNull(metrics.sendLegend(1_600, 1_600_000_000))
+
+        val after = metrics.sample("peer", 1_600, 1_600_000_000, stampedStats(70, 100, 30, id = 8),
+            receiveRoute, sendRoute, MetricPollTime(1_500, 1_500_000_801))!!
+        assertEquals(listOf(listOf(1_000L to 80f), listOf(1_500L to 100f)), plotted(after, sendSeries))
+        assertEquals(listOf(listOf(1_000L to 50f, 1_500L to 70f)), plotted(after, receiveSeries))
+        assertEquals(100f, metrics.sendLegend(1_600, 1_600_000_000)!!.reading.midpointMillis, 0f)
+    }
+
+    @Test fun routeMarkersAndBackfillsTrimAgainstTheLatestEventTime() {
+        val metrics = ConnectionMetrics()
+        val first = stampedStats(50, 80, 10)
+        metrics.sample("peer", 1_000, 1_000_000_000, first, receiveRoute, sendRoute, stamp(1_000))
+        val event = metrics.sample("peer", 31_500, 31_500_000_000, first, receiveRoute, null, stamp(1_000))!!
+        assertEquals(31_500L, event.single().time)
+        assertFalse(event.single().hasMeasurement)
+
+        val outside = metrics.sample("peer", 31_600, 31_600_000_000, stampedStats(60, 90, 20, id = 7),
+            receiveRoute, null, stamp(1_400))!!
+        assertEquals(listOf(31_500L), outside.map { it.time })
+        for (series in ConnectionMetricGraph.Series.entries) assertTrue(plotted(outside, series).isEmpty())
+
+        val inside = metrics.sample("peer", 31_600, 31_600_000_000, stampedStats(70, 100, 30, id = 8),
+            receiveRoute, null, stamp(1_800))!!
+        assertEquals(listOf(1_800L, 31_500L), inside.map { it.time })
+        assertEquals(listOf(listOf(1_800L to 70f)), plotted(inside, receiveSeries))
+        assertEquals(listOf(listOf(1_800L to 3f)), plotted(inside, errorSeries))
+        assertNull(metrics.receiveLegend(31_600, 31_600_000_000))
+        assertNull(metrics.errorLegend(31_600))
+    }
+
+    @Test fun workerClockBreakWithdrawsOldEvidenceEvenAfterARouteRebind() {
+        val metrics = ConnectionMetrics()
+        val first = stampedStats(50, 80, 10)
+        val before = metrics.sample("peer", 1_000, 1_000_000_000, first, receiveRoute, sendRoute, stamp(1_000))!!.single()
+        metrics.sample("peer", 1_500, 1_500_000_000, first, receiveRoute, null, stamp(1_000))
+        val broken = stats(0f, 20, receive = stampedReading(60, id = 7), send = longArrayOf(3, 5, 5))
+        val late = metrics.sample("peer", 1_600, 1_600_000_000, broken, receiveRoute, null, stamp(1_400))!!
+
+        assertNull(sendSeries.read(before))
+        assertTrue(plotted(late, sendSeries).isEmpty())
+        assertEquals(listOf(listOf(1_000L to 50f, 1_400L to 60f)), plotted(late, receiveSeries))
+        assertEquals(listOf(listOf(1_000L to 1f, 1_400L to 2f)), plotted(late, errorSeries))
+    }
+
+    @Test fun aRewindInTheUnstampedCallerClockRestartsHistory() {
+        val metrics = ConnectionMetrics()
+        metrics.sample("peer", 1_200, 1_200_000_000, stampedStats(50, 80, 10), receiveRoute, sendRoute)
+        val rewound = metrics.sample("peer", 1_100, 1_100_000_000, stampedStats(60, 90, 20), receiveRoute, sendRoute)!!
+
+        assertEquals(listOf(1_100L), rewound.map { it.time })
+        assertEquals(listOf(listOf(1_100L to 60f)), plotted(rewound, receiveSeries))
+        assertEquals(listOf(listOf(1_100L to 90f)), plotted(rewound, sendSeries))
+        assertEquals(listOf(listOf(1_100L to 2f)), plotted(rewound, errorSeries))
+    }
+
     @Test fun queuedPollFromBeforeTheUiPauseCannotReopenThePreviousTrace() {
         val metrics = ConnectionMetrics()
         fun poll(at: Long, delivered: Long) = metrics.sample("peer", delivered, delivered * 1_000_000,
@@ -256,7 +380,7 @@ class ConnectionMetricsTest {
         assertEquals(before, metrics.snapshot())
         // Rebinding the same counters after a direction change does not renew the Error label.
         metrics.sample("peer", 1_800, 4_800_000_000, receipt, receiveRoute, null, stamp)
-        assertEquals(1_000L, metrics.snapshot().last().errorTime)
+        assertEquals(listOf(listOf(1_000L to 0f)), plotted(metrics.snapshot(), errorSeries))
         assertNull(metrics.errorLegend(1_800))
         metrics.sample("peer", 2_100, 5_100_000_000, stats(4f, 125), receiveRoute, null,
             MetricPollTime(2_000, 5_000_000_000))
@@ -418,6 +542,22 @@ class ConnectionMetricsTest {
 
     private fun reading(lower: Long, upper: Long, expires: Long, originNs: Long = 0) =
         AudioLatencyReading.fromNative(observation(lower, upper, expires, originNs), LatencyDirection.RECEIVE)
+
+    private val receiveSeries = ConnectionMetricGraph.Series.RECEIVE_LATENCY
+    private val sendSeries = ConnectionMetricGraph.Series.SEND_LATENCY
+    private val errorSeries = ConnectionMetricGraph.Series.ERROR_RATE
+    private val latencySeries = listOf(receiveSeries, sendSeries)
+
+    private fun plotted(samples: List<ConnectionMetricSample>, series: ConnectionMetricGraph.Series) =
+        metricGraphRuns(samples, series.read).map { run -> run.map { it.time to it.value } }
+
+    private fun stamp(elapsedMs: Long) = MetricPollTime(elapsedMs, elapsedMs * 1_000_000)
+
+    private fun stampedReading(millis: Long, id: Long) =
+        observation(millis * 1_000_000, millis * 1_000_000, 2_500_000_000, 1_000_000_000, id)
+
+    private fun stampedStats(receive: Long, send: Long, error: Int, id: Long = 6) =
+        stats(0f, error, receive = stampedReading(receive, id), send = stampedReading(send, id))
 
     private fun stats(
         rttMs: Float,

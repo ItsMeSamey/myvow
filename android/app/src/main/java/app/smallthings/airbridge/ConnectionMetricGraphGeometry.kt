@@ -10,9 +10,15 @@ internal data class MetricGraphPoint(
     val nativeScope: LatencyScope? = null,
 )
 
+internal fun interface MetricGraphReader {
+    operator fun invoke(sample: ConnectionMetricSample): MetricGraphPoint?
+
+    // A participating row without a point ends a run. Other rows leave it alone.
+    fun includes(sample: ConnectionMetricSample): Boolean = true
+}
+
 // Cached tangents can outlive the deque row from which their predecessor was drawn.
-internal fun MetricGraphPoint.isStillPlotted(read: (ConnectionMetricSample) -> MetricGraphPoint?) =
-    sample?.let(read) != null
+internal fun MetricGraphPoint.isStillPlotted(read: MetricGraphReader) = sample?.let(read::invoke) != null
 
 internal data class MetricGraphControl(
     val value: Float,
@@ -40,11 +46,12 @@ internal fun metricGraphErrorScale(peak: Float, previous: Float): Float =
 
 internal fun metricGraphRuns(
     samples: List<ConnectionMetricSample>,
-    read: (ConnectionMetricSample) -> MetricGraphPoint?,
+    read: MetricGraphReader,
 ): List<List<MetricGraphPoint>> {
     val runs = ArrayList<List<MetricGraphPoint>>()
     var run = ArrayList<MetricGraphPoint>()
     for (sample in samples) {
+        if (!read.includes(sample)) continue
         val point = read(sample)
         val previous = run.lastOrNull()
         // Active stats are polled every 200 ms. A longer interruption leaves a visible gap.

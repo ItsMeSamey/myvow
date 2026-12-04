@@ -121,6 +121,9 @@ internal data class ConnectionMetricSample(
     val errorTime: Long = time,
     private val receiveEpoch: ChartClockEpoch? = null,
     private val sendEpoch: ChartClockEpoch? = null,
+    val receiveUpdated: Boolean = true,
+    val sendUpdated: Boolean = true,
+    val errorUpdated: Boolean = true,
 ) {
     val receiveLatency get() = polledReceiveLatency?.takeIf { receiveEpoch?.supports(it) != false }
     val sendLatency get() = polledSendLatency?.takeIf { sendEpoch?.supports(it) != false }
@@ -141,6 +144,9 @@ internal class ConnectionMetrics {
     private var peer: String? = null
     private var lastStats: NativeStats? = null
     private var lastPoll: MetricPollTime? = null
+    private var latestObservation: ConnectionMetricSample? = null
+    private var receiveRouteChangedAt: MetricPollTime? = null
+    private var sendRouteChangedAt: MetricPollTime? = null
     private val receiveClock = ChartClockHistory()
     private val sendClock = ChartClockHistory()
     private var lastReceive: HistoricalLatency? = null
@@ -152,13 +158,13 @@ internal class ConnectionMetrics {
     fun snapshot(): List<ConnectionMetricSample> = history.toList()
 
     fun receiveLegend(now: Long, nowNs: Long) =
-        legend(history.lastOrNull()?.receiveLatency, lastReceive, now, nowNs)
+        legend(latestObservation?.receiveLatency, lastReceive, now, nowNs)
 
     fun sendLegend(now: Long, nowNs: Long) =
-        legend(history.lastOrNull()?.sendLatency, lastSend, now, nowNs)
+        legend(latestObservation?.sendLatency, lastSend, now, nowNs)
 
     fun errorLegend(now: Long): ErrorLegend? {
-        val sample = history.lastOrNull() ?: return null
+        val sample = latestObservation ?: return null
         val value = sample.errorRate ?: return null
         val age = now - sample.errorTime
         return if (age in 0L until ERROR_FRESH_MS) ErrorLegend(value, ERROR_FRESH_MS - age) else null
@@ -179,6 +185,7 @@ internal class ConnectionMetrics {
     fun suspendPresentation(now: Long) {
         if (peer == null || paused) return
         paused = true
+        latestObservation = null
         forgetPreviousLatency()
         record(ConnectionMetricSample(now))
     }
@@ -189,6 +196,9 @@ internal class ConnectionMetrics {
         peer = null
         lastStats = null
         lastPoll = null
+        latestObservation = null
+        receiveRouteChangedAt = null
+        sendRouteChangedAt = null
         receiveClock.clear()
         sendClock.clear()
         forgetPreviousLatency()
@@ -203,6 +213,7 @@ internal class ConnectionMetrics {
             history.removeLast()
         }
         paused = true
+        latestObservation = null
         forgetPreviousLatency()
         record(ConnectionMetricSample(now))
         return snapshot()
@@ -215,31 +226,34 @@ internal class ConnectionMetrics {
         val last = lastStats
         val cached = tracks(id) && last === stats
         val previous = history.lastOrNull()
-        if (pollTime != null && cached && (paused || (previous?.receiveRoute === receiveRoute &&
-                previous?.sendRoute === sendRoute))) return null
+        if (pollTime != null && cached) return rebind(MetricPollTime(now, nowNs), receiveRoute, sendRoute)
 
-        // A poll belongs at collection time, even when several UI callbacks drain together.
-        // A later rebind that changes routing is a distinct presentation event.
-        val observed = if (cached) null else pollTime
+        val observed = pollTime
         val at = observed?.elapsedMs ?: now
         val atNs = observed?.monotonicNs ?: nowNs
-        if (observed != null && tracks(id) && previous != null &&
-            (at < previous.time || (paused && at == previous.time) || lastPoll?.let {
-                at == it.elapsedMs && atNs < it.monotonicNs
-            } == true)) return null
-        val receive = stats.receiveLatency?.takeIf { receiveRoute != null && it.isFresh(atNs) }
-        val send = stats.sendLatency?.takeIf { sendRoute != null && it.isFresh(atNs) }
+        val samePeer = tracks(id)
+        val latest = latestObservation
+        // Order worker polls against earlier observations and the pause boundary. Route
+        // changes are separate events, so a delayed poll can still update unaffected series.
+        if (observed != null && samePeer && (
+                (latest != null && at < latest.time) || (paused && previous != null && at <= previous.time) ||
+                lastPoll?.let { at < it.elapsedMs || (at == it.elapsedMs && atNs < it.monotonicNs) } == true
+            )) return null
+        val receiveUpdated = observed == null || !samePeer || !observed.atOrBefore(receiveRouteChangedAt)
+        val sendUpdated = observed == null || !samePeer || !observed.atOrBefore(sendRouteChangedAt)
+        val receive = stats.receiveLatency?.takeIf { receiveUpdated && receiveRoute != null && it.isFresh(atNs) }
+        val send = stats.sendLatency?.takeIf { sendUpdated && sendRoute != null && it.isFresh(atNs) }
         // These are historical legend values. They never supply graph points.
         val oldReceive = lastReceive
         val oldSend = lastSend
         lastReceive = oldReceive?.takeIf { it.onCurrentRoute(receiveRoute, stats.receiveScope, stats.receiveLatency) }
         lastSend = oldSend?.takeIf { it.onCurrentRoute(sendRoute, stats.sendScope, stats.sendLatency) }
         if (cached) {
-            // Re-observing the runtime replays its cached snapshot before the next stats poll.
+            // Without a worker timestamp, keep qualifying the snapshot at the caller's time.
             if (paused || (oldReceive === lastReceive && oldSend === lastSend &&
-                    previous?.let { it.receiveLatency == receive && it.sendLatency == send } == true)) return null
+                    latest?.let { it.receiveLatency == receive && it.sendLatency == send } == true)) return null
         }
-        if (!tracks(id) || previous?.let { at < it.time } == true) {
+        if (!samePeer || (observed == null && previous != null && at < previous.time)) {
             clear()
             peer = id
         } else if (!paused && last != null && (stats.peer != last.peer || stats.sentPackets < last.sentPackets ||
@@ -256,16 +270,44 @@ internal class ConnectionMetrics {
         val receiveEpoch = if (cached) receiveClock.current else receiveClock.observe(stats.receiveScope, stats.receiveLatency)
         val sendEpoch = if (cached) sendClock.current else sendClock.observe(stats.sendScope, stats.sendLatency)
         val current = ConnectionMetricSample(at, receive, send, errors, receiveRoute, sendRoute,
-            pollTime?.elapsedMs ?: at, receiveEpoch, sendEpoch)
+            receiveEpoch = receiveEpoch, sendEpoch = sendEpoch, receiveUpdated = receiveUpdated, sendUpdated = sendUpdated)
         if (!cached) {
             // Native qualified the observation while taking this snapshot. It can expire
             // before the worker stamps the poll and still be genuine historical evidence.
-            lastReceive = remember(stats.receiveLatency, receiveRoute, lastReceive, at, atNs)
-            lastSend = remember(stats.sendLatency, sendRoute, lastSend, at, atNs)
+            if (receiveUpdated) lastReceive = remember(stats.receiveLatency, receiveRoute, lastReceive, at, atNs)
+            if (sendUpdated) lastSend = remember(stats.sendLatency, sendRoute, lastSend, at, atNs)
         }
+        latestObservation = current
         record(current)
         return snapshot()
     }
+
+    private fun rebind(at: MetricPollTime, receiveRoute: Any?, sendRoute: Any?): List<ConnectionMetricSample>? {
+        val current = latestObservation ?: return null
+        val receiveChanged = current.receiveRoute !== receiveRoute
+        val sendChanged = current.sendRoute !== sendRoute
+        if (!receiveChanged && !sendChanged) return null
+        if (receiveChanged) {
+            receiveRouteChangedAt = at
+            lastReceive = null
+        }
+        if (sendChanged) {
+            sendRouteChangedAt = at
+            lastSend = null
+        }
+        latestObservation = current.copy(
+            polledReceiveLatency = current.receiveLatency.takeUnless { receiveChanged },
+            polledSendLatency = current.sendLatency.takeUnless { sendChanged },
+            receiveRoute = receiveRoute, sendRoute = sendRoute,
+        )
+        record(ConnectionMetricSample(at.elapsedMs, receiveRoute = receiveRoute, sendRoute = sendRoute,
+            receiveUpdated = receiveChanged, sendUpdated = sendChanged, errorUpdated = false))
+        return snapshot()
+    }
+
+    // When a route and worker stamp tie, wait for a later observation to reopen the trace.
+    private fun MetricPollTime.atOrBefore(change: MetricPollTime?) = change != null &&
+        (elapsedMs < change.elapsedMs || (elapsedMs == change.elapsedMs && monotonicNs <= change.monotonicNs))
 
     private fun HistoricalLatency.onCurrentRoute(appRoute: Any?, nativeScope: LatencyScope?, reissued: AudioLatencyReading?) =
         route === appRoute && (reading.event.scope == nativeScope || reading.samePresentation(reissued))
@@ -294,12 +336,16 @@ internal class ConnectionMetrics {
     }
 
     private fun record(sample: ConnectionMetricSample) {
-        val last = history.lastOrNull()
+        val index = if (history.lastOrNull()?.let { sample.time < it.time } == true) {
+            history.indexOfLast { it.time <= sample.time } + 1
+        } else history.size
+        val last = history.getOrNull(index - 1)
         // Different observations in one chart millisecond can break just one trace.
         if (last != null && last.receiveRoute === sample.receiveRoute && last.sendRoute === sample.sendRoute &&
             last == sample) return
-        history.addLast(sample)
-        while (history.size > MAX_SAMPLES || history.first().time < sample.time - METRIC_HISTORY_MS) history.removeFirst()
+        history.add(index, sample)
+        val oldest = history.last().time - METRIC_HISTORY_MS
+        while (history.size > MAX_SAMPLES || history.first().time < oldest) history.removeFirst()
     }
 
     private companion object {

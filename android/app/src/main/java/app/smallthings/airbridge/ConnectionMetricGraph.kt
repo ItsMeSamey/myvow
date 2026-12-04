@@ -18,10 +18,22 @@ internal class ConnectionMetricGraph(
     private val errorColor: Int,
     private val guide: Int,
 ) : View(context) {
-    enum class Series(val dashDp: Float, val read: (ConnectionMetricSample) -> MetricGraphPoint?) {
-        RECEIVE_LATENCY(0f, { sample -> sample.receiveLatency?.let { it.point(sample, sample.receiveRoute) } }),
-        SEND_LATENCY(8f, { sample -> sample.sendLatency?.let { it.point(sample, sample.sendRoute) } }),
-        ERROR_RATE(4f, { sample -> sample.errorRate?.let { MetricGraphPoint(sample.errorTime, it, sample = sample) } }),
+    enum class Series(
+        val dashDp: Float,
+        participates: (ConnectionMetricSample) -> Boolean,
+        point: (ConnectionMetricSample) -> MetricGraphPoint?,
+    ) {
+        RECEIVE_LATENCY(0f, ConnectionMetricSample::receiveUpdated,
+            { sample -> sample.receiveLatency?.let { it.point(sample, sample.receiveRoute) } }),
+        SEND_LATENCY(8f, ConnectionMetricSample::sendUpdated,
+            { sample -> sample.sendLatency?.let { it.point(sample, sample.sendRoute) } }),
+        ERROR_RATE(4f, ConnectionMetricSample::errorUpdated,
+            { sample -> sample.errorRate?.let { MetricGraphPoint(sample.errorTime, it, sample = sample) } });
+
+        val read = object : MetricGraphReader {
+            override fun includes(sample: ConnectionMetricSample) = participates(sample)
+            override fun invoke(sample: ConnectionMetricSample) = point(sample)
+        }
     }
 
     private data class Knot(val predecessor: MetricGraphPoint?, val phase: Float)
@@ -31,6 +43,7 @@ internal class ConnectionMetricGraph(
         val interval = Path()
         val markers = Path()
         val dashes = Path()
+        var leadingSample: ConnectionMetricSample? = null
         var knots: Map<ConnectionMetricSample, Knot> = emptyMap()
         var phaseScale = 0f
     }
@@ -47,7 +60,6 @@ internal class ConnectionMetricGraph(
     private val dashSegment = Path()
     private val dashMeasure = PathMeasure()
     private var history = emptyList<ConnectionMetricSample>()
-    private var leadingSample: ConnectionMetricSample? = null
     private var receiveEnabled = false
     private var sendEnabled = false
     private var pausedAt: Long? = null
@@ -65,11 +77,13 @@ internal class ConnectionMetricGraph(
         if (receiveEnabled != receive || sendEnabled != send || samples.isEmpty()) latencyScale = MIN_LATENCY_SCALE
         val first = samples.firstOrNull()
         val previousIndex = history.indexOfFirst { it === first }
-        // Keep one point before the window so the existing stroke leaves through the clip edge.
-        leadingSample = when (previousIndex) {
-            -1 -> null
-            0 -> leadingSample
-            else -> history[previousIndex - 1]
+        // Keep the last participating row before the window for each trace's clip edge.
+        for (trace in listOf(receiveTrace, sendTrace, errorTrace)) {
+            trace.leadingSample = when (previousIndex) {
+                -1 -> null
+                0 -> trace.leadingSample
+                else -> history.subList(0, previousIndex).lastOrNull(trace.series.read::includes) ?: trace.leadingSample
+            }
         }
         history = samples
         receiveEnabled = receive
@@ -172,7 +186,7 @@ internal class ConnectionMetricGraph(
         trace.knots = knots
         val dashLength = trace.series.dashDp * density
         // A support point is geometry only and must have been drawn at the same scale.
-        val support = leadingSample?.takeIf { keepPhase && previous.containsKey(it) }
+        val support = trace.leadingSample?.takeIf { keepPhase && previous.containsKey(it) }
         val samples = if (support != null) listOf(support) + history else history
         val runs = metricGraphRuns(samples, trace.series.read)
         for (run in runs) {
