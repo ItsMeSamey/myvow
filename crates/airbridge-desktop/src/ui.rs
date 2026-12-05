@@ -3483,7 +3483,10 @@ mod tests {
                 terminal.draw(|frame| view.draw_at(frame, &mut app, &service, at)).unwrap();
                 let after = terminal.backend().buffer();
                 assert_eq!(header_y(after), second_header_y, "{width} columns");
-                assert_eq!(player_hits(&view, 18), second_hits, "{width} columns");
+                assert!(
+                    player_hits(&view, 18) == second_hits,
+                    "Player B hit regions changed at {width} columns on step {step} (via About: {via_about})",
+                );
                 assert!(player_hits(&view, 17).is_empty());
                 assert_eq!(after[first_play].symbol(), "▶");
                 assert!(after[first_play].modifier.contains(Modifier::DIM));
@@ -3618,7 +3621,10 @@ mod tests {
 
                 let after = terminal.backend().buffer();
                 assert_eq!(row_with(after, "Player B"), b_header);
-                assert_eq!(second_hits(&view), b_hits);
+                assert!(
+                    second_hits(&view) == b_hits,
+                    "Player B hit regions changed at {width} columns (position: {position:?}, duration: {duration:?})",
+                );
                 assert_eq!(after[first_play].symbol(), "▶");
                 assert!(after[first_play].modifier.contains(Modifier::DIM));
                 assert!(view.hit_at(first_play.0, first_play.1).is_none());
