@@ -242,6 +242,9 @@ impl ZeroLossRttDecisions {
 pub struct AudioEvidence {
     #[cfg(target_os = "linux")]
     pub(crate) sent_loss: Option<((SendCodec, u32), crate::SenderLossDiagnostic)>,
+    // Successful codec primary handoffs over the session lifetime.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) codec_primary_packets: u64,
     // Successful socket handoffs, including fixed IP/UDP headers, encryption,
     // codec headers and timing tags; excludes link-layer and control traffic.
     pub(crate) primary_wire_bytes: u64,
@@ -453,6 +456,12 @@ impl fmt::Display for AudioDiagnostic {
             self.evidence.render_pcm_frames, self.evidence.render_starved_frames,
             self.evidence.render_priming_frames, self.totals.underruns, self.totals.capture_drops,
             self.totals.playback_drops,
+        )?;
+        #[cfg(not(target_os = "android"))]
+        write!(
+            f,
+            " tx_codec_primary_packets_total={}",
+            self.evidence.codec_primary_packets,
         )?;
         if self.evidence.render_startup_discarded_frames != 0 {
             write!(f, " render_startup_discarded_frames_total={}",

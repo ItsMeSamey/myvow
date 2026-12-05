@@ -353,6 +353,8 @@ impl Artwork {
             o.expires.get_or_insert(now + TRANSFER_LIMIT);
             o.tries = (tries + 1).min(MAX_RETRY_STEP);
             o.due = Some(now + RETRY * u32::from(o.tries));
+        } else {
+            o.due = Some(now + SPACING);
         }
     }
 
@@ -623,6 +625,113 @@ mod tests {
                 }
             }
             assert_eq!(rx.get(3).as_deref(), Some(image.as_slice()));
+        }
+    }
+
+    // Refusing a chunk can move its due time, but cannot commit a wire attempt.
+    fn refused_chunk(tx: &mut Artwork, id: u32, now: Instant) -> Packet {
+        let state = |o: &Outgoing| {
+            (
+                o.bytes.clone(),
+                o.first_revision,
+                o.generation,
+                o.offset,
+                o.tries,
+                o.expires,
+            )
+        };
+        let before = state(&tx.outgoing[&id]);
+        let generation = tx.generation;
+        let mut attempted = None;
+        tx.transmit(now, |chunk| {
+            assert_eq!(chunk.kind, Kind::Artwork);
+            assert_eq!(chunk.body[..4], id.to_le_bytes());
+            attempted = Some(chunk);
+            false
+        });
+        assert_eq!(state(&tx.outgoing[&id]), before);
+        assert_eq!(tx.generation, generation);
+        assert_eq!(tx.paced, Some(now + SPACING));
+        attempted.unwrap()
+    }
+
+    #[test]
+    fn refused_single_cover_retries_the_same_chunk_at_the_next_pacing_slot() {
+        let (mut tx, mut rx) = transfer(IMAGE);
+        let now = Instant::now();
+        let refused = refused_chunk(&mut tx, 3, now);
+        assert_eq!(tx.deadline(now), Some(now + SPACING));
+        assert!(packet(&mut tx, now + SPACING - Duration::from_nanos(1)).is_none());
+        let retried = packet(&mut tx, now + SPACING).unwrap();
+        assert_eq!(&retried.body[..retried.len], &refused.body[..refused.len]);
+        assert_eq!(ingest(&mut rx, &retried, now + SPACING), (true, false));
+    }
+
+    #[test]
+    fn refused_cover_yields_to_an_overdue_peer_and_restarts_only_after_acceptance() {
+        for (a, b) in [(3u32, 7u32), (7, 3)] {
+            let mut tx = Artwork::default();
+            let mut rx = Artwork::default();
+            let rows = [player(a, "First"), player(b, "Second")];
+            rx.snapshot(10, &[], &rows);
+            tx.publish(a, Some(IMAGE), 10).unwrap();
+            tx.publish(b, Some(IMAGE), 10).unwrap();
+            let start = Instant::now();
+            tx.capability(true, start);
+            rx.capability(true, start);
+            tx.confirmed(10);
+            // Distinct scheduler deadlines, independent of clock resolution and player ID.
+            tx.outgoing.get_mut(&a).unwrap().due = Some(start);
+            tx.outgoing.get_mut(&b).unwrap().due = Some(start + SPACING);
+            let first = packet(&mut tx, start).unwrap();
+            assert_eq!(ingest(&mut rx, &first, start), (true, false));
+            let old_ack = packet(&mut rx, start).unwrap();
+            assert!(receive_receipt(&mut tx, &old_ack, start));
+
+            let expiry = tx.outgoing[&a].expires.unwrap();
+            let now = expiry - SPACING - SPACING / 2;
+            let refused = refused_chunk(&mut tx, a, now);
+            assert_eq!(refused.body[4..12], first.body[4..12]);
+            assert_eq!(refused.body[22..24], (CHUNK as u16).to_le_bytes());
+            let next = now + SPACING;
+            assert!(next < expiry);
+            let other = packet(&mut tx, next).unwrap();
+            assert_eq!(other.body[..4], b.to_le_bytes());
+            assert_eq!(ingest(&mut rx, &other, next), (true, false));
+            let other_ack = packet(&mut rx, next).unwrap();
+
+            let now = next + SPACING;
+            assert!(now > expiry);
+            let proposed = refused_chunk(&mut tx, a, now);
+            assert_ne!(proposed.body[4..12], first.body[4..12]);
+            assert_eq!(proposed.body[22..24], 0u16.to_le_bytes());
+            let now = now + SPACING;
+            let accepted = packet(&mut tx, now).unwrap();
+            assert_eq!(
+                &accepted.body[..accepted.len],
+                &proposed.body[..proposed.len]
+            );
+            assert_eq!(tx.generation.to_le_bytes(), accepted.body[4..12]);
+            assert!(!receive_receipt(&mut tx, &old_ack, now));
+            assert_eq!(ingest(&mut rx, &accepted, now), (true, false));
+            let ack = packet(&mut rx, now).unwrap();
+            assert!(receive_receipt(&mut tx, &ack, now));
+
+            let mut now = now + SPACING;
+            for id in [a, b] {
+                if id == b {
+                    assert!(receive_receipt(&mut tx, &other_ack, now));
+                }
+                let last = packet(&mut tx, now).unwrap();
+                assert_eq!(last.body[..4], id.to_le_bytes());
+                assert_eq!(ingest(&mut rx, &last, now), (true, true));
+                let final_ack = packet(&mut rx, now).unwrap();
+                assert!(receive_receipt(&mut tx, &final_ack, now));
+                assert!(!receive_receipt(&mut tx, &final_ack, now));
+                assert_eq!(rx.get(id).as_deref(), Some(IMAGE));
+                now += SPACING;
+            }
+            assert_eq!(tx.deadline(now), None);
         }
     }
 

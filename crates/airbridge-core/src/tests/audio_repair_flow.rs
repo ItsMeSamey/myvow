@@ -645,6 +645,30 @@ fn local_refusal_can_deliver_the_last_note_or_its_quiet_lc3_tail_once() {
             wire_bytes as u64
         );
         assert_eq!(s.audio_evidence.repeat_packets.load(Ordering::Relaxed), 0);
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let primary_packets = delivered.len() as u64;
+            assert_eq!(
+                session.audio_evidence().codec_primary_packets,
+                primary_packets,
+            );
+            s.record_silence_handoff(true, peer.addr, silence_run::PING_SPAN_BYTES);
+            s.record_silence_handoff(false, peer.addr, silence_run::PING_SPAN_BYTES);
+            let stats = Stats {
+                peer: Some(peer.addr),
+                ..session.stats()
+            };
+            let evidence = session.audio_evidence();
+            assert_eq!(stats.sent_packets, primary_packets + 1);
+            assert_eq!(evidence.codec_primary_packets, primary_packets);
+            let row = AudioDiagnostics::default()
+                .observe(Instant::now(), &stats, evidence, false)
+                .unwrap()
+                .to_string();
+            let expected = format!("tx_codec_primary_packets_total={primary_packets}");
+            assert!(row.split_whitespace().any(|field| field == expected));
+        }
     }
 }
 

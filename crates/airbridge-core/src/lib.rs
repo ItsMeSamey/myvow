@@ -533,6 +533,8 @@ struct AudioEvidenceCounters {
     sent_loss: Mutex<Option<(SentEncoding, SenderLossDiagnostic)>>,
     #[cfg(target_os = "linux")]
     sent_loss_current: AtomicBool,
+    #[cfg(not(target_os = "android"))]
+    codec_primary_packets: AtomicU64,
     primary_wire_bytes: AtomicU64,
     history_payload_bytes: AtomicU64,
     repeat_wire_bytes: AtomicU64,
@@ -722,6 +724,8 @@ impl AudioEvidenceCounters {
         let mut evidence = AudioEvidence {
             #[cfg(target_os = "linux")]
             sent_loss,
+            #[cfg(not(target_os = "android"))]
+            codec_primary_packets: self.codec_primary_packets.load(Ordering::Relaxed),
             primary_wire_bytes: self.primary_wire_bytes.load(Ordering::Relaxed),
             history_payload_bytes: self.history_payload_bytes.load(Ordering::Relaxed),
             repeat_wire_bytes: self.repeat_wire_bytes.load(Ordering::Relaxed),
@@ -3624,6 +3628,10 @@ fn transmit_with_clock_guarded(
                     if signal {
                         s.sent_signal.fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(not(target_os = "android"))]
+                    s.audio_evidence
+                        .codec_primary_packets
+                        .fetch_add(1, Ordering::Relaxed);
                     s.sent.fetch_add(1, Ordering::Relaxed);
                     #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
                     if stamp.is_some() && matches!(kind, Kind::TaggedLc3 | Kind::AfterSilence) {

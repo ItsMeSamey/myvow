@@ -401,9 +401,9 @@ enum Value {
     },
     Capture {
         peer_id: String,
+        link_id: Option<String>,
         name: Option<String>,
         duplex: bool,
-        saved: bool,
     },
     PlaybackGain {
         peer_id: String,
@@ -1349,6 +1349,7 @@ impl App {
             | (error_was_current != error_is_current)
             | self.update_state(state, now)
             | self.refresh_codec_picker()
+            | self.refresh_source_picker()
     }
 
     pub fn clear_daemon(&mut self) -> bool {
@@ -2130,6 +2131,62 @@ impl App {
         changed
     }
 
+    fn refresh_source_picker(&mut self) -> bool {
+        let hidden = matches!(self.overlay, Some(Overlay::Help));
+        let overlay = if hidden {
+            &self.help_return
+        } else {
+            &self.overlay
+        };
+        let Some(Overlay::Picker(old)) = overlay else {
+            return false;
+        };
+        if old.title != "Source" {
+            return false;
+        }
+        let next = self.picker(Field::Capture).filter(|next| {
+            // Pointer hits carry row indices. Keep the picker only while every
+            // row still refers to the same source on the same target.
+            old.choices.len() == next.choices.len()
+                && old.choices.iter().zip(&next.choices).all(|(a, b)| {
+                    match (&a.value, &b.value) {
+                        (
+                            Value::Capture {
+                                peer_id,
+                                link_id,
+                                name,
+                                ..
+                            },
+                            Value::Capture {
+                                peer_id: new_peer,
+                                link_id: new_link,
+                                name: new_name,
+                                ..
+                            },
+                        ) => peer_id == new_peer && link_id == new_link && name == new_name,
+                        _ => false,
+                    }
+                })
+        });
+        let (overlay, changed) = match next {
+            Some(mut next) => {
+                next.index = old.index;
+                let changed = old.original != next.original
+                    || old.choices.iter().zip(&next.choices).any(|(a, b)| {
+                        a.value != b.value || a.label != b.label || a.detail != b.detail
+                    });
+                (Some(Overlay::Picker(next)), changed)
+            }
+            None => (None, true),
+        };
+        if hidden {
+            self.help_return = overlay;
+        } else {
+            self.overlay = overlay;
+        }
+        changed
+    }
+
     pub fn finish_preference_edit(&mut self, action: &QueuedAction) -> bool {
         let Some(attempt) = action.preference_attempt else {
             return false;
@@ -2684,6 +2741,7 @@ impl App {
                 attempt,
                 confirm_until: None,
             });
+            self.refresh_source_picker();
         }
     }
 
@@ -3141,6 +3199,7 @@ impl App {
         };
         self.overlay_scroll.reset();
         self.refresh_codec_picker();
+        self.refresh_source_picker();
     }
 
     pub fn help(&mut self) {
@@ -3457,13 +3516,21 @@ impl App {
     fn picker(&self, field: Field) -> Option<Picker> {
         let (title, choices, current): (_, Vec<_>, _) = match field {
             Field::Capture => {
-                let peer_id = &self.peer_audio_device()?.id;
+                if self.page != Page::PeerAudio || !self.peer_audio_source_visible() {
+                    return None;
+                }
+                let (peer_id, link_id) = self.peer_audio_target()?;
+                if link_id.is_none()
+                    && (!self.can_select_device() || self.saved_device(peer_id).is_none())
+                {
+                    return None;
+                }
                 let direction = self.peer_audio_direction();
                 let capture_value = |name| Value::Capture {
-                    peer_id: peer_id.clone(),
+                    peer_id: peer_id.to_owned(),
+                    link_id: link_id.map(str::to_owned),
                     name,
                     duplex: direction == Direction::Duplex,
-                    saved: self.saved_audio_peer.is_some(),
                 };
                 (
                     "Source",
@@ -3650,6 +3717,7 @@ impl App {
     }
 
     pub fn choose(&mut self, index: usize) {
+        self.refresh_source_picker();
         let Some(Overlay::Picker(picker)) = &self.overlay else {
             return;
         };
@@ -3664,7 +3732,7 @@ impl App {
                 peer_id,
                 name,
                 duplex,
-                saved: true,
+                link_id: None,
             } => DaemonCommand::SetSavedPeerAudio {
                 peer_id,
                 edit: SavedAudioEdit::Source { name, duplex },
@@ -3673,7 +3741,7 @@ impl App {
                 peer_id,
                 name,
                 duplex,
-                saved: false,
+                link_id: Some(_),
             } => DaemonCommand::SetPeerInput {
                 peer_id,
                 name,
@@ -8753,7 +8821,17 @@ mod tests {
             id: "second".into(),
             ..first.clone()
         };
+        let default_monitor = sound_device("Speakers", DeviceKind::Monitor, true);
+        let send_monitor = sound_device("Headphones", DeviceKind::Monitor, false);
         let mut engine = Engine {
+            state: DaemonSnapshot {
+                known_peers: vec![first.clone(), second.clone()],
+                devices: Devices {
+                    captures: vec![default_monitor.clone(), send_monitor.clone()],
+                    ..Devices::default()
+                },
+                ..DaemonSnapshot::default()
+            },
             desired: Some(ConnectionIntent::new(
                 "link".into(),
                 first.clone(),
@@ -8762,6 +8840,14 @@ mod tests {
             )),
             ..Engine::default()
         };
+        engine
+            .peer_directions
+            .update(&first.id, &engine.state.known_peers, |audio| {
+                audio.set_source(false, Some(send_monitor.name.clone()));
+                audio.set_source(true, Some(default_monitor.name.clone()));
+            })
+            .unwrap();
+        engine.select_peer_audio(&first.id);
         let mut app = App::default();
         app.apply_snapshot(engine.snapshot());
         app.activate(Field::PeerAudio);
@@ -8774,6 +8860,13 @@ mod tests {
                 enabled: true
             }]
         );
+        // The pending Receive toggle cannot change which Source slot the daemon accepts.
+        app.activate(Field::Capture);
+        let Some(Overlay::Picker(picker)) = &app.overlay else {
+            panic!("expected the Send source picker");
+        };
+        assert_eq!(picker.original, Some(2));
+        assert_eq!(picker.choices[0].detail, default_monitor.title());
         for command in commands {
             engine.apply(command).unwrap();
         }
@@ -8793,10 +8886,76 @@ mod tests {
             .is_err());
 
         app.apply_snapshot(engine.snapshot());
+        let Some(Overlay::Picker(picker)) = &app.overlay else {
+            panic!("expected the refreshed Duplex source picker");
+        };
+        assert_eq!(picker.index, 2);
+        assert_eq!(picker.original, Some(1));
+        assert_eq!(picker.choices[0].detail, send_monitor.title());
+        app.choose(0);
+        let source = DaemonCommand::SetPeerInput {
+            peer_id: first.id.clone(),
+            name: None,
+            duplex: true,
+        };
+        assert_eq!(app.take_commands(), [source.clone()]);
+        engine.apply(source).unwrap();
+        let audio = engine.peer_directions.get(&first.id);
+        assert_eq!(audio.capture.as_ref(), Some(&send_monitor.name));
+        assert_eq!(audio.duplex_capture, None);
+
         app.activate(Field::Home);
         app.activate(Field::Connections);
         assert!(!app.fields().contains(&Field::PeerSend));
         assert!(!app.fields().contains(&Field::PeerReceive));
+    }
+
+    #[test]
+    fn source_picker_disarms_old_choice_indices_on_snapshot_changes() {
+        let (mut app, mut original) = direction_fixture(false);
+        original.devices.captures = vec![
+            sound_device("Speakers", DeviceKind::Monitor, true),
+            sound_device("Headphones", DeviceKind::Monitor, false),
+        ];
+
+        let mut reordered = original.clone();
+        reordered.devices.captures.swap(0, 1);
+        let mut removed = original.clone();
+        removed.devices.captures.remove(0);
+        let mut receive_only = original.clone();
+        receive_only.direction = Direction::Receive;
+        let mut new_link = original.clone();
+        new_link.live.as_mut().unwrap().id = "replacement-link".into();
+        let mut different_peer = original.clone();
+        different_peer.live.as_mut().unwrap().peer.as_mut().unwrap().id = "other-peer".into();
+
+        for (snapshot, hidden) in [
+            (reordered, false),
+            (removed, true),
+            (receive_only, true),
+            (new_link, false),
+            (different_peer, false),
+        ] {
+            app.apply_snapshot(original.clone());
+            if app.page == Page::Home {
+                app.activate(Field::PeerAudio);
+            }
+            app.activate(Field::Capture);
+            assert!(app.hover_choice(1));
+            if hidden {
+                app.help();
+            }
+            app.apply_snapshot(snapshot);
+            // The original snapshot can return before the next input event.
+            app.apply_snapshot(original.clone());
+            if hidden {
+                assert!(matches!(app.overlay, Some(Overlay::Help)));
+                app.close_overlay();
+            }
+            assert!(app.overlay.is_none());
+            app.choose(1);
+            assert!(app.take_commands().is_empty());
+        }
     }
 
     #[test]
@@ -8823,6 +8982,7 @@ mod tests {
             name: "Guest".into(),
             ..first.clone()
         };
+        let ordinary_monitor = sound_device("Ordinary Monitor", DeviceKind::Monitor, true);
         let monitor = sound_device(
             crate::virtual_audio::MONITOR_NAME,
             DeviceKind::Monitor,
@@ -8834,10 +8994,7 @@ mod tests {
                 peers: vec![first.clone(), second.clone(), guest.clone()],
                 known_peers: vec![first.clone(), second],
                 devices: Devices {
-                    captures: vec![
-                        sound_device("Ordinary Monitor", DeviceKind::Monitor, true),
-                        monitor.clone(),
-                    ],
+                    captures: vec![ordinary_monitor.clone(), monitor.clone()],
                     vow_monitor_available: true,
                     ..Devices::default()
                 },
@@ -8856,7 +9013,29 @@ mod tests {
         assert_eq!(app.peer_audio_direction(), Direction::Send);
         assert!(app.take_commands().is_empty());
         app.activate(Field::Capture);
+        app.choose(1);
+        let send_source = DaemonCommand::SetSavedPeerAudio {
+            peer_id: first.id.clone(),
+            edit: SavedAudioEdit::Source {
+                name: Some(ordinary_monitor.name.clone()),
+                duplex: false,
+            },
+        };
+        assert_eq!(app.take_commands(), [send_source.clone()]);
+        engine.apply(send_source).unwrap();
+        let mut snapshot = engine.snapshot();
+        snapshot.listening = true;
+        app.apply_snapshot(snapshot);
 
+        app.activate(Field::Capture);
+        assert!(app.hover_choice(2));
+        app.help();
+        engine
+            .apply(DaemonCommand::SetSavedPeerAudio {
+                peer_id: first.id.clone(),
+                edit: SavedAudioEdit::Receive(true),
+            })
+            .unwrap();
         engine.state.peers.swap(0, 1);
         let mut snapshot = engine.snapshot();
         snapshot.listening = true;
@@ -8864,25 +9043,24 @@ mod tests {
         assert!(app
             .peer_audio_device()
             .is_some_and(|peer| peer.id == first.id));
+        assert!(matches!(app.overlay, Some(Overlay::Help)));
+        app.close_overlay();
         let Some(Overlay::Picker(picker)) = &app.overlay else {
             panic!("expected the source picker")
         };
-        let choice = picker
-            .choices
-            .iter()
-            .position(|choice| choice.label == monitor.title())
-            .unwrap();
-        app.choose(choice);
+        assert_eq!(picker.index, 2);
+        assert_eq!(picker.choices[picker.index].label, monitor.title());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let command = DaemonCommand::SetSavedPeerAudio {
             peer_id: first.id.clone(),
             edit: SavedAudioEdit::Source {
                 name: Some(monitor.name.clone()),
-                duplex: false,
+                duplex: true,
             },
         };
         assert_eq!(app.take_commands(), [command.clone()]);
         engine.apply(command.clone()).unwrap();
-        for (enabled, direction) in [(false, Direction::Paused), (true, Direction::Send)] {
+        for (enabled, direction) in [(false, Direction::Receive), (true, Direction::Duplex)] {
             engine
                 .apply(DaemonCommand::SetSavedPeerAudio {
                     peer_id: first.id.clone(),
@@ -8908,6 +9086,11 @@ mod tests {
             .is_err());
 
         engine.peer_directions = PeerDirections::read(path).unwrap();
+        let audio = engine.peer_directions.get(&first.id);
+        assert_eq!(audio.capture.as_ref(), Some(&ordinary_monitor.name));
+        assert_eq!(audio.duplex_capture.as_ref(), Some(&monitor.name));
+        let other_audio = engine.peer_directions.get("second");
+        assert!(other_audio.capture.is_none() && other_audio.duplex_capture.is_none());
         let mut snapshot = engine.snapshot();
         snapshot.listening = true;
         app.apply_snapshot(snapshot);
