@@ -27,6 +27,7 @@ use airbridge_core::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
+use unicode_width::UnicodeWidthStr;
 
 use crate::audio::{self, audio_endpoint, Device, DeviceKind, Devices, Phase, Route, Worker};
 use crate::service::ServiceStatus;
@@ -97,6 +98,32 @@ pub fn seek_window(player: &MediaPlayer) -> Option<(u32, u64, u64)> {
     (duration > 0 && position <= duration).then_some((token, position, duration))
 }
 
+pub(crate) const UNKNOWN_MEDIA_TIME: &str = "—";
+
+pub(crate) fn media_time(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if hours == 0 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
+// Sampled time-label widths for reserving space after track metadata is cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaTimelineShape {
+    Progress {
+        elapsed_columns: usize,
+        total_columns: usize,
+    },
+    Elapsed {
+        time_columns: usize,
+    },
+}
+
 // Frontend paint history only: never a MediaPlayer or a command capability cache.
 // One current presentation owner and at most the protocol's sixteen player rows.
 const MAX_MEDIA_CONTROL_LAYOUTS: usize = 16;
@@ -106,6 +133,7 @@ pub(crate) struct MediaControlLayout {
     pub(crate) seekable: bool,
     pub(crate) position_ms: Option<u64>,
     pub(crate) duration_ms: Option<u64>,
+    pub(crate) trackless_timeline: Option<MediaTimelineShape>,
     // Validation only; these never enter RecoveryMediaRow or a command.
     track_name: String,
     track_title: Option<String>,
@@ -120,6 +148,7 @@ impl MediaControlLayout {
             seekable: seek_window(player).is_some(),
             position_ms: player.position_ms,
             duration_ms: player.duration_ms.filter(|&duration| duration > 0),
+            trackless_timeline: None,
             track_name: player.name.chars().take(64).collect(),
             track_title: player.title.as_ref().map(|title| title.chars().take(148).collect()),
             track_token: player.seek_token,
@@ -127,13 +156,30 @@ impl MediaControlLayout {
         }
     }
 
-    fn retain_transport_only(&mut self) {
+    fn retain_transport_only(&mut self, sampled_position_ms: Option<u64>) {
         self.actions.retain(|(_, action)| matches!(action,
             MediaAction::Play | MediaAction::Pause | MediaAction::Previous | MediaAction::Next));
+        match (sampled_position_ms, self.duration_ms) {
+            (position, Some(duration)) => {
+                self.trackless_timeline = Some(MediaTimelineShape::Progress {
+                    elapsed_columns: position.map_or(UNKNOWN_MEDIA_TIME.width(), |position| {
+                        media_time(position.min(duration)).len()
+                    }),
+                    total_columns: media_time(duration).len(),
+                });
+            }
+            (Some(position), None) => {
+                self.trackless_timeline = Some(MediaTimelineShape::Elapsed {
+                    time_columns: media_time(position).len(),
+                });
+            }
+            // Repeated trackless snapshots leave the existing shape in place.
+            (None, None) => (),
+        }
         self.seekable = false;
         self.position_ms = None;
         self.duration_ms = None;
-        // A later Unknown must never restore item geometry, even if the old title reappears.
+        // A later Unknown must never recover the cleared track identity or time values.
         self.track_title = None;
         self.track_token = None;
         self.unavailable = true;
@@ -1738,7 +1784,15 @@ impl App {
                 if let Some(layout) = self.media_control_layouts.get_mut(&player.id) {
                     if !layout.matches_unknown_track(player) {
                         if layout.track_name == player.name && player.title.is_none() && player.seek_token.is_none() {
-                            layout.retain_transport_only();
+                            // At tiny widths the reservation follows this sample of the prior clock.
+                            let position_ms = if layout.unavailable {
+                                layout.position_ms
+                            } else {
+                                self.playback_clocks.get(&player.id)
+                                    .map(|clock| clock.at(now))
+                                    .or(layout.position_ms)
+                            };
+                            layout.retain_transport_only(position_ms);
                         } else {
                             self.media_control_layouts.remove(&player.id);
                         }
@@ -7046,6 +7100,100 @@ mod tests {
         assert_eq!(app.media_control_layouts.len(), MAX_MEDIA_CONTROL_LAYOUTS);
         drop(app);
         assert!(App::new().media_control_layouts.is_empty());
+    }
+
+    #[test]
+    fn trackless_timeline_shape_clears_at_the_existing_layout_boundaries() {
+        let known = seek_snapshot("layout-owner", Some(91));
+        let mut trackless = known.clone();
+        let player = &mut trackless.live.as_mut().unwrap().media.players[0];
+        player.playback = MediaPlayback::Unknown;
+        player.title = None;
+        player.position_ms = None;
+        player.duration_ms = None;
+        player.seek_token = None;
+
+        let shape = |app: &App| {
+            let player = app.active_live()?.media.players.first()?;
+            app.unavailable_media_layout(player)?.trackless_timeline
+        };
+        for reset in ["title", "token", "name", "removal", "session", "view", "no timeline"] {
+            let mut app = App::new();
+            let view = Arc::new(());
+            app.bind_media_control_view(&view);
+            app.apply_snapshot(known.clone());
+            app.apply_snapshot(trackless.clone());
+            assert_eq!(shape(&app), Some(MediaTimelineShape::Progress {
+                elapsed_columns: 4,
+                total_columns: 4,
+            }));
+
+            let mut boundary = trackless.clone();
+            let live = boundary.live.as_mut().unwrap();
+            let replacement_view = Arc::new(());
+            match reset {
+                "title" => live.media.players[0].title = Some("Track".into()),
+                "token" => live.media.players[0].seek_token = Some(91),
+                "name" => live.media.players[0].name.push('!'),
+                "removal" => live.media.players.clear(),
+                "session" => live.session_id.push('!'),
+                "view" => app.bind_media_control_view(&replacement_view),
+                "no timeline" => {
+                    boundary = seek_snapshot("layout-owner", None);
+                    let player = &mut boundary.live.as_mut().unwrap().media.players[0];
+                    player.position_ms = None;
+                    player.duration_ms = None;
+                }
+                _ => unreachable!(),
+            }
+            app.apply_snapshot(boundary);
+            assert!(shape(&app).is_none(), "{reset} retained the timeline");
+            app.apply_snapshot(trackless.clone());
+            assert!(shape(&app).is_none(), "{reset} let the timeline return");
+        }
+    }
+
+    #[test]
+    fn passive_timeline_replaces_an_old_seekable_shape() {
+        let known = seek_snapshot("layout-owner", Some(91));
+        let mut trackless = known.clone();
+        let player = &mut trackless.live.as_mut().unwrap().media.players[0];
+        player.playback = MediaPlayback::Unknown;
+        player.title = None;
+        player.position_ms = None;
+        player.duration_ms = None;
+        player.seek_token = None;
+        let mut app = App::new();
+        app.apply_snapshot(known);
+        app.apply_snapshot(trackless.clone());
+        assert_eq!(app.media_control_layouts[&17].trackless_timeline, Some(
+            MediaTimelineShape::Progress { elapsed_columns: 4, total_columns: 4 },
+        ));
+
+        let mut passive = seek_snapshot("layout-owner", None);
+        let player = &mut passive.live.as_mut().unwrap().media.players[0];
+        player.position_ms = Some(36_000_000);
+        player.duration_ms = None;
+        app.apply_snapshot(passive.clone());
+        assert!(app.media_control_layouts[&17].trackless_timeline.is_none());
+        assert!(!app.fields().contains(&Field::Seek(17)));
+
+        let player = &mut passive.live.as_mut().unwrap().media.players[0];
+        player.playback = MediaPlayback::Unknown;
+        player.position_ms = None;
+        app.apply_snapshot(passive);
+        let still_titled = &app.media_control_layouts[&17];
+        assert!(still_titled.unavailable && still_titled.trackless_timeline.is_none());
+        assert_eq!(still_titled.position_ms, Some(36_000_000));
+
+        app.apply_snapshot(trackless.clone());
+        // Force another same-owner update after the cached times have been cleared.
+        trackless.live.as_mut().unwrap().peer_name.push('!');
+        app.apply_snapshot(trackless);
+        let layout = &app.media_control_layouts[&17];
+        assert_eq!(layout.trackless_timeline, Some(MediaTimelineShape::Elapsed { time_columns: 8 }));
+        assert!(layout.position_ms.is_none() && layout.duration_ms.is_none());
+        assert!(layout.track_title.is_none() && layout.track_token.is_none() && !layout.seekable);
     }
 
     fn direction_fixture(saved: bool) -> (App, DaemonSnapshot) {

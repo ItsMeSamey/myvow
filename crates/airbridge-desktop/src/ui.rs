@@ -17,8 +17,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     app::{
-        media_actions, seek_window, App, Direction, DisplayedMetrics, Field, Live, MediaAdvance,
-        MediaControlLayout, RecoveryMediaRow, Notice, OfferDirection, Overlay, Page, Picker, Scroll,
+        media_actions, media_time, seek_window, App, Direction, DisplayedMetrics, Field, Live,
+        MediaAdvance, MediaControlLayout, MediaTimelineShape, Notice, OfferDirection, Overlay,
+        Page, Picker, RecoveryMediaRow, Scroll, UNKNOWN_MEDIA_TIME,
     },
     service::{ServiceState, ServiceStatus},
     APP_NAME,
@@ -1892,7 +1893,7 @@ impl Rows {
                 advancing,
             ),
             (Some(position), None) => self.updating_note(
-                &format!("Elapsed {}", media_time(position)),
+                &media_elapsed_label(&media_time(position)),
                 self.theme.dim,
                 next_elapsed_update(advancing, position, u64::MAX),
             ),
@@ -1904,12 +1905,15 @@ impl Rows {
     fn unavailable_media_player(&mut self, player: &MediaPlayer, layout: &MediaControlLayout) {
         self.media_header(&player.name, player.title.as_deref().unwrap_or_default());
         let start = self.rows.len();
-        match (layout.position_ms, layout.duration_ms) {
-            (_, Some(duration)) => self.media_progress(
+        match (layout.position_ms, layout.duration_ms, layout.trackless_timeline) {
+            (_, _, Some(shape)) => self.blank_media_timeline(shape),
+            (_, Some(duration), None) => self.media_progress(
                 layout.seekable.then_some(player.id), layout.position_ms, duration, None,
             ),
-            (Some(position), None) => self.note(&format!("Elapsed {}", media_time(position)), self.theme.dim),
-            _ => (),
+            (Some(position), None, None) => {
+                self.note(&media_elapsed_label(&media_time(position)), self.theme.dim);
+            }
+            (None, None, None) => (),
         }
         self.media_control_actions(player.id, layout.actions.iter().copied());
         // Preserve the exact existing control geometry, but publish no actionable
@@ -2046,19 +2050,30 @@ impl Rows {
                 );
             }
         }
-        let elapsed = position.map_or_else(|| "—".to_owned(), |_| media_time(elapsed_ms));
+        let elapsed = position.map_or_else(|| UNKNOWN_MEDIA_TIME.to_owned(), |_| media_time(elapsed_ms));
         let total = media_time(duration);
-        let used = elapsed.width() + total.width();
-        let label = if used < width {
-            format!("{elapsed}{}{total}", " ".repeat(width - used))
-        } else {
-            format!("{elapsed} / {total}")
-        };
         self.updating_note(
-            &label,
+            &media_time_label(&elapsed, &total, width),
             self.theme.dim,
             next_elapsed_update(advancing, elapsed_ms, duration),
         );
+    }
+
+    fn blank_media_timeline(&mut self, shape: MediaTimelineShape) {
+        // Measure with neutral text at the current width and paint only blank rows.
+        let (bar_rows, label) = match shape {
+            MediaTimelineShape::Progress { elapsed_columns, total_columns } => (
+                usize::from(self.width >= 2),
+                media_time_label(&"0".repeat(elapsed_columns), &"0".repeat(total_columns), self.width),
+            ),
+            MediaTimelineShape::Elapsed { time_columns } => (
+                0,
+                media_elapsed_label(&"0".repeat(time_columns)),
+            ),
+        };
+        for _ in 0..bar_rows + wrap(&label, self.width).len() {
+            self.blank();
+        }
     }
 
     fn media_controls(&mut self, player: &MediaPlayer) {
@@ -2412,16 +2427,17 @@ fn next_elapsed_update(
         .map(|animation| animation.next_frame(wait_ms, PROGRESS_FRAME_MIN))
 }
 
-fn media_time(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1000;
-    let hours = seconds / 3600;
-    let minutes = seconds / 60 % 60;
-    let seconds = seconds % 60;
-    if hours == 0 {
-        format!("{minutes}:{seconds:02}")
+fn media_time_label(elapsed: &str, total: &str, width: usize) -> String {
+    let used = elapsed.width() + total.width();
+    if used < width {
+        format!("{elapsed}{}{total}", " ".repeat(width - used))
     } else {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+        format!("{elapsed} / {total}")
     }
+}
+
+fn media_elapsed_label(time: &str) -> String {
+    format!("Elapsed {time}")
 }
 
 fn device_label(kind: DeviceKind) -> (&'static str, &'static str) {
@@ -3353,6 +3369,340 @@ mod tests {
             terminal.draw(|frame| view.draw(frame, &mut app, &ServiceStatus::default())).unwrap();
             assert!(view.hits.iter().any(|(_, hit)| *hit == Hit::Field(Field::Media(17, MediaAction::Play))));
             assert!(view.seek_offset(17, 12).is_some());
+        }
+    }
+
+    #[test]
+    fn trackless_unknown_keeps_transport_and_following_player_in_place() {
+        let mut first = media_fixture();
+        first.name = "Player A".into();
+        first.title = Some("Old A item".into());
+        first.position_ms = Some(8_000);
+        first.duration_ms = Some(37_000);
+        first.seek_token = Some(91);
+        first.can_seek_backward = false;
+        let mut second = first.clone();
+        second.id = 18;
+        second.name = "Player B".into();
+        second.title = Some("Other item".into());
+        second.position_ms = Some(12_000);
+        second.duration_ms = Some(24_000);
+        second.seek_token = Some(92);
+        let known = connected_media_state(vec![first, second]);
+        let mut unavailable = known.clone();
+        let first = &mut unavailable.live.as_mut().unwrap().media.players[0];
+        first.playback = MediaPlayback::Unknown;
+        first.title = None;
+        first.position_ms = None;
+        first.duration_ms = None;
+        first.seek_token = None;
+        first.can_play = false;
+        first.can_previous = false;
+        first.can_next = false;
+
+        let mut recovered = known.clone();
+        let first = &mut recovered.live.as_mut().unwrap().media.players[0];
+        first.title = Some("Fresh A item".into());
+        first.seek_token = Some(93);
+        first.duration_ms = Some(31_000);
+
+        let player_hits = |view: &View, player| {
+            view.hits
+                .iter()
+                .copied()
+                .filter(|(_, hit)| matches!(hit,
+                    Hit::Field(Field::Media(id, _) | Field::Seek(id)) if *id == player))
+                .collect::<Vec<_>>()
+        };
+        let header_y = |buffer: &Buffer| {
+            (0..buffer.area.height)
+                .find(|&y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains("Player B")
+                })
+                .unwrap()
+        };
+        let play = Field::Media(17, MediaAction::Play);
+        for width in [88, 27] {
+            let now = Instant::now();
+            let mut app = App::new();
+            app.apply_snapshot_at(known.clone(), now);
+            let mut view = View::with_motion(false, false);
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            let service = ServiceStatus::default();
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &service, now)).unwrap();
+
+            let first_hits = player_hits(&view, 17);
+            let second_hits = player_hits(&view, 18);
+            assert!(!second_hits.is_empty());
+            let before = terminal.backend().buffer();
+            let second_header_y = header_y(before);
+            let first_play = first_hits.iter()
+                .filter(|(_, hit)| *hit == Hit::Field(play))
+                .find_map(|(rect, _)| {
+                    (rect.x..rect.right())
+                        .find(|&x| before[(x, rect.y)].symbol() == "▶")
+                        .map(|x| (x, rect.y))
+                })
+                .unwrap();
+            assert!(!before[first_play].modifier.contains(Modifier::DIM));
+            assert!(buffer_contains(before, "Old A item"));
+            assert!(buffer_contains(before, "0:08"));
+            assert!(buffer_contains(before, "0:37"));
+            let old_track = first_hits.iter()
+                .find(|(_, hit)| *hit == Hit::Field(Field::Seek(17)))
+                .unwrap().0;
+
+            app.activate(play);
+            app.begin_pointer_seek(17, 1, 2);
+            app.finish_pointer_seek();
+            assert_eq!(app.focus, Field::Seek(17));
+
+            for (step, via_about) in [(1, false), (2, false), (3, true)] {
+                let at = now + Duration::from_secs(step);
+                if via_about {
+                    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+                    terminal.draw(|frame| view.draw_at(frame, &mut app, &service, at)).unwrap();
+                    assert_eq!(app.page, Page::About);
+                    assert!(buffer_contains(
+                        terminal.backend().buffer(),
+                        concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    ));
+                    assert!(view.hits.iter().all(|(_, hit)| {
+                        !matches!(hit, Hit::Field(Field::Media(..) | Field::Seek(_)))
+                    }));
+                    assert!(app.take_actions().is_empty());
+                    // Return in the same painter with the same Unknown snapshot.
+                    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    assert_eq!(app.page, Page::Home);
+                } else {
+                    app.apply_snapshot_at(unavailable.clone(), at);
+                }
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &service, at)).unwrap();
+                let after = terminal.backend().buffer();
+                assert_eq!(header_y(after), second_header_y, "{width} columns");
+                assert_eq!(player_hits(&view, 18), second_hits, "{width} columns");
+                assert!(player_hits(&view, 17).is_empty());
+                assert_eq!(after[first_play].symbol(), "▶");
+                assert!(after[first_play].modifier.contains(Modifier::DIM));
+                assert!(view.hit_at(first_play.0, first_play.1).is_none());
+                assert!(view.seek_offset(17, old_track.x).is_none());
+                for y in old_track.y..=old_track.y + 1 {
+                    for x in old_track.x..old_track.right() {
+                        assert_eq!(after[(x, y)].symbol(), " ");
+                        assert!(view.hit_at(x, y).is_none());
+                    }
+                }
+                for text in ["Old A item", "0:08", "0:37"] {
+                    assert!(!buffer_contains(after, text), "stale {text}");
+                }
+                assert!(!matches!(app.focus, Field::Media(17, _) | Field::Seek(17)));
+                assert!(!app.fields().iter().any(|field| {
+                    matches!(field, Field::Media(17, _) | Field::Seek(17))
+                }));
+                let player = &app.active_live().unwrap().media.players[0];
+                let (position, animation) = app.media_position_at(player, at);
+                assert!(position.is_none() && animation.is_none());
+                assert!(app.take_actions().is_empty());
+            }
+
+            // Stale callers may still invoke the helpers directly without a hit.
+            app.activate(play);
+            app.begin_pointer_seek(17, 1, 2);
+            app.finish_pointer_seek();
+            assert!(app.take_actions().is_empty());
+
+            let at = now + Duration::from_secs(4);
+            app.apply_snapshot_at(recovered.clone(), at);
+            terminal.draw(|frame| view.draw_at(frame, &mut app, &service, at)).unwrap();
+            assert!(buffer_contains(terminal.backend().buffer(), "Fresh A item"));
+            let hits = player_hits(&view, 17);
+            let track = hits.iter()
+                .find(|(_, hit)| *hit == Hit::Field(Field::Seek(17)))
+                .unwrap().0;
+            let (offset, extent) = view.seek_offset(17, track.right() - 1).unwrap();
+            app.begin_pointer_seek(17, offset, extent);
+            app.finish_pointer_seek();
+            let commands: Vec<_> = app.take_actions().into_iter().map(|action| action.command).collect();
+            assert_eq!(commands, [DaemonCommand::SeekMedia {
+                session_id: "media-layout".into(),
+                player_id: 17,
+                track_token: 93,
+                position_ms: 31_000,
+            }]);
+        }
+    }
+
+    #[test]
+    fn trackless_unknown_keeps_passive_timeline_space() {
+        let play = Field::Media(17, MediaAction::Play);
+        let second_seek = Field::Seek(18);
+        let row_text = |buffer: &Buffer, y| {
+            (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>()
+        };
+        let row_with = |buffer: &Buffer, text: &str| {
+            (0..buffer.area.height).find(|&y| row_text(buffer, y).contains(text)).unwrap()
+        };
+        let second_hits = |view: &View| {
+            view.hits.iter().copied().filter(|(_, hit)| {
+                matches!(hit, Hit::Field(Field::Media(18, _) | Field::Seek(18)))
+            }).collect::<Vec<_>>()
+        };
+
+        for (position, duration, elapsed_text, total_text) in [
+            (Some(8_000), Some(37_000), "0:08", Some("0:37")),
+            (None, Some(37_000), UNKNOWN_MEDIA_TIME, Some("0:37")),
+            (Some(8_000), None, "Elapsed 0:08", None),
+            (Some(8_000), Some(0), "Elapsed 0:00", None),
+        ] {
+            let mut first = media_fixture();
+            first.name = "Player A".into();
+            first.title = Some("Old A item".into());
+            first.position_ms = position;
+            first.duration_ms = duration;
+            first.can_seek_backward = false;
+            let mut second = media_fixture();
+            second.name = "Player B".into();
+            second.title = Some("Other item".into());
+            second.id = 18;
+            second.seek_token = Some(92);
+            second.can_seek_backward = false;
+            let known = connected_media_state(vec![first, second]);
+            let mut unavailable = known.clone();
+            let first = &mut unavailable.live.as_mut().unwrap().media.players[0];
+            first.playback = MediaPlayback::Unknown;
+            first.title = None;
+            first.position_ms = None;
+            first.duration_ms = None;
+            first.can_play = false;
+            first.can_previous = false;
+            first.can_next = false;
+
+            for width in [88, 27] {
+                let now = Instant::now();
+                let mut app = App::new();
+                app.apply_snapshot_at(known.clone(), now);
+                let mut view = View::with_motion(false, false);
+                let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+                let service = ServiceStatus::default();
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &service, now)).unwrap();
+
+                let before = terminal.backend().buffer();
+                let first_play = view.hits.iter().filter(|(_, hit)| *hit == Hit::Field(play))
+                    .find_map(|(rect, _)| {
+                        (rect.x..rect.right())
+                            .find(|&x| before[(x, rect.y)].symbol() == "▶")
+                            .map(|x| (x, rect.y))
+                    })
+                    .unwrap();
+                let b_header = row_with(before, "Player B");
+                let b_hits = second_hits(&view);
+                let pane = b_hits.iter().find(|(_, hit)| *hit == Hit::Field(second_seek)).unwrap().0;
+                let start_y = row_with(before, "Old A item") + 1;
+                let label_y = start_y + u16::from(total_text.is_some());
+                let label = row_text(before, label_y);
+                assert!(label.contains(elapsed_text));
+                if let Some(total) = total_text {
+                    assert!(label.contains(total));
+                    assert!(row_text(before, start_y).contains('┈'));
+                }
+                assert!(!app.fields().contains(&Field::Seek(17)));
+                assert!(view.seek_offset(17, pane.x).is_none());
+
+                app.activate(play);
+                let at = now + Duration::from_secs(1);
+                app.apply_snapshot_at(unavailable.clone(), at);
+                terminal.draw(|frame| view.draw_at(frame, &mut app, &service, at)).unwrap();
+
+                let after = terminal.backend().buffer();
+                assert_eq!(row_with(after, "Player B"), b_header);
+                assert_eq!(second_hits(&view), b_hits);
+                assert_eq!(after[first_play].symbol(), "▶");
+                assert!(after[first_play].modifier.contains(Modifier::DIM));
+                assert!(view.hit_at(first_play.0, first_play.1).is_none());
+                for y in start_y..=label_y {
+                    for x in pane.x..pane.right() {
+                        assert_eq!(after[(x, y)].symbol(), " ");
+                        assert!(view.hit_at(x, y).is_none());
+                    }
+                }
+                assert!(!buffer_contains(after, "Old A item"));
+                assert!(view.hits.iter().all(|(_, hit)| {
+                    !matches!(hit, Hit::Field(Field::Media(17, _) | Field::Seek(17)))
+                }));
+                assert!(!app.fields().iter().any(|field| {
+                    matches!(field, Field::Media(17, _) | Field::Seek(17))
+                }));
+                let player = &app.active_live().unwrap().media.players[0];
+                let (position, animation) = app.media_position_at(player, at);
+                assert!(position.is_none() && animation.is_none());
+                assert!(app.take_actions().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn trackless_zero_duration_keeps_the_clamped_elapsed_label_height() {
+        let mut player = media_fixture();
+        player.name = "Player".into();
+        player.title = None;
+        player.position_ms = Some(600_000);
+        player.duration_ms = Some(0);
+        player.can_play = false;
+        player.can_previous = false;
+        player.can_next = false;
+        player.can_seek_backward = false;
+
+        let now = Instant::now();
+        let mut app = App::new();
+        app.apply_snapshot_at(connected_media_state(vec![player.clone()]), now);
+        let known = &app.active_live().unwrap().media.players[0];
+        let (position, advancing) = app.media_position_at(known, now);
+        assert_eq!(position, Some(0));
+        let mut before = Rows::new(12, Theme::new());
+        before.media_player(known, position, advancing);
+        assert_eq!(before.rows.len(), 2);
+        assert_eq!(row_text(&before.rows[1]), "Elapsed 0:00");
+
+        player.playback = MediaPlayback::Unknown;
+        player.position_ms = None;
+        player.duration_ms = None;
+        app.apply_snapshot_at(connected_media_state(vec![player]), now + Duration::from_secs(1));
+        let trackless = &app.active_live().unwrap().media.players[0];
+        let layout = app.unavailable_media_layout(trackless).unwrap();
+        assert_eq!(layout.trackless_timeline, Some(MediaTimelineShape::Elapsed { time_columns: 4 }));
+        let mut after = Rows::new(12, Theme::new());
+        after.unavailable_media_player(trackless, layout);
+        assert_eq!(after.rows.len(), before.rows.len());
+        let reserved = &after.rows[1];
+        assert!(reserved.line.spans.is_empty() && reserved.targets.is_empty());
+        assert!(reserved.focus_group.is_none() && reserved.next_update.is_none());
+    }
+
+    #[test]
+    fn blank_timeline_follows_sampled_label_wrapping_at_tiny_widths() {
+        for width in [1, 2, 4, 7, 12, 13, 24] {
+            let assert_shape = |known: &Rows, shape| {
+                let mut blank = Rows::new(width, Theme::new());
+                blank.blank_media_timeline(shape);
+                assert_eq!(blank.rows.len(), known.rows.len(), "{width} columns");
+                assert!(blank.rows.iter().all(|row| {
+                    row.line.spans.is_empty() && row.targets.is_empty()
+                        && row.focus_group.is_none() && row.next_update.is_none()
+                }));
+            };
+            for (position, elapsed_columns) in [(Some(59_000), 4), (None, 1)] {
+                let mut progress = Rows::new(width, Theme::new());
+                progress.media_progress(None, position, 36_000_000, None);
+                assert_shape(&progress, MediaTimelineShape::Progress { elapsed_columns, total_columns: 8 });
+            }
+
+            let mut elapsed = Rows::new(width, Theme::new());
+            let position = 36_000_000;
+            elapsed.note(&media_elapsed_label(&media_time(position)), elapsed.theme.dim);
+            assert_shape(&elapsed, MediaTimelineShape::Elapsed { time_columns: 8 });
         }
     }
 
