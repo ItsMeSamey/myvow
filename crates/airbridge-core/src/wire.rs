@@ -15,7 +15,7 @@ pub(super) const OVERHEAD: usize = HEADER + TAG;
 #[cfg(not(feature = "audio-latency"))]
 const TAG_BYTES: usize = 0;
 pub(crate) const MAX_FRAME: usize =
-    OVERHEAD + codec::HEADER + codec::MAX_PACKET + TAG_BYTES + silence_run::WRAP_BYTES;
+    OVERHEAD + codec::HEADER + codec::linear::CHUNK + TAG_BYTES + silence_run::WRAP_BYTES;
 pub(crate) const MAX_WIRE_FRAME: usize = if MAX_FRAME > OVERHEAD + media::MAX_MEDIA_PACKET_BYTES {
     MAX_FRAME
 } else {
@@ -40,6 +40,8 @@ pub(crate) enum Kind {
     MediaItemSnapshot = 37,
     MediaItemCapability = 38,
     MediaItemState = 39,
+    StreamPage = 40,
+    StreamVolume = 41,
     MediaCommand = 10,
     MediaAck = 11,
     AudioFeedback = 14,
@@ -95,6 +97,8 @@ impl Kind {
             {
                 Self::MediaSnapshot
             }
+            (40, 10..=946) => Self::StreamPage,
+            (41, 17) => Self::StreamVolume,
             (36, 0) => Self::MediaStateCapability,
             (37, length)
                 if (media::SNAPSHOT_HEADER + 9..=media::MAX_MEDIA_PACKET_BYTES)
@@ -140,10 +144,10 @@ impl Kind {
             (32, media::artwork::RECEIPT) => Self::ArtworkReceipt,
             (33, 1) => Self::ArtworkCapability,
             (21, media::SNAPSHOT_RECEIPT_BYTES) => Self::MediaSnapshotReceipt,
-            (22, length) if lc3_payload_length(length) => Self::Lc3Audio,
+            (22, length) if lc3_payload_length(length) || (codec::HEADER + 1..=codec::HEADER + codec::linear::CHUNK).contains(&length) => Self::Lc3Audio,
             (24, length) if lc3_payload_length(length) => Self::Lc3Repeat,
             #[cfg(feature = "audio-latency")]
-            (23, length) if tagged_lc3_payload_length(length) => Self::TaggedLc3,
+            (23, length) if tagged_lc3_payload_length(length) || (TAG_BYTES + codec::HEADER + 1..=TAG_BYTES + codec::HEADER + codec::linear::CHUNK).contains(&length) => Self::TaggedLc3,
             #[cfg(feature = "audio-latency")]
             (25, length) if tagged_lc3_payload_length(length) => Self::TaggedLc3Repeat,
             _ => return None,
@@ -170,7 +174,7 @@ fn wrapped_lc3_length(length: usize) -> bool {
     length
         .checked_sub(silence_run::WRAP_BYTES)
         .is_some_and(|inner| {
-            (codec::HEADER + 1..=codec::HEADER + codec::MAX_PACKET + TAG_BYTES).contains(&inner)
+            (codec::HEADER + 1..=codec::HEADER + codec::linear::CHUNK + TAG_BYTES).contains(&inner)
         })
 }
 
@@ -388,8 +392,9 @@ mod tests {
     #[test]
     fn lc3_audio_kinds_accept_compact_units_and_ignore_retired_kinds() {
         let min = codec::HEADER + 1;
-        let max = codec::HEADER + codec::MAX_PACKET;
+
         for kind in [Kind::Lc3Audio, Kind::Lc3Repeat] {
+            let max = codec::HEADER + if kind == Kind::Lc3Audio {codec::linear::CHUNK} else {codec::MAX_PACKET};
             assert_eq!(Kind::decode(kind as u8, min), Some(kind));
             assert_eq!(Kind::decode(kind as u8, max), Some(kind));
             assert_eq!(Kind::decode(kind as u8, min - 1), None);
@@ -403,6 +408,7 @@ mod tests {
         #[cfg(feature = "audio-latency")]
         {
             for kind in [Kind::TaggedLc3, Kind::TaggedLc3Repeat] {
+                let max = codec::HEADER + if kind == Kind::TaggedLc3 {codec::linear::CHUNK} else {codec::MAX_PACKET};
                 assert_eq!(Kind::decode(kind as u8, TAG_BYTES + min), Some(kind));
                 assert_eq!(Kind::decode(kind as u8, TAG_BYTES + max), Some(kind));
                 assert_eq!(Kind::decode(kind as u8, TAG_BYTES + min - 1), None);

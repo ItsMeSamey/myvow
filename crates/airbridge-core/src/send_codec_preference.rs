@@ -6,10 +6,15 @@ use crate::{Session, Shared};
 /// The local sending codec. Older peers can still receive LC3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
 pub enum SendCodec {
     #[default]
-    Lc3,
-    Opus,
+    Lc3 = 0,
+    Opus = 1,
+    Pcm16 = 2,
+    #[cfg_attr(feature = "serde", serde(alias="MuLaw"))]
+    Flac = 3,
+    Ldac = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,7 +36,8 @@ pub enum OpusSignal {
     Auto,
 }
 
-/// Local sender settings with independent options for the two codecs.
+/// Local sender settings. Fixed-rate stereo codecs retain the configurable
+/// LC3 and Opus options so switching back restores the previous selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -53,14 +59,14 @@ impl SendCodecPreference {
     /// The worker still requires current peer support before sending Opus.
     pub fn preferred_default() -> Self {
         Self {
-            codec: SendCodec::Opus,
+            opus_signal: OpusSignal::Auto,
             ..Self::default()
         }
     }
 
     pub fn validate(self) -> io::Result<()> {
         if SEND_CODEC_BITRATES_KBPS.contains(&self.lc3_bitrate_kbps)
-            && SEND_CODEC_BITRATES_KBPS.contains(&self.opus_bitrate_kbps)
+            && matches!(self.opus_bitrate_kbps, 0|32|64|96|128|160|192|256|320|512)
         {
             Ok(())
         } else {
@@ -73,11 +79,16 @@ impl SendCodecPreference {
 
     // Publish the codec and its options together to the send worker.
     pub fn pack(self) -> u32 {
-        (self.codec as u32)
+        // Bit 0 stays compatible with existing LC3 and Opus profiles. Bits
+        // 1..=22 are already allocated to channels, bitrates and signal.
+        let codec = self.codec as u32;
+        (codec & 1)
+            | ((codec & 2) << 22) | ((codec & 4) << 24)
             | ((self.lc3_channels as u32) << 1)
             | ((self.opus_channels as u32) << 3)
             | (u32::from(self.lc3_bitrate_kbps) << 5)
-            | (u32::from(self.opus_bitrate_kbps) << 13)
+            | ((u32::from(self.opus_bitrate_kbps) & 255) << 13)
+            | ((u32::from(self.opus_bitrate_kbps) >> 8) << 24)
             | ((self.opus_signal as u32) << 21)
     }
 
@@ -95,14 +106,16 @@ impl SendCodecPreference {
 
     pub(super) fn unpack(value: u32) -> Self {
         Self {
-            codec: if value & 1 == 0 {
-                SendCodec::Lc3
-            } else {
-                SendCodec::Opus
+            codec: match (value & 1) | ((value >> 22) & 2) | ((value >> 24) & 4) {
+                0 => SendCodec::Lc3,
+                1 => SendCodec::Opus,
+                2 => SendCodec::Pcm16,
+                3 => SendCodec::Flac,
+                _ => SendCodec::Ldac,
             },
             lc3_bitrate_kbps: ((value >> 5) & 0xff) as u16,
             lc3_channels: channels((value >> 1) & 0b11),
-            opus_bitrate_kbps: ((value >> 13) & 0xff) as u16,
+            opus_bitrate_kbps: (((value >> 13) & 0xff) | ((value >> 16) & 0x300)) as u16,
             opus_channels: channels((value >> 3) & 0b11),
             opus_signal: match (value >> 21) & 0b11 {
                 1 => OpusSignal::Voice,
@@ -197,11 +210,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preferred_profile_is_opus_with_unmodified_default_options() {
+    fn preferred_profile_matches_saved_lc3_auto_profile() {
         let preferred = SendCodecPreference::preferred_default();
-        assert_eq!(preferred.codec, SendCodec::Opus);
+        assert_eq!(preferred.pack(), 4_194_304);
         assert_eq!(
-            SendCodecPreference { codec: SendCodec::Lc3, ..preferred },
+            SendCodecPreference { opus_signal: OpusSignal::Music, ..preferred },
             SendCodecPreference::default(),
         );
         assert_eq!(SendCodecState::default().preference(), None);
@@ -209,6 +222,29 @@ mod tests {
             SendCodecState(AtomicU64::new(0)).preference(),
             Some(SendCodecPreference::default()),
         );
+    }
+
+    #[test]
+    fn extended_codec_bit_preserves_every_legacy_option() {
+        for (codec, wire) in [
+            (SendCodec::Lc3, 0),
+            (SendCodec::Opus, 1),
+            (SendCodec::Pcm16, 1 << 23),
+            (SendCodec::Flac, (1 << 23) | 1),
+        ] {
+            let profile = SendCodecPreference {
+                codec,
+                lc3_channels: SendChannels::Stereo,
+                lc3_bitrate_kbps: 128,
+                opus_bitrate_kbps: 160,
+                opus_channels: SendChannels::Mono,
+                opus_signal: OpusSignal::Auto,
+            };
+            let expected = wire | (2 << 1) | (1 << 3) | (128 << 5) | (160 << 13) | (2 << 21);
+            assert_eq!(profile.pack(), expected);
+            assert_eq!(SendCodecPreference::from_packed(expected).unwrap(), profile);
+            assert!(SendCodecPreference::from_packed(expected | (1 << 27)).is_err());
+        }
     }
 
     #[test]
@@ -228,7 +264,7 @@ mod tests {
         );
         assert!(preference.validate().is_ok());
         assert!(SendCodecPreference {
-            opus_bitrate_kbps: 256,
+            opus_bitrate_kbps: 257,
             ..preference
         }
         .validate()

@@ -271,7 +271,7 @@ pub(crate) fn local_cover_fixture() -> CachedArtwork {
         uri: file_uri(&path),
         path,
     };
-    fs::write(&fixture.path, include_bytes!("media_art/test-cover.png")).unwrap();
+    fs::write(&fixture.path, &test_cover()).unwrap();
     fixture
 }
 
@@ -295,6 +295,16 @@ pub(crate) fn cache_remote_artwork(bytes: &[u8]) -> Option<CachedArtwork> {
         .and_then(|mut file| file.write_all(bytes))
         .ok()?;
     Some(artwork)
+}
+
+#[cfg(test)]
+fn test_cover() -> Vec<u8> {
+    let mut bytes = io::Cursor::new(Vec::new());
+    let raster = image::RgbImage::from_fn(384, 288, |x, y| {
+        image::Rgb([x as u8, y as u8, 128])
+    });
+    raster.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
 }
 
 #[cfg(test)]
@@ -329,7 +339,7 @@ mod tests {
 
     #[test]
     fn real_cover_is_downscaled_cached_and_removed() {
-        let png = include_bytes!("media_art/test-cover.png");
+        let png = &test_cover();
         // A present runtime must decode this fixture.
         unsafe {
             let runtime = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_NOW);

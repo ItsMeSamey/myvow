@@ -222,6 +222,18 @@ class ReceiveBurstArchiveTest {
     }
 
     @Test
+    fun automaticTimingNeedsALiveScopeAndNeverRenewsOrReadsAMarker() {
+        val gate = ReceiveBurstGate(automatic = true)
+        val live = scope()
+        fun poll(scope: ReceiveBurstScope?, now: Long) = gate.poll(5L, scope, now) { error("read marker") }
+        assertNull(poll(null, 0L))
+        assertEquals(ReceiveBurstRequest(5L, live, RECEIVE_BURST_WINDOW_NS, true), poll(live, 0L))
+        assertEquals(false, poll(live, RECEIVE_BURST_WINDOW_NS)?.armed)
+        assertNull(poll(live, RECEIVE_BURST_WINDOW_NS + 1))
+        assertNull(ReceiveBurstGate().poll(5L, live, 1L) { null })
+    }
+
+    @Test
     fun armsOnlyForReceiveOnlyScopeAndExpiresWithoutRenewal() {
         val gate = ReceiveBurstGate()
         val scope = scope()

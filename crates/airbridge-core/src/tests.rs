@@ -525,7 +525,13 @@ fn capture_marks_follow_the_lc3_overlap_through_profile_changes_and_capture_paus
                             );
                             next_mark = Some(timing.time_ns);
                         } else {
-                            Receiver::record_feedback(s, &[180, 0, 180, 0]);
+                            // A single loss report now preserves stereo. Switch
+                            // explicitly to test overlap across a format change.
+                            session.set_send_codec_preference(SendCodecPreference {
+                                lc3_bitrate_kbps: 32,
+                                lc3_channels: SendChannels::Mono,
+                                ..Default::default()
+                            }).unwrap();
                         }
                         assert_eq!(session.push_capture(&input), input.len());
                     }
@@ -604,6 +610,8 @@ fn a_stale_rtt_does_not_lower_the_live_lc3_primary_rate() {
                         assert_eq!(stats.lc3_target_bps, Some(56_000));
                         // The ordinary transmitter has drained the baseline frame and
                         // will consume this feedback before encoding the next one.
+                        // RTT evidence is compared at millisecond precision.
+                        thread::sleep(Duration::from_millis(2));
                         let observed_ms = shared.elapsed_micros() / 1000;
                         if !fresh_pressure {
                             thread::sleep(Duration::from_millis(760));
@@ -669,7 +677,7 @@ fn loss_feedback_keeps_the_sender_on_ten_millisecond_lc3_frames() {
                 sequence as u64,
                 true,
                 1,
-                codec::PrimaryFormat::Lc3Mono10,
+                codec::PrimaryFormat::Lc3Stereo10,
                 repair,
             )
         };

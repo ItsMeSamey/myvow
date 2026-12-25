@@ -10,6 +10,11 @@ import android.widget.LinearLayout
 import android.widget.Space
 import androidx.core.view.ViewCompat
 import androidx.core.view.doOnAttach
+import smallthingz.ui.reverb.settings.ReverbSettingsToggle
+import smallthingz.ui.reverb.settings.ReverbSettingsToggleRole
+import smallthingz.ui.common.ToggleState
+import smallthingz.ui.input.NativeAndroidInteropRequests
+import smallthingz.ui.input.phase.NativeAndroidInteropNode
 import smallthingz.ui.components.CachedPathIconDrawable
 import smallthingz.ui.components.NativeActionSheet
 import smallthingz.ui.components.NativeDetailCardMarker
@@ -18,8 +23,6 @@ import smallthingz.ui.components.NativeGroupLayout
 import smallthingz.ui.components.NativePermissionRow
 import smallthingz.ui.components.NativeScreenSpacing
 import smallthingz.ui.geometry.Size
-import smallthingz.ui.input.NativeAndroidInteropRequests
-import smallthingz.ui.input.phase.NativeAndroidInteropNode
 import smallthingz.ui.input.phase.NativeClickPhaseNode
 import smallthingz.ui.reverb.ReverbDesign
 import smallthingz.ui.reverb.ReverbGlyphView
@@ -48,7 +51,8 @@ data class VowPermissionStatus(
 class VowPermissionsDialog(
     private val theme: ReverbTheme,
     private val title: String,
-    private val diagnostics: View,
+    private val startupState: () -> ToggleState,
+    private val changeStartup: (Boolean) -> Unit,
     private val request: (VowPermission) -> Unit,
 ) : AutoCloseable {
     private var states = emptyList<VowPermissionStatus>()
@@ -57,7 +61,6 @@ class VowPermissionsDialog(
     private var closed = false
     val isShowing: Boolean get() = presentation?.sheet?.let { it.isShowing && it.acceptsContentActions } == true
     val hasPresentation: Boolean get() = presentation != null
-    val acceptsDiagnosticActions: Boolean get() = presentation?.acceptsDiagnosticActions == true
     val isMediaReviewPending: Boolean get() = presentation?.mediaReviewAccepted == true
 
     fun bind(next: List<VowPermissionStatus>) {
@@ -115,8 +118,6 @@ class VowPermissionsDialog(
         private var systemRequest: VowPermissionStatus? = null
         var mediaReviewAccepted = false
             private set
-        val acceptsDiagnosticActions: Boolean
-            get() = sheet.canAcceptSensitiveAction && systemRequest == null && !mediaReviewAccepted
         private var systemRequestLostFocus = false
         private var focusObserver: ViewTreeObserver? = null
         private val systemFocus = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
@@ -134,19 +135,36 @@ class VowPermissionsDialog(
             setPalette(palette.field, palette.border)
         }
         private val rows = VowPermission.entries.associateWith(::Row)
+        private val startup = ReverbSettingsToggle(
+            context, theme, startupState(), ReverbSettingsToggleRole.AUTO_START, { host.inputRoot }, ::setStartup,
+        ).apply { bindDetails(1, "", null) }
+        private val startupInput = NativeAndroidInteropNode(startup.view, NativeAndroidInteropRequests())
+        private val startupHit = host.hit(startup.view, listOf(startupInput), minimumTouchTarget = Size.Zero)
+        private var startupClosed = false
+
+        private fun setStartup(enabled: Boolean) {
+            if (startupClosed) return
+            if (presentation === this && sheet.canAcceptSensitiveAction && systemRequest == null && !mediaReviewAccepted) {
+                changeStartup(enabled)
+            }
+            startup.bind(startupState(), theme)
+        }
+
+        private fun releaseStartup() {
+            if (startupClosed) return
+            startupClosed = true
+            startupInput.close()
+            startup.close()
+        }
+
         private val notice = theme.paragraph(context, "", NativeTypographyRole.BODY_MEDIUM).apply {
             setTextColor(palette.error)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        private val diagnosticsInput = NativeAndroidInteropNode(diagnostics, NativeAndroidInteropRequests())
-        private val diagnosticsHit = host.hit(diagnostics, listOf(diagnosticsInput), minimumTouchTarget = Size.Zero)
         val view: LinearLayout = object : LinearLayout(context), ReverbTextSurfaceScope {}.apply {
             orientation = LinearLayout.VERTICAL
             addView(group, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(notice, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
-            })
-            addView(diagnostics, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(NativeScreenSpacing.CONTROL_GAP_DP)
             })
         }
@@ -157,6 +175,10 @@ class VowPermissionsDialog(
                     dividerTop = index > 0
                 })
             }
+            startup.view.filterTouchesWhenObscured = true
+            group.addRow(startup.view, NativeGroupLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                dividerTop = true
+            })
             bind()
             val secure = WindowManager.LayoutParams.FLAG_SECURE
             val hostFlags = (anchor.rootView.layoutParams as? WindowManager.LayoutParams)?.flags ?: 0
@@ -169,7 +191,7 @@ class VowPermissionsDialog(
             sheet.setContent(
                 body = view,
                 actions = Space(context),
-                hitLayouts = listOf(host.hit(view, emptyList(), children = { rows.values.map { it.hit } + diagnosticsHit },
+                hitLayouts = listOf(host.hit(view, emptyList(), children = { rows.values.map { it.hit } + startupHit },
                     minimumTouchTarget = Size.Zero)),
                 scrollable = true,
             )
@@ -178,12 +200,12 @@ class VowPermissionsDialog(
                 focusObserver = surface.viewTreeObserver.also { it.addOnWindowFocusChangeListener(systemFocus) }
             }
             sheet.setOnDismissListener {
+                releaseStartup()
                 releaseFocusObserver()
                 if (presentation === this) {
                     if (mediaReviewAccepted) finishMediaReview()
                     else presentation = null
                 }
-                releaseDiagnostics()
             }
         }
 
@@ -216,19 +238,10 @@ class VowPermissionsDialog(
             focusObserver = null
         }
 
-        private fun releaseDiagnostics() {
-            if (diagnostics.parent !== view) return
-            view.removeView(diagnostics)
-            diagnosticsInput.close()
-        }
-
         fun dismiss() {
             releaseFocusObserver()
-            try {
-                sheet.dismiss()
-            } finally {
-                releaseDiagnostics()
-            }
+            releaseStartup()
+            sheet.dismiss()
         }
 
         private fun requestPermission(kind: VowPermission) {

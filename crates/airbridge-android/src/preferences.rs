@@ -333,6 +333,20 @@ mod tests {
     }
 
     #[test]
+    fn fixed_codec_ids_round_trip_from_both_android_directions() {
+        let raw = [100, 0, 0, 100, 0, 0, 0x800000, 1, 0, 0x800001, 2, 1];
+        assert!(pair(&raw).is_ok_and(|restored| fields(restored) == raw));
+    }
+
+    #[test]
+    fn extended_opus_rates_and_ldac_match_android_words() {
+        for profile in [0x180001, 0x1000001, 0x1080001, 0x2000001] {
+            let raw = [100, 0, 0, 100, 0, 0, profile, 1, 0, 0x4000000, 2, 1];
+            assert!(pair(&raw).is_ok_and(|restored| fields(restored) == raw));
+        }
+    }
+
+    #[test]
     fn invalid_java_values_do_not_become_an_accepted_register() {
         for bad in [
             [-1, 1, 0, 100, 0, 0],
@@ -346,7 +360,7 @@ mod tests {
             raw[..6].copy_from_slice(&bad);
             assert!(pair(&raw).is_err());
         }
-        for (offset, value) in [(6, 1), (7, -1), (8, 2), (9, 1 << 23)] {
+        for (offset, value) in [(6, 1), (7, -1), (8, 2), (9, 1 << 27)] {
             let mut raw = fields(AudioPreferences::default());
             raw[offset] = value;
             assert!(pair(&raw).is_err());

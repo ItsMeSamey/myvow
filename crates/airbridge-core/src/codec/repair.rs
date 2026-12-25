@@ -55,7 +55,8 @@ impl<'a> FrameParts<'a> {
 }
 
 pub(super) fn split(payload: &[u8], protected: bool) -> Option<FrameParts<'_>> {
-    if payload.is_empty() || payload.len() > MAX_PACKET {
+    let linear = !protected && payload.len() <= super::linear::MAX_SOURCE;
+    if payload.is_empty() || (payload.len() > MAX_PACKET && !linear) {
         return None;
     }
     let (mask, frames) = if protected {
@@ -357,6 +358,9 @@ impl AudioRepair {
         primary: &[u8],
         send: impl FnOnce(bool, &[u8]) -> bool,
     ) -> bool {
+        if carrier.id.format.is_linear() || primary.len() > MAX_PACKET {
+            return send(false, primary);
+        }
         let Carrier {
             id,
             now,
@@ -447,7 +451,8 @@ mod tests {
         for bad in [&[][..], &[0], &[16, 1, 2], &[1], &[1, 1, 2, 3]] {
             assert!(split(bad, true).is_none());
         }
-        assert!(split(&[1; MAX_PACKET + 1], false).is_none());
+        assert!(split(&[1; MAX_PACKET + 1], true).is_none());
+        assert!(split(&[1; super::super::linear::MAX_SOURCE + 1], false).is_none());
         assert_eq!(split(&data, false).unwrap().primary(), data);
     }
 

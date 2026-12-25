@@ -7,3 +7,7 @@
 **/build/
 **/.cxx/
 **/local.properties
+
+/src/
+/pkg/
+/*.pkg.tar.*

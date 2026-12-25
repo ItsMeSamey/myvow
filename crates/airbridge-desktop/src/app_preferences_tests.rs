@@ -596,6 +596,15 @@ fn failed_offline_save_does_not_pause_the_live_peers_confirmed_preferences() {
 
 #[test]
 fn directional_codec_profiles_persist_reopen_and_reject_stale_owners() {
+    for (outgoing, incoming) in [
+        (SendCodec::Opus, SendCodec::Lc3),
+        (SendCodec::Pcm16, SendCodec::Flac),
+    ] {
+        check_directional_persistence(outgoing, incoming);
+    }
+}
+
+fn check_directional_persistence(tx: SendCodec, rx: SendCodec) {
     let path = std::env::temp_dir().join(format!(
         "vow-codec-profiles-{}-{}.json",
         std::process::id(),
@@ -607,11 +616,12 @@ fn directional_codec_profiles_persist_reopen_and_reject_stale_owners() {
     );
     let owner = owner(&engine, FIRST);
     let outgoing = SendCodecPreference {
-        codec: SendCodec::Opus,
+        codec: tx,
         opus_bitrate_kbps: 128,
         ..Default::default()
     };
     let incoming = SendCodecPreference {
+        codec: rx,
         lc3_bitrate_kbps: 64,
         lc3_channels: SendChannels::Stereo,
         ..Default::default()

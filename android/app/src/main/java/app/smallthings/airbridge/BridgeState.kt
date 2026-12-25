@@ -331,6 +331,7 @@ internal data class BridgeSnapshot(
     val peerRoutePending: Boolean = false,
     val recoveringMedia: RecoveringMediaPresentation? = null,
     val routeSession: Any? = null,
+    val streams: StreamInventory = StreamInventory(),
 ) {
     val routePending: Boolean get() = pendingRoutePlan != null
     fun ownsCaptureConsent(
@@ -391,6 +392,8 @@ internal class ReceiveDiagnosticRoute(val peer: DesiredLink, val output: Any)
 internal object BridgeRuntime {
     val linkEnds = LinkEndHistory()
     var listenerOwner: Any? = null
+    // A boot listener owns discovery only, until a resumed activity takes over.
+    var openBootListener: (() -> Unit)? = null
     // Holds only the live inbound offer for which the UI launched an Android capture prompt.
     var consentOfferId: String? = null
         private set
@@ -407,7 +410,7 @@ internal object BridgeRuntime {
     }
 
     val needsListener: Boolean
-        get() = listenerOwner != null || desiredLink != null ||
+        get() = openBootListener != null || listenerOwner != null || desiredLink != null ||
             (consentOfferId != null && incoming?.id == consentOfferId)
 
     @Volatile var desiredLink: DesiredLink? = null
@@ -440,6 +443,7 @@ internal object BridgeRuntime {
     var changeRoute: ((RouteChange) -> Unit)? = null
     var audioPreferenceLocalId: String? = null
     var changePlaybackBoost: ((String) -> Unit)? = null
+    var mixer: StreamMixer? = null
     var changeAudioPreference: ((String, AudioPreferenceField, Int) -> Boolean)? = null
     var forgetAudioPreferences: ((AudioPreferenceForgetRequest) -> Boolean)? = null
     val audioPreferenceWork = AudioPreferenceWork()

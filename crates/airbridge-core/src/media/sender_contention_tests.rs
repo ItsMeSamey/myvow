@@ -63,6 +63,7 @@ fn inert_sender(start: Instant) -> crate::Shared {
             ..Default::default()
         }),
         media: Default::default(),
+        mixer: Default::default(),
         routes: Default::default(),
         preferences: Default::default(),
         send_codec: Default::default(),
@@ -70,6 +71,8 @@ fn inert_sender(start: Instant) -> crate::Shared {
         feedback_receipt: Default::default(),
         local_quality_report: Default::default(),
         peer_quality_report: Default::default(),
+        last_bound_rx_us: Default::default(),
+        peer_linear_generation: Default::default(),
         peer_opus_generation: Default::default(),
         peer_opus_repeat_generation: Default::default(),
         sent_encoding: Default::default(),

@@ -3,7 +3,7 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd},
         unix::{
             fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, SyncSender, TrySendError},
         Arc,
     },
     thread,
@@ -20,10 +20,10 @@ use std::{
 };
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::{
-    app::{DaemonCommand, DaemonSnapshot, Engine, QueuedAction},
+    app::{DaemonCommand, DaemonSnapshot, Engine},
+    background_status::Presenter as BackgroundStatus,
     virtual_audio::VirtualOutput,
     wake::Wake,
 };
@@ -34,7 +34,6 @@ pub(crate) const PROTOCOL_MISMATCH: &str =
 const SOCKET_NAME: &str = "control.sock";
 const REQUEST_LIMIT: usize = 4 * 1024;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
-const CLIENT_TIMEOUT: Duration = Duration::from_millis(350);
 const SERVER_TIMEOUT: Duration = Duration::from_millis(100);
 const ENGINE_INTERVAL: Duration = Duration::from_millis(80);
 const QUEUE_CAPACITY: usize = 16;
@@ -51,179 +50,6 @@ enum Response {
     Rejected(String),
 }
 
-/// Actions are serialized. A read-only status request can run alongside them.
-pub struct Client {
-    actions: SyncSender<Vec<QueuedAction>>,
-    polls: SyncSender<()>,
-    updates: Receiver<Update>,
-    status: StatusPoll,
-    outstanding_actions: usize,
-    queue_errors: Vec<Update>,
-}
-
-pub enum Update {
-    Status(io::Result<DaemonSnapshot>),
-    Action(QueuedAction, io::Result<DaemonSnapshot>),
-}
-
-#[derive(PartialEq, Eq)]
-enum StatusPoll {
-    Idle,
-    Pending,
-    Superseded,
-}
-
-impl Client {
-    pub fn new() -> Self {
-        Self::with_request(request)
-    }
-
-    fn with_request(
-        request: impl Fn(Option<DaemonCommand>) -> io::Result<DaemonSnapshot> + Send + Clone + 'static,
-    ) -> Self {
-        let (actions, commands) = mpsc::sync_channel::<Vec<QueuedAction>>(QUEUE_CAPACITY);
-        let (polls, status_requests) = mpsc::sync_channel(1);
-        let (reply, updates) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let status_reply = reply.clone();
-        let request = move |command| {
-            let started = Instant::now();
-            request(command).map(|mut snapshot| {
-                snapshot.request_started = Some(started);
-                snapshot
-            })
-        };
-        let read_status = request.clone();
-        let status_worker = thread::Builder::new()
-            .name("vow-terminal-status".into())
-            .spawn(move || {
-                while status_requests.recv().is_ok() {
-                    if status_reply
-                        .send(Update::Status(read_status(None)))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            });
-        let action_worker = thread::Builder::new()
-            .name("vow-terminal-actions".into())
-            .spawn(move || {
-                for batch in commands {
-                    for action in batch {
-                        let result = request(Some(action.command.clone()));
-                        if reply.send(Update::Action(action, result)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        Self {
-            actions,
-            polls,
-            updates,
-            status: StatusPoll::Idle,
-            outstanding_actions: 0,
-            queue_errors: [status_worker.err(), action_worker.err()]
-                .into_iter()
-                .flatten()
-                .map(|error| Update::Status(Err(error)))
-                .collect(),
-        }
-    }
-
-    pub fn actions_pending(&self) -> bool {
-        self.outstanding_actions > 0
-    }
-
-    pub fn poll(&mut self, actions: Vec<QueuedAction>) {
-        if actions.is_empty() {
-            if self.status == StatusPoll::Idle && self.outstanding_actions == 0 {
-                match self.polls.try_send(()) {
-                    Ok(()) => self.status = StatusPoll::Pending,
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.queue_errors.push(Update::Status(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "VOW's status queue is unavailable.",
-                        ))));
-                    }
-                    Err(TrySendError::Full(_)) => (),
-                }
-            }
-            return;
-        }
-
-        let count = actions.len();
-        match self.actions.try_send(actions) {
-            Ok(()) => {
-                self.outstanding_actions += count;
-                if self.status == StatusPoll::Pending {
-                    self.status = StatusPoll::Superseded;
-                }
-            }
-            Err(error) => {
-                let (actions, kind, message) = match error {
-                    TrySendError::Full(actions) => (
-                        actions,
-                        io::ErrorKind::InvalidInput,
-                        "VOW has too many pending actions. Try again shortly.",
-                    ),
-                    TrySendError::Disconnected(actions) => (
-                        actions,
-                        io::ErrorKind::BrokenPipe,
-                        "VOW's command queue is unavailable.",
-                    ),
-                };
-                self.queue_errors.extend(
-                    actions
-                        .into_iter()
-                        .map(|action| Update::Action(action, Err(io::Error::new(kind, message)))),
-                );
-            }
-        }
-    }
-
-    fn accept_update(&mut self, update: Update) -> Option<Update> {
-        match &update {
-            Update::Action(_, _) => self.outstanding_actions -= 1,
-            Update::Status(_) => {
-                // Only one poll may be outstanding, including replies awaiting UI delivery.
-                let poll = std::mem::replace(&mut self.status, StatusPoll::Idle);
-                if poll == StatusPoll::Superseded {
-                    return None;
-                }
-            }
-        }
-        Some(update)
-    }
-
-    pub fn take_updates(&mut self) -> Vec<Update> {
-        let mut updates = Vec::new();
-        while let Ok(update) = self.updates.try_recv() {
-            updates.extend(self.accept_update(update));
-        }
-        updates.append(&mut self.queue_errors);
-        updates
-    }
-}
-
-pub fn request(command: Option<DaemonCommand>) -> io::Result<DaemonSnapshot> {
-    let directory = runtime_directory()?;
-    check_private(&directory, Object::Directory)?;
-    let path = directory.join(SOCKET_NAME);
-    check_private(&path, Object::Socket)?;
-    let deadline = Instant::now() + CLIENT_TIMEOUT;
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket.connect_timeout(&SockAddr::unix(path)?, remaining(deadline)?)?;
-    let stream = UnixStream::from(OwnedFd::from(socket));
-    let mut connection = DeadlineStream { stream, deadline };
-    let message = command.map_or(Request::Status, Request::Action);
-    write_frame(&mut connection, &message, REQUEST_LIMIT)?;
-    match read_frame::<Response>(&mut connection, RESPONSE_LIMIT)? {
-        Response::State(state) => Ok(*state),
-        Response::Rejected(message) => Err(io::Error::new(io::ErrorKind::InvalidInput, message)),
-    }
-}
-
 pub fn run_daemon() -> io::Result<()> {
     let stopping = Arc::new(AtomicBool::new(false));
     for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -235,6 +61,7 @@ pub fn run_daemon() -> io::Result<()> {
     let virtual_output = VirtualOutput::start();
     let (route_wake, mut route_input) = Wake::pair()?;
     let mut engine = Engine::new(route_wake);
+    let mut background = BackgroundStatus::default();
     let result = (|| {
         let mut next_tick = Instant::now();
         while !stopping.load(Ordering::Acquire) {
@@ -244,6 +71,7 @@ pub fn run_daemon() -> io::Result<()> {
                 engine.tick();
                 next_tick = now + ENGINE_INTERVAL;
             }
+            background.update(engine.background_activity());
             let (connection_ready, route_ready, media_ready) = wait_for_work(
                 &socket.listener,
                 &mut route_input,
@@ -275,6 +103,7 @@ pub fn run_daemon() -> io::Result<()> {
         }
         engine.flush_active_peer_write(Instant::now())
     })();
+    drop(background);
     if !engine.shutdown_remote_presentation(Duration::from_secs(1)) {
         eprintln!("VOW media cleanup did not finish before shutdown.");
     }
@@ -774,125 +603,6 @@ mod tests {
             read_frame::<Response>(&mut status, RESPONSE_LIMIT).unwrap(),
             Response::State(_)
         ));
-    }
-
-    #[test]
-    fn actions_bypass_a_pending_status_and_only_a_fresh_poll_can_confirm_them() {
-        use crate::app::App;
-        use airbridge_core::MediaAction;
-        use std::sync::Mutex;
-
-        let next_update = |client: &mut Client| {
-            let update = client.updates.recv_timeout(Duration::from_secs(5)).unwrap();
-            client.accept_update(update)
-        };
-        for stale_result in [
-            Ok(DaemonSnapshot::default()),
-            Err(io::Error::from(io::ErrorKind::TimedOut)),
-        ] {
-            let (started, status_started) = mpsc::channel();
-            let (release, held) = mpsc::channel();
-            let held = Arc::new(Mutex::new(Some(held)));
-            let mut client = Client::with_request(move |command| {
-                if command.is_none() {
-                    let first_poll = held.lock().unwrap().take();
-                    if let Some(first_poll) = first_poll {
-                        started.send(()).unwrap();
-                        return first_poll.recv().unwrap();
-                    }
-                }
-                if matches!(command, Some(DaemonCommand::SetPeerSend { .. })) {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
-                }
-                let mut snapshot = DaemonSnapshot::default();
-                snapshot.headphones = true;
-                Ok(snapshot)
-            });
-            client.poll(Vec::new());
-            status_started.recv_timeout(Duration::from_secs(5)).unwrap();
-
-            let app = App::new();
-            let connect = DaemonCommand::Connect {
-                peer_id: "phone".into(),
-            };
-            let media = DaemonCommand::MediaAction {
-                session_id: "active".into(),
-                player_id: 1,
-                action: MediaAction::PlayPause,
-            };
-            let send = DaemonCommand::SetPeerSend {
-                peer_id: "phone".into(),
-                enabled: true,
-            };
-            client.poll(vec![app.capture_action(connect.clone())]);
-            client.poll(vec![
-                app.capture_action(media.clone()),
-                app.capture_action(send.clone()),
-            ]);
-            client.poll(Vec::new());
-            for expected in [connect, media] {
-                assert!(
-                    matches!(next_update(&mut client), Some(Update::Action(action, Ok(snapshot)))
-                    if action.command == expected && snapshot.headphones)
-                );
-            }
-            assert!(
-                matches!(next_update(&mut client), Some(Update::Action(action, Err(error)))
-                if action.command == send && error.kind() == io::ErrorKind::TimedOut)
-            );
-
-            release.send(stale_result).unwrap();
-            assert!(next_update(&mut client).is_none());
-            client.poll(Vec::new());
-            assert!(
-                matches!(next_update(&mut client), Some(Update::Status(Ok(snapshot)))
-                if snapshot.headphones)
-            );
-        }
-    }
-
-    #[test]
-    fn delayed_ui_delivery_preserves_status_without_reviving_its_error_sample() {
-        use crate::app::App;
-        use crate::DaemonStatus;
-        let mut state = DaemonSnapshot::default();
-        let stats = airbridge_core::Stats {
-            peer: Some("127.0.0.1:49760".parse().unwrap()),
-            audio_error_permille: Some(250),
-            ..Default::default()
-        };
-        state.live = Some(
-            serde_json::from_value(serde_json::json!({
-                "id": "timing", "session_id": "synthetic", "peer_name": "Phone",
-                "stats": stats, "phase": "Running", "dropped_frames": 0
-            }))
-            .unwrap(),
-        );
-        for action in [false, true] {
-            let copy = state.clone();
-            let mut client = Client::with_request(move |_| Ok(copy.clone()));
-            let mut app = App::new();
-            client.poll(if action {
-                vec![app.capture_action(DaemonCommand::SetOutput(None))]
-            } else {
-                Vec::new()
-            });
-            let update = client.updates.recv_timeout(Duration::from_secs(3)).unwrap();
-            let mut daemon = DaemonStatus::default();
-            daemon.update(
-                &mut app,
-                update,
-                Instant::now() + Duration::from_millis(1_200),
-            );
-            assert_eq!(
-                app.active_live().unwrap().stats.audio_error_permille,
-                Some(250)
-            );
-            assert!(
-                app.displayed_metrics.error_until.is_none(),
-                "queued action={action}"
-            );
-        }
     }
 
     struct TestDirectory(PathBuf);

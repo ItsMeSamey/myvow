@@ -1,6 +1,5 @@
 package app.smallthings.airbridge
 
-import android.media.AudioRecord
 
 /**
  * JNI contract with crates/airbridge-android. Addresses are numeric Rust SocketAddr strings.
@@ -46,8 +45,10 @@ object NativeBridge {
     @JvmStatic external fun setRecordCaptureEnabled(handle: Long, enabled: Boolean)
     /** Blocks on the configured Android input until it is stopped or fails. */
     // True when Android invalidated the active AudioRecord.
-    @JvmStatic external fun runCapture(handle: Long, record: AudioRecord, mono: Boolean): Boolean
+    @JvmStatic external fun runCapture(handle: Long, record: Any, mono: Boolean): Boolean
     @JvmStatic external fun stats(handle: Long): NativeStats
+    @JvmStatic external fun syncMixer(handle: Long, local: ByteArray): ByteArray
+    @JvmStatic external fun setRemoteVolume(handle: Long, id: Long, percent: Int): Boolean
     @JvmStatic external fun receiveBurstScope(handle: Long): LongArray?
     @JvmStatic external fun readReceiveBurst(
         handle: Long, armed: Boolean, processStartMs: Long, processStartNs: Long, audioSession: Long,
@@ -108,6 +109,7 @@ class NativeStats(
     val rxChannels: Int = 0,
     val peerSupportsCodecProfiles: Boolean = false,
     val receiveOnly: Boolean = false,
+    val peerSupportsLinearCodecs: Boolean = false,
 ) {
     internal val receiveLatency = AudioLatencyReading.fromNative(receiveObservation, LatencyDirection.RECEIVE)
     internal val sendLatency = AudioLatencyReading.fromNative(sendObservation, LatencyDirection.SEND)

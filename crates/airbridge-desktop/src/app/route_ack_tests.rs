@@ -94,6 +94,8 @@ mod async_route_ack_tests {
         app.live = Some(AudioLink {
             view,
             diagnostics: AudioDiagnostics::default(),
+            worker_retry_at: None,
+            last_drop_report: None,
             worker: None,
             route_problem: None,
             route: Route::default(),
@@ -110,6 +112,23 @@ mod async_route_ack_tests {
             soft_recovery_deadline: None,
         });
         app
+    }
+
+    #[test]
+    fn worker_restart_respects_an_intervening_pause() {
+        let (_link, desktop, _phone, _key) = paired();
+        let mut engine = control_engine(&desktop);
+        let now = Instant::now();
+        let retry = now + WORKER_RETRY;
+        engine.live.as_mut().unwrap().worker_retry_at = Some(retry);
+        engine.poll_link(now);
+        assert!(engine.live.as_ref().unwrap().worker.is_none());
+        engine.state.direction = Direction::Paused;
+        engine.poll_link(retry);
+        let live = engine.live.as_ref().unwrap();
+        assert!(live.worker.is_some());
+        assert!(live.worker_retry_at.is_none());
+        assert!(live.route.capture.is_none() && live.route.playback.is_none());
     }
 
     #[test]

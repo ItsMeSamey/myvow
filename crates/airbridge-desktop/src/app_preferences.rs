@@ -299,6 +299,20 @@ impl Engine {
                 }
             }
         }
+        let mut migrated = self.preferences.desired(&peer.id);
+        let before = migrated;
+        for sender in 0..2 {
+            let mut profile = migrated.codec_profiles[sender].preference;
+            if profile.codec == airbridge_core::SendCodec::Pcm16 {
+                profile.codec = airbridge_core::SendCodec::Flac;
+                migrated = migrated.edited_codec_profile(sender as u8, profile, writer)?;
+            }
+        }
+        if before != migrated && self.preferences.ensure_writable(&peer.id).is_ok() {
+            if let Err(error) = self.stage_peer_preferences(peer, migrated) {
+                self.preference_error(Some(peer.clone()), &error);
+            }
+        }
         let (accepted, confirmed) = self.accepted_preferences_for_session(peer);
         session.configure_audio_preferences(&local_id, &peer.id, accepted, confirmed)?;
         self.preferences.native_save = None;

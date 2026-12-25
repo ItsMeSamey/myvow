@@ -118,6 +118,8 @@ class BridgeService : Service() {
     )
     private var workerOpeningPlayback: OpeningPlayback? = null
     private var workerPlaybackUnavailableAt: Long? = null
+    private var lastPlaybackRetryMs: Long? = null
+    private var dropMonitor = DropMonitor()
     private var workerPlan: SessionPlan? = null
     private var workerLatencyRoutes = LatencyRoutes()
     private var input: CaptureInput? = null
@@ -173,6 +175,12 @@ class BridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             BridgeMediaSession.ACTION_CONTROL -> systemMedia.handle(intent)
+            ACTION_BOOT_LISTEN -> if (discovery == null && !listenerStopping && !listenerRestarting &&
+                DiscoveryStartup.enabled(this) && !BridgeRuntime.needsListener
+            ) {
+                BridgeRuntime.openBootListener = ::openBootListener
+                startListening()
+            }
             ACTION_LISTEN -> if (BridgeRuntime.listenerOwner != null) startListening()
             ACTION_START -> {
                 val request = BridgeRuntime.pending
@@ -202,8 +210,20 @@ class BridgeService : Service() {
         main.post(discoveryPoll)
     }
 
+    private fun openBootListener() {
+        if (BridgeRuntime.listenerOwner == null || destroyed || listenerStopping) return
+        BridgeRuntime.openBootListener = null
+        // The UI is now foreground. Only now may normal saved-peer restoration run.
+        if (!listenerRestarting) publishDiscoveryReady(BridgeRuntime.snapshot)
+    }
+
     private fun publishDiscoveryReady(snapshot: BridgeSnapshot) {
         val controller = discovery ?: return
+        if (BridgeRuntime.openBootListener != null) {
+            publish(snapshot, ListenerPhase.LISTENING)
+            diagnostics.event(DiagnosticEvent.DISCOVERY_READY)
+            return
+        }
         if (connectionSelection.restore(controller, peerAudio)) {
             selectionReadRetryAt = null
             publishedSelectionWarning = connectionSelection.restoreWarning
@@ -257,7 +277,7 @@ class BridgeService : Service() {
         }
         updateLinkWakeLock(BridgeRuntime.desiredLink != null)
         val events = try {
-            controller.poll()
+            controller.poll(discoveryOnly = BridgeRuntime.openBootListener != null)
         } catch (error: Exception) {
             discoveryPollFailed(error)
             return
@@ -288,7 +308,8 @@ class BridgeService : Service() {
                 // A transient read failure or damaged record carries no decision from the user.
                 // A known peer's fresh offer usually skips the prompt, so it cannot repair unknown intent.
                 val needsLocalChoice = desired == null && connectionSelection.restoreWarning != null
-                if (selectionReadRetryAt != null ||
+                if ((BridgeRuntime.openBootListener != null && event.recovering) ||
+                    selectionReadRetryAt != null ||
                     (needsLocalChoice && (event.recovering || event.remembered))
                 ) {
                     rejectOffer(controller, event.id, busy = true)
@@ -302,7 +323,8 @@ class BridgeService : Service() {
                             rejectOffer(controller, event.id, busy = true)
                         else -> acceptRecovery(controller, event.id, desired)
                     }
-                } else if ((BridgeRuntime.listenerOwner == null && event.id != BridgeRuntime.consentOfferId) ||
+                } else if ((BridgeRuntime.listenerOwner == null && BridgeRuntime.openBootListener == null &&
+                    event.id != BridgeRuntime.consentOfferId) ||
                     audioBusy() || recoveryOffer != null || desired != null ||
                     (incomingId != null && incomingId != event.id)
                 ) {
@@ -330,7 +352,7 @@ class BridgeService : Service() {
         }
         var retryAt: Long? = null
         if (!audioBusy() && selectionReadRetryAt == null) {
-            retryAt = reconnectIfNeeded(controller)
+            if (BridgeRuntime.openBootListener == null) retryAt = reconnectIfNeeded(controller)
             refreshOfferNotification()
         }
         if (nearbyChanged || events.isNotEmpty()) BridgeRuntime.onDiscoveryChanged?.invoke()
@@ -467,7 +489,7 @@ class BridgeService : Service() {
 
     private fun restartDiscovery() {
         if (destroyed || listenerStopping) return
-        if (BridgeRuntime.listenerOwner == null && BridgeRuntime.desiredLink == null) {
+        if (!BridgeRuntime.needsListener) {
             stopListening()
             return
         }
@@ -486,7 +508,7 @@ class BridgeService : Service() {
     }
 
     private fun refreshOfferNotification() {
-        val sender = BridgeRuntime.incoming?.takeUnless { it.remembered }
+        val sender = BridgeRuntime.incoming?.takeUnless { it.autoAccept }
             ?.device?.name?.ifBlank { "a nearby device" }
         val detail = sender?.let { "Request from $it" }
             ?: BridgeRuntime.desiredLink?.device?.name?.let { "Reconnecting to $it" }
@@ -684,6 +706,8 @@ class BridgeService : Service() {
             diagnosticAudioCadence.reset()
             reportedDiagnosticFailure = false
             workerLatencyRoutes = LatencyRoutes()
+            lastPlaybackRetryMs = null
+            dropMonitor = DropMonitor()
             workerPlan = request.plan.copy(source = null, receive = false)
             val receiveError = if (request.plan.receive) applyRoute(RouteChange.Receive(true)) else null
             val opening = workerOpeningPlayback != null
@@ -693,6 +717,10 @@ class BridgeService : Service() {
             val handle = nativeHandle
             main.post {
                 if (!isCurrentSession(handle)) return@post
+                BridgeRuntime.mixer = StreamMixer(handle, main, { isCurrentSession(handle) }) { streams ->
+                    val state = BridgeRuntime.snapshot
+                    if (state.streams != streams) publish(state.copy(streams = streams))
+                }
                 updatePeerNotification(Phase.WAITING, plan, refreshType = true, playbackOpening = opening)
                 if (request.plan.receive) setActiveClientError(ClientErrorSource.RECEIVE, receiveError)
                 val sendWarning = sendError ?: preparationWarning
@@ -960,7 +988,7 @@ class BridgeService : Service() {
             checkNotNull(localId)
             val configured = preferenceWork.withActiveWork {
                 // Keep the accepted tuple and confirmation in one admitted turn.
-                migrateLegacySendCodec(link.device.id, localId, owner)
+                migrateLegacyCodecs(link.device.id, localId, owner)
                 flushOwnedAudioPreferences(link.device.id, owner, retiring = false)
                 val state = checkNotNull(peerAudio.audioPreferenceStorageState(owner))
                 NativeBridge.configureAudioPreferences(
@@ -982,15 +1010,19 @@ class BridgeService : Service() {
         }
     }
 
-    private fun migrateLegacySendCodec(deviceId: String, localId: String, owner: AudioPreferenceOwner) {
-        val legacy = peerAudio.readLegacySendCodec(deviceId) ?: return
+    private fun migrateLegacyCodecs(deviceId: String, localId: String, owner: AudioPreferenceOwner) {
         val persisted = checkNotNull(peerAudio.audioPreferenceStorageState(owner)).value
         val retained = offlinePreferenceStages[deviceId]?.takeIf { peerAudio.isAudioPreferenceOwnerCurrent(it.owner) }
         val current = retained?.let { mergedPreferences(persisted, it.preferences) } ?: persisted
-        if (current.codec(audioPreferenceWriter(localId, deviceId)).revision != 0L) return
-        val prepared = checkNotNull(AudioPreferences.fromNativeFields(NativeBridge.prepareSavedAudioPreference(
-            localId, deviceId, current.toNativeFields(), null, AudioPreferenceField.SEND_CODEC.wire, legacy.toWireInt(),
-        )))
+        val edits = current.codecMigrations(audioPreferenceWriter(localId, deviceId), peerAudio.readLegacySendCodec(deviceId))
+        if (edits.isEmpty()) return
+        // Changes require new revisions. Never repurpose an existing revision with a different value.
+        var prepared = current
+        for ((field, settings) in edits) {
+            prepared = checkNotNull(AudioPreferences.fromNativeFields(NativeBridge.prepareSavedAudioPreference(
+                localId, deviceId, prepared.toNativeFields(), null, field.wire, settings.toWireInt(),
+            )))
+        }
         offlinePreferenceStages[deviceId] = StagedAudioPreferences(owner, prepared, retained?.edits.orEmpty())
         hasRetainedPreferences.set(true)
     }
@@ -1958,6 +1990,7 @@ class BridgeService : Service() {
             main.post {
                 if (!isCurrentSession(handle)) return@post
                 val phase = if (stats.peer == null) Phase.WAITING else Phase.CONNECTED
+                BridgeRuntime.mixer?.connected(phase == Phase.CONNECTED)
                 val selected = activeLink?.takeIf { it === BridgeRuntime.desiredLink }
                 val current = mediaForTransport(BridgeRuntime.snapshot, phase, selected, handle, sampledMedia, lostAt)
                 if (phase == Phase.CONNECTED && !stats.receiveOnly && selected?.agreed == true) {
@@ -2043,6 +2076,9 @@ class BridgeService : Service() {
     ) {
         try {
             stats.audioDiagnostic?.let { Log.i(AUDIO_DIAGNOSTICS_TAG, it) }
+            dropMonitor.observe(stats, plan?.receive == true, plan?.source != null, poll.elapsedMs) { fields ->
+                diagnostics.dropEvent(gaps.session, fields)
+            }
             recordDiagnosticStats(stats, plan, routes, poll, gaps)
             val session = gaps.session
             val binding = BridgeRuntime.receiveDiagnosticRoute?.takeIf {
@@ -2171,7 +2207,16 @@ class BridgeService : Service() {
             plan.source == AudioSource.MICROPHONE && !sendRoutePending
         val microphoneStopped = microphoneFailed && !recoverNativeMicrophone()
         if (!playbackFailed && !microphoneFailed) return
-        if (playbackFailed) applyRoute(RouteChange.Receive(false))
+        // A failed output stream can outlive a short device or route transition.
+        // Recreate only an established route, never a pending peer request.
+        val now = SystemClock.elapsedRealtime()
+        val retryPlayback = playbackFailed && plan.receive && workerOpeningPlayback == null &&
+            lastPlaybackRetryMs?.let { now - it >= 20_000L } != false
+        val closed = playbackFailed && applyRoute(RouteChange.Receive(false)) == null
+        val restarted = if (closed && retryPlayback) {
+            lastPlaybackRetryMs = now
+            applyRoute(RouteChange.Receive(true)) == null
+        } else false
         if (microphoneStopped) applyRoute(RouteChange.Send(null))
         val applied = checkNotNull(workerPlan)
         val routes = workerLatencyRoutes
@@ -2184,11 +2229,11 @@ class BridgeService : Service() {
         val sendRevision = owner?.takeIf { microphoneStopped }?.let {
             peerAudio.routeChoiceRevision(it.device.id, AudioRoute.SEND)
         }
-        if (playbackFailed && !applied.receive) advertisePeerRoute(AudioRoute.SEND, false)
+        if (playbackFailed && !restarted && !applied.receive) advertisePeerRoute(AudioRoute.SEND, false)
         if (microphoneStopped && !sendRoutePending && applied.source == null) advertisePeerRoute(AudioRoute.RECEIVE, false)
         main.post {
             if (owner != null && BridgeRuntime.desiredLink === owner) {
-                if (playbackFailed && !applied.receive &&
+                if (playbackFailed && !restarted && !applied.receive &&
                     peerAudio.routeChoiceRevision(owner.device.id, AudioRoute.RECEIVE) === receiveRevision
                 ) retainLiveRoute(owner, RouteChange.Receive(false))
                 if (microphoneStopped && applied.source == null &&
@@ -2200,7 +2245,7 @@ class BridgeService : Service() {
             if (playbackFailed || microphoneStopped) {
                 updatePeerNotification(current.phase, applied, refreshType = !current.routePending, playbackOpening = opening)
             }
-            if (playbackFailed) {
+            if (playbackFailed && !restarted) {
                 setActiveClientError(ClientErrorSource.RECEIVE, "Peer playback stopped. Turn Play peer audio on to restore it.")
             }
             if (microphoneStopped && !sendRoutePending) {
@@ -2397,6 +2442,8 @@ class BridgeService : Service() {
         active = false
         BridgeRuntime.changeRoute = null
         BridgeRuntime.changePlaybackBoost = null
+        BridgeRuntime.mixer?.close()
+        BridgeRuntime.mixer = null
         BridgeRuntime.declineRemoteSend = null
         queuedRemoteRoutes.clear()
         // Keep new audio starts blocked until worker cleanup and earlier callbacks have drained.
@@ -2569,6 +2616,7 @@ class BridgeService : Service() {
     }
 
     override fun onDestroy() {
+        BridgeRuntime.openBootListener = null
         val preferenceRetirement = if (sessionWorker.isInitialized()) preferenceWork.beginRetirement() else null
         destroyed = true
         if (active) BridgeRuntime.linkEnds.record(LinkEndReason.SERVICE_ENDED, SystemClock.elapsedRealtime(), false)
@@ -2591,6 +2639,8 @@ class BridgeService : Service() {
         val closingTime = DiagnosticTime()
         BridgeRuntime.changeRoute = null
         BridgeRuntime.changePlaybackBoost = null
+        BridgeRuntime.mixer?.close()
+        BridgeRuntime.mixer = null
         if (BridgeRuntime.changeAudioPreference === preferenceAction) {
             BridgeRuntime.changeAudioPreference = null
             BridgeRuntime.audioPreferenceLocalId = null
@@ -2747,6 +2797,7 @@ class BridgeService : Service() {
         private const val AUDIO_START_TIMEOUT_MS = 10_000L
         private const val PLAYBACK_PERMISSION_REMINDER = "Turn Send local audio on to restore playback sharing."
         private const val LISTENING_DETAIL = "Listening for nearby devices"
+        internal const val ACTION_BOOT_LISTEN = "app.smallthings.airbridge.BOOT_LISTEN"
         internal const val ACTION_LISTEN = "app.smallthings.airbridge.LISTEN"
         internal const val ACTION_DISCONNECT = "app.smallthings.airbridge.DISCONNECT"
         internal const val EXTRA_DISCONNECT_OWNER = "app.smallthings.airbridge.DISCONNECT_OWNER"

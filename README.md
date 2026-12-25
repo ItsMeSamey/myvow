@@ -1,41 +1,57 @@
-# VoiceOver Wi-Fi
+# myvow
 
-Live audio between a Linux desktop and an Android phone on the same Wi-Fi network. The desktop uses a mouse- and keyboard-driven terminal interface. The Android app uses the SmallThingz Kotlin UI library. The Rust transport is shared.
+**0.1.0 · Alpha** — Android and desktop releases may change the wire protocol and saved settings without backward compatibility guarantees. Update both devices together.
 
-Version **0.1.0** is an alpha release.
+Stream audio between a Linux desktop and Android over the same Wi-Fi network. The Qt 6 Widgets client controls a per-user audio service. Closing the window keeps the session running.
+
+## Arch Linux
+
+From the repository root run the following commands as your desktop user.
+
+```sh
+makepkg -si
+systemctl --user enable --now myvow.service
+```
+
+Open **myvow** in your application launcher. The package installs the executable in /usr/bin, two systemd user units, and a launcher with a scalable icon. If upgrading from the old manual installation, disable and stop vow.service before starting myvow.service. Both use the same socket and pairing store.
+
+## Startup
+
+Open **Settings** with Ctrl+, on Linux. The audio service can start in the background at login. Enable **Open the window at login** to start the Qt interface too. These switches manage the user units `myvow.service` and `myvow-window.service`. Changes apply at the next login and leave current playback alone.
+
+On Android, **Permissions & startup → Start discovery at boot** is off by default. When enabled, discovery starts after the first unlock. Open the app to resume audio or approve capture.
+
+Both launchers use `qt/myvow.svg`. After preparing the Android dependencies, run `python tools/render-launcher.py` with `rsvg-convert` installed after editing the icon.
 
 ## Connect two devices
 
-1. Open VoiceOver Wi-Fi on both devices. On Linux, the terminal interface starts a systemd user service that stays running after you close the terminal. On Android, opening the app starts discovery. A selected connection and its recovery can continue through the foreground audio service when you switch apps. Both devices need a trusted local network with IPv4 reachability and mDNS multicast. Guest networks with client isolation can block discovery or the connection.
-2. Select the linked-chain icon beside a peer in the nearby devices list. For the first connection, the recipient chooses **Accept** or **Decline**. Once paired, the devices remember each other. The heading shows the peer count. Use **Refresh** to rescan immediately, or wait for the next 30-second scan.
-3. Use Audio controls on the left side of the device’s joined buttons to set Send and Receive. When Send is enabled, choose **Source** and **Outgoing codec**. Each device remembers its outgoing codec, target bitrate and channel preference for that peer. Opus also has a content setting for music, voice or automatic detection. Starting Send enables playback on the peer. Starting Receive asks the peer to approve capture on its device. Use headphones when sending from a microphone while playing peer audio.
-4. On Linux, leave the peer’s Source on **Auto** to send applications playing on the default output. To send selected applications, route them to **VOW** in system audio settings. Use the peer’s Source selector for other inputs. On Android, **Microphone** requires microphone permission. **Device playback** also requires Android’s playback-capture consent.
-5. The active device card on Home shows measured audio latency, recent audio packet errors, and available player controls. While receiving audio, open Android’s media controls or your Linux desktop’s media controls or notifications to see the source and, when available, the track title, cover art, and playback controls. **Connections** lists remembered devices and lets you forget them. **Disconnect** stops the session and its recovery. VOW otherwise tries to restore the authenticated peer after a network interruption or address change.
+1. Open VOW on Android and myvow on Linux. Select your phone under **Devices** and choose **Connect**. Approve the first request on the other device.
+2. Under **Audio**, choose which device sends audio and which plays it. Use headphones for duplex. The automatic desktop source follows your output. Choose a specific monitor or input to change it.
+3. Under **Encoding**, choose the stream and codec. Adaptive mode adjusts to the network. A manual rate holds the requested primary target through loss and recovery. Opus packet sizes can vary. Repair packets and headers increase network usage.
 
-VoiceOver Wi-Fi discovers peers through mDNS. Both devices send outbound UDP probes on the local network so stateful firewalls can admit replies. Connection setup and audio use UDP. With no saved codec choice, VOW prefers Opus. It uses LC3 until the peer confirms Opus support. The network must allow multicast discovery and direct traffic between devices.
+VoiceOver Wi-Fi discovers peers through mDNS. Both devices send outbound UDP probes on the local network so stateful firewalls can admit replies. Connection setup and audio use UDP. The default is adaptive LC3. Opus, FLAC and LDAC require confirmation from the peer. An older peer can continue receiving LC3. The network must allow multicast discovery and direct traffic between devices.
+
+### Audio formats
+
+| Format | Primary payload | Use |
+| --- | --- | --- |
+| LC3 | Adaptive or 32–160 kb/s | Everyday listening |
+| Opus | Adaptive or 32, 64, 96, 128, 160, 192, 256, 320 or 512 kb/s | Lossy music and speech with selectable content hints |
+| FLAC | Variable, up to 1,536 kb/s | Lossless transport of the captured 16-bit stereo samples |
+| LDAC HQ | 990 kb/s | High-quality lossy 48 kHz stereo |
+
+FLAC sends an independent frame every 10 ms and stores incompressible blocks as raw samples. LDAC sends groups of three or four frames. Large blocks span two authenticated packets. Losing either packet loses the block. High-rate Opus above 160 kb/s, FLAC and LDAC do not use the separate repeat channel. Try LC3 or lower-rate Opus if the network drops packets. Previously saved PCM16 and μ-law selections migrate to FLAC.
+
+
+### Multiple players and volume
+
+The desktop sidebar lists the phone’s shared media sessions and routes playback controls to each player independently. On Android, allow notification access to share players. To hear the phone on Linux, select **Device playback** on the phone, enable sending and approve Android’s capture prompt.
+
+Open **Mixer** on Linux or the connected device’s audio settings on Android. The connected peer can see stream names and titles and change individual levels. Desktop changes affect the corresponding application’s system playback stream. Android gain changes affect the audio shared to the peer. Playback boost applies to the entire incoming mix.
+
+Android can identify apps through accessible media sessions. During playback capture myvow requests separate recorders for up to six different app UIDs and saves each gain by package name. Apps sharing a UID share a gain. The remaining eligible audio uses **Other apps**. When Android permits only one recorder, **Device playback** controls the whole captured mix. Whether apps can play together depends on [Android audio focus](https://developer.android.com/media/optimize/audio-focus) and the apps themselves.
 
 Android playback capture is subject to Android’s app capture policies, including on rooted devices. Apps that opt out of capture stay excluded. [Android playback capture](https://developer.android.com/media/platform/av-capture)
-
-Hover over terminal buttons or use Tab and Shift-Tab to select them. Click or press Enter to activate a button. Press ? for keyboard help. **Waiting for audio** means the peer is connected and has yet to send audio. You can pause audio and leave the connection open.
-
-Set `VOW_REDUCED_MOTION=1` when starting the desktop app to turn off screen transitions and use a static scan indicator.
-
-## Run the desktop app
-
-The desktop build targets Linux with PulseAudio or PipeWire’s PulseAudio server, including capture from sink monitors. The desktop app requires `libpulse.so.0`. Desktop media controls and playback notifications for received audio use the session D-Bus. The executable includes its D-Bus client library. Run `airbridge-desktop --dbus-license` to view its licenses and source information.
-
-Linux reads cover art from the local player's MPRIS metadata. It supports user-owned regular files and small embedded JPEG, PNG, or WebP images. VOW can share JPEG and PNG covers without system image loaders. WebP covers use the native GdkPixbuf runtime and its installed WebP loader. This software is based in part on the work of the Independent JPEG Group. Run `airbridge-desktop --artwork-license` for the bundled image library notices. When a cover is missing, unsupported, or available only through a network URL, VOW still shares the player title and controls.
-
-When sharing audio from a Linux speaker or headphone output while receiving peer audio, VOW captures each local application playing on that output. Incoming peer audio plays on the configured playback device and stays out of the outgoing mix. Applications keep their original output and volume.
-
-Build from source with Rust 1.95 or later, CMake, a C compiler, and the PulseAudio client library for your distribution. Install the PipeWire and SPA development headers before building to enable native routing notifications. Cargo discovers them through pkg-config. Builds without the headers check program routes through the PulseAudio API.
-
-```sh
-cargo build --locked --release -p airbridge-desktop
-cargo run --locked --release -p airbridge-desktop
-cargo run --locked --release -p airbridge-desktop -- --smoke
-cargo run --locked --release -p airbridge-desktop -- --devices
-```
 
 ## Install or build Android
 
@@ -43,18 +59,21 @@ Build the debug APK for Android 10 or later. The APK includes ARM64 and x86-64. 
 
 ## Audio diagnostics
 
-The desktop service records a `VOWArtwork` entry when counts change for confirmed local players in a connected session. The counts distinguish missing and remote-only covers, rejected sources, usable local and embedded sources, decode results, and artwork submitted to the local transport. Submission measures the sender stage. These entries contain no track, player, URL, path, or image data. View them with `journalctl --user -u vow.service -g VOWArtwork`.
+Debug builds enable additional diagnostics automatically. Desktop drop and recovery events carry Unix timestamps in the user journal. Android keeps a rotating private log in `no_backup/vow-diagnostics` with voice and connection events. Neither client uploads these logs.
+
+
+The desktop service records a `VOWArtwork` entry when counts change for confirmed local players in a connected session. The counts distinguish missing and remote-only covers, rejected sources, usable local and embedded sources, decode results, and artwork submitted to the local transport. Submission measures the sender stage. These entries contain no track, player, URL, path, or image data. View them with `journalctl --user -u myvow.service -g VOWArtwork`.
 
 The audio service records `VOWAudio` entries when the link changes, packet errors reach 5%, the audio path reports a fault, or playback recovers. Records contain relative session time, receive and peer-reported send errors, RTT, queue depth, underruns, dropped frames, and the outgoing codec and its target bitrate. Error rates use parts per thousand, so `50` means 5%. A value of `-1` marks a measurement that is unavailable. Logs contain no audio samples or peer identifiers.
 
 ```sh
-journalctl --user -u vow.service -g VOWAudio
+journalctl --user -u myvow.service -g VOWAudio
 adb logcat -s VOWAudio:I
 ```
 
 ## Latency
 
-- Both apps capture and render 48 kHz PCM. With LC3 selected, each primary packet carries 10 ms of new audio. VOW starts with a 64 kb/s audio budget, including 56 kb/s for stereo LC3. On a consistently healthy link the stereo bitrate can reach 160 kb/s. On a constrained link VOW can mix to mono. Network headers add to these rates. [Bluetooth SIG LC3 specification](https://www.bluetooth.com/specifications/specs/low-complexity-communication-codec-1-0-1/)
+- Both apps capture and render 48 kHz PCM. With LC3 selected, each primary packet carries 10 ms of new audio. Adaptive mode adjusts the primary payload budget. On a consistently healthy link the stereo bitrate can reach 160 kb/s. On a constrained link VOW can mix to mono. Network headers add to these rates. [Bluetooth SIG LC3 specification](https://www.bluetooth.com/specifications/specs/low-complexity-communication-codec-1-0-1/)
 - A later packet can also carry a complete copy of earlier audio. When bandwidth permits, VOW can repeat a packet about 3 ms after sending it. During heavy loss it can send another copy at about 5 ms if recent throughput supports it. New audio takes priority. The receiver uses a timely copy to recover a missing frame and uses codec concealment if no usable copy arrives by playback time.
 - A bounded jitter buffer and small playback speed adjustments handle uneven arrivals and clock drift. Heartbeats keep the link active during silence.
 - Android playback and microphone capture request AAudio low-latency mode. Android app audio uses Android’s playback capture API. Desktop audio uses short client buffers and restricts device-wide latency requests to the VOW virtual output. Home shows the measured one-way delay from audio capture to output presentation for each active direction. When the audio and clock timestamps only bound the delay, Home shows a range. The reading is unavailable until the route has fresh timing evidence.

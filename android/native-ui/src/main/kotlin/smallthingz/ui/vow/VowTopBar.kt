@@ -24,12 +24,10 @@ class VowTopBar(
     aboutLabel: String,
     permissionsLabel: String,
     connectionsLabel: String,
-    attentionColor: Int,
     showAbout: () -> Unit,
     private val showPermissions: () -> Unit,
     showConnections: () -> Unit,
 ) : ReverbTopBarLayout(context, theme.density.density, theme.palette) {
-    private val permissionPalette = theme.palette.copy(error = attentionColor)
     private val permissions = action(root, permissionsLabel, MaterialRoundedIcon.GppMaybe)
     private val connections = action(root, connectionsLabel, MaterialRoundedIcon.Devices)
 
@@ -62,7 +60,7 @@ class VowTopBar(
 
     fun bindAttention(description: CharSequence?) {
         val tone = if (description == null) NativeToolbarActionTone.MUTED else NativeToolbarActionTone.ALERT
-        permissions.bindToolbarAction(theme.density.density, permissionPalette, true, tone, showPermissions)
+        permissions.bindToolbarAction(theme.density.density, theme.palette, true, tone, showPermissions)
         ViewCompat.setStateDescription(permissionAnchor, description)
     }
 

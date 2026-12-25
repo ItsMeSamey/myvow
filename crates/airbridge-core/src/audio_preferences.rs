@@ -274,6 +274,7 @@ struct Data {
     epoch: Option<[u8; 16]>,
     connected: bool,
     profile_peer: bool,
+    linear_peer: bool,
     committed: AudioPreferences,
     storage_confirmed: bool,
     storage_serial: u64,
@@ -291,6 +292,7 @@ impl Default for Data {
             epoch: None,
             connected: false,
             profile_peer: false,
+            linear_peer: false,
             committed: AudioPreferences::default(),
             storage_confirmed: false,
             storage_serial: 0,
@@ -317,6 +319,22 @@ struct Prepared {
     context: u64,
 }
 impl Data {
+    // Keep unsupported registers unset on the wire. Substituting a different
+    // codec at the same revision would create an unmergeable conflict later.
+    fn for_peer(&self, mut preferences: AudioPreferences) -> AudioPreferences {
+        for profile in &mut preferences.codec_profiles {
+            if !self.profile_peer
+                || (!self.linear_peer && matches!(
+                    profile.preference.codec,
+                    crate::SendCodec::Pcm16 | crate::SendCodec::Flac | crate::SendCodec::Ldac
+                ))
+            {
+                *profile = CodecProfileRegister::default();
+            }
+        }
+        preferences
+    }
+
     fn snapshot(&self) -> Option<AudioPreferenceSnapshot> {
         (self.configuration.is_some() && !self.exhausted).then_some(AudioPreferenceSnapshot {
             context: self.context,
@@ -402,6 +420,15 @@ impl PreferenceState {
     pub(super) fn local_codec_profile(&self) -> Option<SendCodecPreference> {
         let value = self.codec.load(Ordering::Acquire);
         (value != u32::MAX).then(|| SendCodecPreference::unpack(value))
+    }
+    pub(super) fn advertise_linear_profiles(&self, epoch: [u8; 16], now: Instant) -> bool {
+        let mut data = self.data.lock().unwrap();
+        if data.connected && data.epoch == Some(epoch) && !data.linear_peer {
+            data.linear_peer = true;
+            data.announce(now);
+            return true;
+        }
+        false
     }
     pub(super) fn advertise_profiles(&self, epoch: [u8; 16], now: Instant) -> bool {
         let mut data = self.data.lock().unwrap();
@@ -573,6 +600,7 @@ impl PreferenceState {
             return;
         }
         data.profile_peer = false;
+        data.linear_peer = false;
         data.connected = epoch.is_some();
         if epoch.is_some() {
             data.epoch = epoch;
@@ -595,6 +623,14 @@ impl PreferenceState {
         }
         match kind {
             Kind::AudioPreferences => {
+                // A profile may race the first capability ping after rebinding.
+                // Wait for the retransmission rather than persisting a codec
+                // an earlier epoch supported on behalf of this endpoint.
+                if !data.linear_peer && preferences.codec_profiles.iter().any(|profile| {
+                    matches!(profile.preference.codec, crate::SendCodec::Pcm16 | crate::SendCodec::Flac | crate::SendCodec::Ldac)
+                }) {
+                    return false;
+                }
                 let Ok(staged) = data.staged.merged(preferences) else {
                     return false;
                 };
@@ -604,14 +640,7 @@ impl PreferenceState {
             }
             Kind::AudioPreferencesAck => {
                 if data.outbound.as_ref().is_some_and(|outbound| {
-                    (if data.profile_peer {
-                        outbound.preferences
-                    } else {
-                        AudioPreferences {
-                            codec_profiles: Default::default(),
-                            ..outbound.preferences
-                        }
-                    }) == preferences
+                    data.for_peer(outbound.preferences) == preferences
                         && (body.len() == PROFILE_MESSAGE_BYTES || !data.profile_peer)
                 }) {
                     data.outbound = None;
@@ -663,7 +692,7 @@ impl PreferenceState {
             }
         }
         for prepared in prepared.into_iter().flatten() {
-            let (current, extended) = {
+            let (current, extended, preferences) = {
                 let data = self.data.lock().unwrap();
                 let current = data.connected
                     && data.storage_confirmed
@@ -683,10 +712,10 @@ impl PreferenceState {
                         }
                         _ => false,
                     };
-                (current, data.profile_peer)
+                (current, data.profile_peer, data.for_peer(prepared.preferences))
             };
             if current {
-                let bytes = encode(prepared.preferences);
+                let bytes = encode(preferences);
                 send(
                     prepared.kind,
                     if extended {

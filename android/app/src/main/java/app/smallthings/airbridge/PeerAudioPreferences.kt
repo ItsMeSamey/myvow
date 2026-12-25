@@ -7,10 +7,11 @@ import java.util.WeakHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-internal const val DEFAULT_PLAYBACK_BOOST = 100
+internal const val MIN_PLAYBACK_BOOST = 100
+internal const val DEFAULT_PLAYBACK_BOOST = 150
 internal const val MAX_PLAYBACK_BOOST = 200
 internal const val PLAYBACK_BOOST_STEP = 10
-internal const val PLAYBACK_BOOST_STEPS = (MAX_PLAYBACK_BOOST - DEFAULT_PLAYBACK_BOOST) / PLAYBACK_BOOST_STEP
+internal const val PLAYBACK_BOOST_STEPS = (MAX_PLAYBACK_BOOST - MIN_PLAYBACK_BOOST) / PLAYBACK_BOOST_STEP
 
 internal enum class AudioPreferenceField(val wire: Int) {
     QUALITY(0), PROTECTION(1), SEND_CODEC(2), RECEIVE_CODEC(3);
@@ -74,6 +75,19 @@ internal data class AudioPreferences(
                 fields[start + 1], fields[start + 2].toInt(),
             )
         }
+    }
+}
+
+internal fun AudioPreferences.codecMigrations(writer: Int, legacy: SendCodecSettings?) = buildMap {
+    val outgoing = codec(writer)
+    val incoming = codec(1 - writer)
+    if (outgoing.revision == 0L && legacy != null) {
+        put(AudioPreferenceField.SEND_CODEC, legacy.selectable())
+    } else if (outgoing.settings.codec == SendCodec.PCM16 && outgoing.revision < Long.MAX_VALUE) {
+        put(AudioPreferenceField.SEND_CODEC, outgoing.settings.selectable())
+    }
+    if (incoming.settings.codec == SendCodec.PCM16 && incoming.revision < Long.MAX_VALUE) {
+        put(AudioPreferenceField.RECEIVE_CODEC, incoming.settings.selectable())
     }
 }
 
@@ -157,7 +171,7 @@ private class AudioPreferenceStore {
 }
 
 internal data class PeerAudioSettings(
-    val source: AudioSource = AudioSource.PLAYBACK,
+    val source: AudioSource = AudioSource.MICROPHONE,
     val send: Boolean = DEFAULT_SEND,
     val receive: Boolean = DEFAULT_RECEIVE,
     val playbackBoost: Int = DEFAULT_PLAYBACK_BOOST,
@@ -165,6 +179,8 @@ internal data class PeerAudioSettings(
     val sendCodec: SendCodecSettings = SendCodecSettings.preferredDefault(),
     val receiveCodec: SendCodecSettings? = null,
     val protectionPreview: Int? = null,
+    val linearCodecsAvailable: Boolean = true,
+    val streams: StreamInventory = StreamInventory(),
 ) {
     init {
         require(protectionPreview == null || protectionPreview in 0..100)
@@ -187,7 +203,7 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
             acceptedRouteChoice(deviceId, AudioRoute.SEND, saved) to acceptedRouteChoice(deviceId, AudioRoute.RECEIVE, saved)
         }
         return PeerAudioSettings(
-            source = AudioSource.entries.firstOrNull { it.name == send.source } ?: AudioSource.PLAYBACK,
+            source = AudioSource.entries.firstOrNull { it.name == send.source } ?: AudioSource.MICROPHONE,
             send = send.enabled ?: DEFAULT_SEND,
             receive = receive.enabled ?: DEFAULT_RECEIVE,
             sendCodec = readSendCodec(deviceId),
@@ -354,7 +370,7 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
         } catch (_: ClassCastException) {
             return null
         }
-        return SendCodecSettings.fromStoredInt(value)
+        return SendCodecSettings.fromStoredInt(value)?.selectable()
     }
 
     fun writeSendCodec(deviceId: String, settings: SendCodecSettings) {
@@ -631,8 +647,8 @@ internal class PeerAudioPreferences(private val preferences: SharedPreferences) 
         }
     }
 
-    private fun isPlaybackBoostStep(percent: Int) = percent in DEFAULT_PLAYBACK_BOOST..MAX_PLAYBACK_BOOST &&
-        (percent - DEFAULT_PLAYBACK_BOOST) % PLAYBACK_BOOST_STEP == 0
+    private fun isPlaybackBoostStep(percent: Int) = percent in MIN_PLAYBACK_BOOST..MAX_PLAYBACK_BOOST &&
+        (percent - MIN_PLAYBACK_BOOST) % PLAYBACK_BOOST_STEP == 0
 
     private companion object {
         val audioStores = WeakHashMap<SharedPreferences, AudioPreferenceStore>()

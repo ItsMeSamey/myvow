@@ -35,6 +35,12 @@ class VowDiagnosticsTest {
 
     @Test
     fun nativeRowsKeepOnlyKnownNumericAndEnumFields() {
+        val base = "event=audio_sample reason=periodic"
+        for (codec in listOf("lc3", "opus", "pcm16", "flac", "ldac")) {
+            val row = "$base tx_audio_codec=$codec tx_audio_target_bps=1536000"
+            assertEquals(row, DiagnosticFields.nativeEvent(row))
+        }
+        assertEquals(base, DiagnosticFields.nativeEvent("$base tx_audio_codec=private tx_audio_target_bps=-1"))
         val raw = "event=audio_spike reason=packet_errors peer=192.0.2.22 title=private " +
             "rx_packets=12 rx_packets=90 rtt_ms=7.2 rx_late=33\nsecret=456 key=phrase playback_open=true " +
             "aaudio_output_unknown=1616 tx_lc3_encode_us=113 aaudio_output_route=2 " +

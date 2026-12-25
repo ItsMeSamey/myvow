@@ -53,15 +53,9 @@ fn first_packet(preference: Option<SendCodecPreference>, accept_opus: bool) -> (
 }
 
 #[test]
-fn unset_codec_prefers_opus_only_with_peer_support_and_explicit_zero_stays_lc3() {
-    let (packet, stats) = first_packet(None, true);
-    assert_eq!(
-        &packet[..codec::HEADER],
-        &codec::typed_header(0, true, 1, codec::PrimaryFormat::Opus, false)
-    );
-    assert_eq!(stats.tx_audio_encoding, Some((SendCodec::Opus, 56_000)));
-
+fn unset_codec_and_explicit_zero_use_lc3_even_with_opus_support() {
     for (preference, accept_opus) in [
+        (None, true),
         (None, false),
         (Some(SendCodecPreference::default()), true),
     ] {
@@ -80,6 +74,10 @@ fn funded_opus_transmits_plain_packets_without_lc3_repairs() {
     const SLOT: Duration = Duration::from_millis(10);
 
     let session = paused_capture_sender();
+    session.set_send_codec_preference(SendCodecPreference {
+        codec: SendCodec::Opus,
+        ..Default::default()
+    }).unwrap();
     let shared = &session.inner;
     shared.set_peer(Some(Peer {
         addr: bind(),
@@ -691,4 +689,50 @@ fn opus_first_only_and_suspend_age_bound_preserve_funded_lc3_second_copy() {
     assert!(!pending.send_due_with_permit(suspended, scope, false, &mut b, || now + ms(3), |_, _, _| unreachable!()));
     assert_eq!(pending.take_deadline_expired(), 1);
     assert!(b.can_repeat(now + ms(3), 132), "refused age never spends credit");
+}
+
+#[test]
+fn linear_codecs_negotiate_before_transmission_and_reach_playback() {
+    for (codec, bps) in [(SendCodec::Pcm16, 1_536_000), (SendCodec::Flac, 0), (SendCodec::Ldac,990_000)] {
+        let preference = SendCodecPreference { codec, ..Default::default() };
+        let (_, legacy) = first_packet(Some(preference), true);
+        assert_eq!(legacy.tx_audio_encoding.unwrap().0, SendCodec::Lc3);
+        let key = PairingKey::generate().unwrap();
+        let tx = Session::start(Config { bind: bind(), mode: Mode::Host, key: key.clone() }).unwrap();
+        let rx = Session::start(Config { bind: bind(), mode: Mode::Join(tx.local_addr()), key }).unwrap();
+        tx.set_send_codec_preference(preference).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            tx.inner.peer_accepts_linear(tx.inner.audio_evidence.link_generation.load(Ordering::Acquire))
+        }));
+        assert!(transfer_audio(&tx, &rx));
+        let (sent,rate) = tx.stats().tx_audio_encoding.unwrap();
+        let received = rx.stats().rx_audio_encoding.unwrap();
+        assert_eq!((sent, received.codec, received.channels), (codec,codec,2));
+        if codec == SendCodec::Flac {
+            assert!((1..=1_536_000).contains(&rate));
+            assert!((1..=1_536_000).contains(&received.bitrate_bps.unwrap()));
+        } else {
+            assert_eq!((rate,received.bitrate_bps),(bps,Some(bps)));
+        }
+    }
+}
+
+#[test]
+fn high_opus_rates_reach_the_encoder_and_peer() {
+    for kbps in [192,256,320,512] {
+        let profile = SendCodecPreference {codec:SendCodec::Opus,opus_bitrate_kbps:kbps,opus_channels:SendChannels::Stereo, ..Default::default()};
+        assert_eq!(SendCodecPreference::from_packed(profile.pack()).unwrap(),profile);
+        let (packet,status) = first_packet(Some(profile),true);
+        assert_eq!(status.tx_audio_encoding,Some((SendCodec::Opus,u32::from(kbps)*1000)));
+        assert!(packet.len() > codec::HEADER+200);
+        let key = PairingKey::generate().unwrap();
+        let tx = Session::start(Config { bind: bind(), mode: Mode::Host, key: key.clone() }).unwrap();
+        let rx = Session::start(Config { bind: bind(), mode: Mode::Join(tx.local_addr()), key }).unwrap();
+        tx.set_send_codec_preference(profile).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || {
+            tx.inner.peer_accepts_opus(tx.inner.audio_evidence.link_generation.load(Ordering::Acquire))
+        }));
+        assert!(transfer_audio(&tx,&rx));
+        assert_eq!(rx.stats().rx_audio_encoding.unwrap().codec,SendCodec::Opus);
+    }
 }

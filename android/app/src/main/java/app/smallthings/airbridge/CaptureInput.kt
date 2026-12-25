@@ -1,7 +1,6 @@
 package app.smallthings.airbridge
 
 import android.annotation.SuppressLint
-import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
@@ -13,7 +12,8 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class CaptureInput private constructor(
-    private val record: AudioRecord,
+    private val record: AudioRecord?,
+    private val mix: PlaybackMix?,
     private val mono: Boolean,
     private val handle: Long,
     onError: (Boolean) -> Unit,
@@ -25,7 +25,12 @@ internal class CaptureInput private constructor(
     fun start() {
         NativeBridge.setRecordCaptureEnabled(handle, true)
         prepared = true
-        record.startRecording()
+        if (mix != null) {
+            mix.start()
+            reader.start()
+            return
+        }
+        checkNotNull(record).startRecording()
         if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
             throw IOException("Android did not start audio capture")
         }
@@ -39,7 +44,7 @@ internal class CaptureInput private constructor(
             } catch (_: SecurityException) {
                 // Capture can continue at the process's normal thread priority.
             }
-            running.get() && NativeBridge.runCapture(handle, record, mono)
+            running.get() && NativeBridge.runCapture(handle, mix ?: checkNotNull(record), mono)
         } catch (_: Exception) {
             false
         } catch (_: LinkageError) {
@@ -56,11 +61,12 @@ internal class CaptureInput private constructor(
         } finally {
             try {
                 // Stop wakes the framework's blocking read. Native capture discards a late return.
-                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+                mix?.stop()
+                if (record?.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
             } finally {
                 try {
                     // Release also asks Android to stop the input if the first stop failed.
-                    record.release()
+                    record?.release()
                 } finally {
                     while (reader.isAlive) {
                         try {
@@ -69,6 +75,7 @@ internal class CaptureInput private constructor(
                             interrupted = true
                         }
                     }
+                    mix?.close()
                     if (interrupted) Thread.currentThread().interrupt()
                 }
             }
@@ -77,20 +84,17 @@ internal class CaptureInput private constructor(
 
     companion object {
         fun open(source: AudioSource, projection: MediaProjection?, handle: Long, onError: (Boolean) -> Unit): CaptureInput {
-            val playbackConfig = if (source == AudioSource.PLAYBACK) {
-                AudioPlaybackCaptureConfiguration.Builder(requireNotNull(projection))
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .excludeUid(Process.myUid()) // Keep received VOW playback out of the outgoing mix.
-                    .build()
-            } else null
-
-            val stereo = openRecord(AudioFormat.CHANNEL_IN_STEREO, playbackConfig)
-            if (stereo != null) return CaptureInput(stereo, false, handle, onError)
+            if (source == AudioSource.PLAYBACK) {
+                val mix = PlaybackMix(requireNotNull(projection)) { config ->
+                    openRecord(AudioFormat.CHANNEL_IN_STEREO, config)
+                }
+                return CaptureInput(null, mix, false, handle, onError)
+            }
+            val stereo = openRecord(AudioFormat.CHANNEL_IN_STEREO, null)
+            if (stereo != null) return CaptureInput(stereo, null, false, handle, onError)
             if (source == AudioSource.MICROPHONE) {
                 val mono = openRecord(AudioFormat.CHANNEL_IN_MONO, null)
-                if (mono != null) return CaptureInput(mono, true, handle, onError)
+                if (mono != null) return CaptureInput(mono, null, true, handle, onError)
             }
             throw IOException("48 kHz audio capture is unavailable")
         }

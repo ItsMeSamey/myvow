@@ -23,6 +23,7 @@ mod aaudio_diagnostics;
 mod aaudio_timing;
 mod discovery;
 mod media;
+mod mixer;
 mod preferences;
 mod receive_burst;
 mod routes;
@@ -430,6 +431,9 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setSendCodecP
             codec: match codec {
                 0 => SendCodec::Lc3,
                 1 => SendCodec::Opus,
+                2 => SendCodec::Pcm16,
+                3 => SendCodec::Flac,
+                4 => SendCodec::Ldac,
                 _ => return Err(BridgeError::Input("Unsupported sending codec")),
             },
             lc3_bitrate_kbps: bitrate(lc3_bitrate_kbps)?,
@@ -1108,6 +1112,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
             receive_latency,
             send_latency,
             peer_supports_codec_profiles,
+            peer_supports_linear_codecs,
         ) = {
             let mut sessions = sessions();
             let active = sessions
@@ -1177,6 +1182,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                         || active.record_capture.is_some()))
                 .then(|| active.session.latest_peer_presentation_snapshot()),
                 active.session.peer_supports_codec_profiles(),
+                active.session.peer_supports_linear_codecs(),
             )
         };
         let peer = match stats.peer {
@@ -1201,6 +1207,9 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
         let codec_code = |codec| match codec {
             SendCodec::Lc3 => 0,
             SendCodec::Opus => 1,
+            SendCodec::Pcm16 => 2,
+            SendCodec::Flac => 3,
+            SendCodec::Ldac => 4,
         };
         let bitrate_code = |bps| jint::try_from(bps).unwrap_or(jint::MAX);
         let (tx_codec, tx_bitrate_bps) = stats
@@ -1217,7 +1226,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
         Ok(env
             .new_object(
                 "app/smallthings/airbridge/NativeStats",
-                "(Ljava/lang/String;JJJJJJJJJFIZZZLjava/lang/String;[J[JIIIIIZZ)V",
+                "(Ljava/lang/String;JJJJJJJJJFIZZZLjava/lang/String;[J[JIIIIIZZZ)V",
                 &[
                     JValue::Object(&peer),
                     count(stats.sent_packets),
@@ -1244,6 +1253,7 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_stats(
                     JValue::Int(rx_channels),
                     JValue::Bool(u8::from(peer_supports_codec_profiles)),
                     JValue::Bool(u8::from(stats.receive_only)),
+                    JValue::Bool(u8::from(peer_supports_linear_codecs)),
                 ],
             )?
             .into_raw())

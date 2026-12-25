@@ -19,6 +19,14 @@ fn main() {
     build.file("native/lc3_syntax.c");
     build.file("native/lc3_transition.c");
     build.compile("vow_lc3");
+    let mut ldac = cc::Build::new();
+    ldac.std("gnu11").warnings(false).flag_if_supported("-fvisibility=hidden")
+        .file("vendor/ldac/adapter.c");
+    for name in ["bit_allocation", "bit_reader", "huffCodes", "imdct", "libldacdec", "spectrum", "utility"] {
+        ldac.file(format!("vendor/ldac/dec/{name}.c"));
+    }
+    ldac.compile("vow_ldac");
+    println!("cargo:rerun-if-changed=vendor/ldac");
     println!("cargo:rustc-link-lib=m");
     println!("cargo:rerun-if-changed=vendor/liblc3/src");
     println!("cargo:rerun-if-changed=vendor/liblc3/include");

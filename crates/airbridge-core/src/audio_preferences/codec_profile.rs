@@ -93,6 +93,9 @@ impl Session {
             .preferences
             .prepare_with(|state, writer| state.edited_codec_profile(sender, preference, writer))
     }
+    pub fn peer_supports_linear_codecs(&self) -> bool {
+        self.inner.preferences.data.lock().unwrap().linear_peer
+    }
     pub fn peer_supports_codec_profiles(&self) -> bool {
         self.inner.preferences.data.lock().unwrap().profile_peer
     }

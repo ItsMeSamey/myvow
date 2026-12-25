@@ -1,0 +1,15 @@
+[Unit]
+Description=myvow audio bridge
+After=pipewire-pulse.service pulseaudio.service
+
+[Service]
+ExecStart=/usr/lib/myvow/airbridge-desktop --daemon
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=vow
+RuntimeDirectoryMode=0700
+UMask=0077
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=default.target

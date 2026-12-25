@@ -60,6 +60,16 @@ impl PrimaryEncoding {
         preference: SendChannels,
         signal: OpusSignal,
     ) -> Self {
+        if matches!(codec, SendCodec::Pcm16 | SendCodec::Flac | crate::SendCodec::Ldac) {
+            let pcm = codec == SendCodec::Pcm16;
+            return Self {
+                format: if pcm { PrimaryFormat::Pcm16 } else { PrimaryFormat::Flac },
+                channels: 2,
+                slots: 1,
+                bytes_per_slot: if codec == SendCodec::Ldac {1321} else {super::linear::MAX_SOURCE},
+                opus: None,
+            };
+        }
         if codec == SendCodec::Lc3 && kbps == 0 && preference == SendChannels::Auto {
             return rate.primary_encoding(protection);
         }
@@ -67,7 +77,7 @@ impl PrimaryEncoding {
         let primary = if kbps == 0 {
             primary
         } else {
-            primary.min(i32::from(kbps) * 1000)
+            if codec == SendCodec::Opus && kbps > 160 {i32::from(kbps)*1000} else {primary.min(i32::from(kbps) * 1000)}
         };
         let mut plan = Self::with_budget(rate.bitrate, primary, 1);
         if codec == SendCodec::Opus {
@@ -100,7 +110,9 @@ impl PrimaryEncoding {
         plan
     }
 
+    fn ldac(self) -> bool { self.format == PrimaryFormat::Flac && self.bytes_per_slot == 1321 }
     pub(crate) fn bitrate(self) -> usize {
+        if self.ldac() {return 990_000;}
         self.opus.map_or(
             self.bytes_per_slot * BITS_PER_SECOND_PER_FRAME_BYTE,
             |(rate, _, _)| rate.bitrate as usize,
@@ -110,6 +122,7 @@ impl PrimaryEncoding {
 
 pub(crate) struct PrimaryEncoder {
     native: lc3::Encoder,
+    ldac: Option<super::ldac::Encoder>,
     opus: Option<super::Encoder>,
 }
 
@@ -122,12 +135,14 @@ impl PrimaryEncoder {
     pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             native: lc3::Encoder::new()?,
+            ldac: None,
             opus: None,
         })
     }
 
     pub(crate) fn reset(&mut self) {
         self.native.reset();
+        self.ldac = None;
         if let Some(opus) = &mut self.opus {
             opus.reset();
         }
@@ -149,6 +164,8 @@ impl PrimaryEncoder {
     }
 
     pub(crate) fn delay_frames(&self, plan: PrimaryEncoding) -> usize {
+        if plan.ldac() {return 224;}
+        if plan.format.is_linear() { return 0; }
         if plan.opus.is_some() {
             self.opus.as_ref().expect("prepared Opus encoder").lookahead
         } else {
@@ -157,6 +174,8 @@ impl PrimaryEncoder {
     }
 
     pub(crate) fn drain_units(&self, plan: PrimaryEncoding) -> usize {
+        if plan.ldac() {return 1;}
+        if plan.format.is_linear() { return 0; }
         // Carry the delayed input through the encoder, then release synthesis overlap.
         self.delay_frames(plan).div_ceil(FRAME_SAMPLES / crate::CHANNELS) + 1
     }
@@ -164,7 +183,7 @@ impl PrimaryEncoder {
     /// Returns the dictionary unit for an exact fixed point at this byte budget.
     /// Repeating the same zero input then leaves the next audible frame unchanged.
     pub(crate) fn fixed_zero_unit(&self, plan: PrimaryEncoding) -> Option<u8> {
-        if plan.slots != 1 || plan.opus.is_some() {
+        if plan.slots != 1 || !plan.format.is_lc3() {
             return None;
         }
         let mut bytes = [0; MAX_PACKET];
@@ -179,13 +198,23 @@ impl PrimaryEncoder {
         &mut self,
         samples: &[i16],
         plan: PrimaryEncoding,
-        output: &mut [u8; MAX_PACKET],
+        output: &mut [u8],
     ) -> io::Result<usize> {
         self.prepare(plan)?;
+        if plan.format.is_linear() {
+            if samples.len() != FRAME_SAMPLES || output.len() < plan.bytes_per_slot {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid stereo frame size"));
+            }
+            if plan.ldac() {return self.ldac.get_or_insert_with(Default::default).encode(samples,output).ok_or_else(||io::Error::other("LDAC encoding failed"));}
+            return Ok(super::linear::encode(plan.format, samples, &mut output[..plan.bytes_per_slot]));
+        }
+        if output.len() < MAX_PACKET {return Err(io::Error::new(io::ErrorKind::InvalidInput,"Short encoder buffer"));}
         if let Some((rate, channels, signal)) = plan.opus {
             let opus = self.opus.as_mut().expect("prepared Opus encoder");
             opus.configure_input(channels, signal)?;
-            return opus.encode(samples, rate, output);
+            let limit = if rate.bitrate > 160_000 {super::MAX_OPUS} else {MAX_PACKET};
+            let end = limit.min(output.len());
+            return opus.encode(samples, rate, &mut output[..end]);
         }
         let length = plan.bytes_per_slot * plan.slots;
         if samples.len() != plan.slots * FRAME_SAMPLES || plan.bytes_per_slot < 20 * plan.channels {

@@ -984,3 +984,47 @@ fn legacy_preferences_settle_without_acknowledging_extended_profiles() {
     s.receive(EPOCH, Kind::AudioPreferencesAck, &full, now);
     assert_eq!(s.wait_time(now), Duration::MAX);
 }
+
+#[test]
+fn fixed_rate_profiles_wait_for_each_epochs_capability_and_preserve_the_reverse_direction() {
+    for codec in [crate::SendCodec::Pcm16, crate::SendCodec::Flac] {
+        let (s, now) = state();
+        let fixed = SendCodecPreference { codec, ..Default::default() };
+        let opus = SendCodecPreference {
+            codec: crate::SendCodec::Opus,
+            opus_bitrate_kbps: 160,
+            ..Default::default()
+        };
+        let edit = s
+            .prepare_with(|state, writer| {
+                state
+                    .edited_codec_profile(0, fixed, writer)?
+                    .edited_codec_profile(1, opus, writer)
+            })
+            .unwrap();
+        commit_now(&s, edit, now).unwrap();
+        assert!(s.advertise_profiles(EPOCH, now));
+        let legacy = sent(&s, EPOCH, now)[0].1;
+        assert_eq!(legacy.codec_profiles[0], CodecProfileRegister::default());
+        assert_eq!(legacy.codec_profiles[1], edit.preferences.codec_profiles[1]);
+        s.receive(EPOCH, Kind::AudioPreferencesAck, &encode(legacy), now);
+        assert_eq!(s.wait_time(now), Duration::MAX);
+        assert!(s.advertise_linear_profiles(EPOCH, now));
+        s.receive(EPOCH, Kind::AudioPreferencesAck, &encode(legacy), now);
+        assert_eq!(sent(&s, EPOCH, now)[0].1, edit.preferences);
+        s.receive(EPOCH, Kind::AudioPreferencesAck, &encode(edit.preferences), now);
+        assert_eq!(s.wait_time(now), Duration::MAX);
+        s.bind_peer(Some(NEXT_EPOCH));
+        assert!(!s.advertise_linear_profiles(EPOCH, now));
+        assert!(s.advertise_profiles(NEXT_EPOCH, now));
+        assert_eq!(sent(&s, NEXT_EPOCH, now)[0].1, legacy);
+
+        let (receiver, now) = state();
+        assert!(receiver.advertise_profiles(EPOCH, now));
+        receive(&receiver, edit.preferences, now);
+        assert!(receiver.pending().is_none());
+        assert!(receiver.advertise_linear_profiles(EPOCH, now));
+        receive(&receiver, edit.preferences, now);
+        assert_eq!(receiver.pending().unwrap().preferences, edit.preferences);
+    }
+}

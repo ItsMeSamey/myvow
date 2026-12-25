@@ -26,6 +26,13 @@ impl Reports {
     }
 
     fn preference(self, slot: usize) -> Option<SendCodecPreference> {
+        if matches!(self, Self::Clean) {
+            // This fixture has no RTT samples, so Auto cannot ramp up.
+            return Some(SendCodecPreference {
+                lc3_bitrate_kbps: 160,
+                ..Default::default()
+            });
+        }
         matches!(self, Self::FundedPair).then_some(SendCodecPreference {
             lc3_bitrate_kbps: if slot < 58 { 160 } else { 32 },
             lc3_channels: SendChannels::Stereo,
@@ -34,7 +41,7 @@ impl Reports {
     }
 
     fn format(self, slot: usize) -> codec::PrimaryFormat {
-        if matches!(self, Self::LossSpike) && slot >= SPIKE_SLOT {
+        if matches!(self, Self::LossSpike) && slot > SPIKE_SLOT {
             codec::PrimaryFormat::Lc3Mono10
         } else {
             codec::PrimaryFormat::Lc3Stereo10

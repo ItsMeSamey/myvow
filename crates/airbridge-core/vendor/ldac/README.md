@@ -1,0 +1,3 @@
+The encoder is the floating-point LDAC library from Android's [libldac](https://android.googlesource.com/platform/external/libldac/+/eeee1a3f5f8df1282e3a6d297085885fd886737b/) under Apache 2.0. See enc/LICENSE and enc/NOTICE. Only the 48 kHz stereo setting is used. The MDCT tables are initialized once to support concurrent sessions.
+
+The decoder comes from [hegdi/libldacdec](https://github.com/hegdi/libldacdec/tree/7f3bd6cc1586b764b02f2e4f20b16c7ff18758b9), under the MIT license in dec/LICENSE. Local changes bound all reads to the 330-byte frame, restrict decoding to 48 kHz stereo, validate fields and derived indices, initialize global tables only once, and avoid undefined shifts. The command-line utilities are excluded.

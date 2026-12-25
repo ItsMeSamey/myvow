@@ -221,25 +221,16 @@ fn fresh_loss_still_reduces_rate_when_feedback_reuses_paid_rtt() {
 }
 
 #[test]
-fn a_target_change_keeps_the_paid_delay_and_clear_rtt_rearms_it() {
+fn manual_selection_overrides_previous_auto_congestion_and_resets_on_auto() {
     let mut control = RateControl::default();
-    control.observe(0, Some((0, 6_000)));
-    control.observe(0, Some((350, 30_000)));
-    control.observe(0, Some((700, 42_000)));
-    assert_eq!(control.rate.bitrate, 40_000);
-
-    control.select_bitrate(30);
-    let reduced = control.rate.bitrate;
-    assert!(reduced < 40_000);
+    control.observe(300, None);
+    assert!(control.rate.bitrate < START_RATE);
+    control.select_bitrate(32);
+    assert_eq!(control.rate.bitrate, 36_572);
     control.select_bitrate(160);
-    assert_eq!(control.rate.bitrate, reduced);
-    control.observe(0, Some((1_050, 30_000)));
-    control.observe(0, Some((1_400, 42_000)));
-    assert_eq!(control.rate.bitrate, reduced);
-
-    control.observe(0, Some((1_750, 6_000)));
-    control.observe(0, Some((2_100, 42_000)));
-    assert_eq!(control.rate.bitrate, 27_000);
+    assert_eq!(control.rate.bitrate, 182_858);
+    control.select_bitrate(0);
+    assert_eq!(control.rate, Rate::default());
 }
 
 #[test]
@@ -278,78 +269,47 @@ fn clean_feedback_selects_full_stereo_and_recovers_it_after_congestion() {
 }
 
 #[test]
-fn manual_primary_starts_at_requested_quality_and_retains_congestion_backoff() {
-    use crate::{OpusSignal, SendChannels, SendCodec};
-    let mut control = RateControl::default();
-    control.select_bitrate(160);
-    let plan = |rate| {
-        PrimaryEncoding::selected(
-            rate,
-            100,
-            SendCodec::Lc3,
-            160,
-            SendChannels::Stereo,
-            OpusSignal::Music,
-        )
-    };
-    assert_eq!(plan(control.rate).bitrate(), 160_000);
-    for i in 0..8 {
-        control.observe(300, Some((i * 350, 8_000)));
+fn manual_rates_hold_for_both_codecs_under_loss_delay_and_recovery() {
+    use crate::{OpusSignal, SendChannels, SendCodec, SEND_CODEC_BITRATES_KBPS};
+    let mut encoder = PrimaryEncoder::new().unwrap();
+    let mut packet = [0; MAX_PACKET];
+    for kbps in SEND_CODEC_BITRATES_KBPS.into_iter().filter(|&k| k != 0) {
+        let mut control = RateControl::default();
+        control.select_bitrate(kbps);
+        for tick in 0..80 {
+            let loss = if tick < 40 { 300 } else { 0 };
+            control.observe(loss, Some((tick * 250, 8_000 + tick * 8_000)));
+            assert_eq!(control.rate.loss_percent, if loss > 0 { 25 } else { 0 });
+            for codec in [SendCodec::Lc3, SendCodec::Opus] {
+                for rate in [control.rate, control.unconfirmed_rate()] {
+                    for protection in [0, 100] {
+                        let plan = PrimaryEncoding::selected(
+                            rate, protection, codec, kbps, SendChannels::Stereo, OpusSignal::Music,
+                        );
+                        assert_eq!(plan.bitrate(), usize::from(kbps) * 1000);
+                        if codec == SendCodec::Lc3 {
+                            assert_eq!(plan.format, PrimaryFormat::Lc3Stereo10);
+                            if tick == 39 {
+                                let bytes = encoder.encode(&[1; FRAME_SAMPLES], plan, &mut packet).unwrap();
+                                assert_eq!(bytes * 800, usize::from(kbps) * 1000);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    assert_eq!(plan(control.rate).format, PrimaryFormat::Lc3Mono10);
-    assert!(plan(control.rate).bitrate() < 32_000);
-    for i in 8..400 {
-        control.observe(0, Some((i * 350, 8_000)));
-    }
-    assert_eq!(plan(control.rate).bitrate(), 160_000);
 }
 
 #[test]
-fn raising_a_target_during_pressure_preserves_the_reduced_link_budget() {
+fn automatic_small_loss_cut_recovers_in_one_second() {
     let mut control = RateControl::default();
-    for tick in 0..240 {
-        control.observe(0, Some((tick * 350, 8_000)));
+    control.observe(40, Some((0, 8_000)));
+    assert_eq!(control.rate.bitrate, 60_000);
+    for tick in 1..=4 {
+        control.observe(0, Some((tick * 250, 8_000)));
     }
-    assert_eq!(control.rate.bitrate, MAX_RATE);
-    control.observe(100, Some((240 * 350, 8_000)));
-    let reduced = control.rate.bitrate;
-    assert!(reduced > START_RATE && reduced < MAX_RATE);
-    control.select_bitrate(160);
-    assert_eq!(control.rate.bitrate, reduced);
-}
-
-#[test]
-fn sparse_single_omissions_do_not_pin_a_manual_target_at_the_floor() {
-    let mut control = RateControl::default();
-    control.select_bitrate(160);
-    let target = control.rate.bitrate;
-    control.observe(0, Some((0, 8_000)));
-    control.observe(200, Some((250, 8_000)));
-    assert!(control.rate.bitrate < target);
-    // One lost 10 ms packet every two seconds is 0.5% overall.
-    for tick in 2..=200 {
-        let loss = if tick % 8 == 0 { 40 } else { 0 };
-        control.observe(loss, Some((tick * 250, 8_000)));
-    }
-    assert_eq!(control.rate.bitrate, target);
-    let mut native = PrimaryEncoder::new().unwrap();
-    let mut payload = [0; MAX_PACKET];
-    let pcm: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| {
-        // Distinct 300 Hz and 900 Hz tones on the two source channels.
-        let hz = if i % 2 == 0 { 300.0 } else { 900.0 };
-        (12000.0 * (std::f64::consts::TAU * hz * (i / 2) as f64 / 48000.0).sin()) as i16
-    });
-    let mut encode = |rate| {
-        let plan = PrimaryEncoding::selected(rate, 100, crate::SendCodec::Lc3, 160,
-            crate::SendChannels::Auto, crate::OpusSignal::Music);
-        (plan.format, native.encode(&pcm, plan, &mut payload).unwrap())
-    };
-    assert_eq!(encode(control.rate), (PrimaryFormat::Lc3Stereo10, 200));
-    for tick in 201..=225 {
-        control.observe(40, Some((tick * 250, 8_000)));
-    }
-    assert_eq!(control.rate.bitrate, MIN_RATE);
-    assert_eq!(encode(control.rate), (PrimaryFormat::Lc3Mono10, 26));
+    assert!(control.rate.bitrate >= START_RATE);
 }
 
 #[test]
@@ -375,15 +335,16 @@ fn isolated_loss_waiver_requires_four_distinct_measured_clean_reports() {
             };
             control.observe(0, sample);
         }
+        let before = control.rate.bitrate;
         control.observe(40, Some((1000, 80_000)));
-        assert_eq!(control.rate.bitrate == START_RATE, arm == 3);
+        assert_eq!(control.rate.bitrate == before, arm == 3);
     }
 }
 
 #[test]
 fn missing_delay_holds_rate_and_breaks_the_clean_recovery_streak() {
     let mut control = RateControl::default();
-    let count = 8u64;
+    let count = 4u64;
     for _ in 0..count {
         control.observe(0, None);
     }
@@ -391,7 +352,7 @@ fn missing_delay_holds_rate_and_breaks_the_clean_recovery_streak() {
 
     control.observe(180, None);
     let reduced = control.rate.bitrate;
-    assert_eq!(reduced, 38_000);
+    assert_eq!(reduced, 48_000);
     for tick in 1..count {
         control.observe(0, Some((250 * tick, 8_000)));
     }
@@ -401,7 +362,7 @@ fn missing_delay_holds_rate_and_breaks_the_clean_recovery_streak() {
     }
     assert_eq!(control.rate.bitrate, reduced);
     control.observe(0, Some((500 * count, 8_000)));
-    assert_eq!(control.rate.bitrate, reduced + 4_000);
+    assert_eq!(control.rate.bitrate, reduced + 8_000);
 }
 
 #[test]
@@ -419,8 +380,8 @@ fn a_missing_probe_cannot_clear_or_advance_a_measured_delay_step() {
         assert_eq!(control.rate.bitrate, reduced);
     }
     // The sixth real elevated reading supplied the first clean recovery report.
-    for tick in 1..8u64 {
+    for tick in 1..4u64 {
         control.observe(0, Some((1_750 + 250 * tick, 30_000)));
     }
-    assert_eq!(control.rate.bitrate, reduced + 4_000);
+    assert_eq!(control.rate.bitrate, reduced + 8_000);
 }

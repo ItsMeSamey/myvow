@@ -20,7 +20,11 @@ internal class DiscoveryController(context: Context) {
         val recovering: Boolean,
         val reservation: String,
         val detail: String,
-    )
+        discoveryOnly: Boolean = false,
+    ) {
+        // A pending boot notification never grants capture, even for a paired device.
+        val autoAccept = remembered && !discoveryOnly
+    }
 
     var savedOutgoingExchange: SavedOutgoingExchange? = null
 
@@ -83,7 +87,7 @@ internal class DiscoveryController(context: Context) {
         fields.asList().chunked(3).filter { it.size == 3 }
             .map { NearbyDevice(it[0], it[1], DeviceKind.fromWire(it[2])) }
 
-    fun poll(): List<Event> =
+    fun poll(discoveryOnly: Boolean = false): List<Event> =
         NativeDiscovery.poll(handle).asList().chunked(8).filter { it.size == 8 }.map {
             val flags = it[5].toIntOrNull() ?: 0
             Event(
@@ -94,6 +98,7 @@ internal class DiscoveryController(context: Context) {
                 recovering = flags and 2 != 0,
                 reservation = it[6],
                 detail = it[7],
+                discoveryOnly = discoveryOnly,
             )
         }
 

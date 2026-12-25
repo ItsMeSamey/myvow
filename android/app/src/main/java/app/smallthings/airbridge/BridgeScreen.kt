@@ -104,29 +104,17 @@ internal class BridgeScreen(
 
     data class ViewState(val page: Page, val homeScroll: Int, val pageScroll: Int, val dialog: DialogState?)
 
-    data class ReceiveTimingPresentation(val status: ReceiveDiagnosticStatus, val route: ReceiveDiagnosticRoute?) {
-        val canStop: Boolean
-            get() = status == ReceiveDiagnosticStatus.COLLECTING ||
-                status == ReceiveDiagnosticStatus.COLLECTING_WITH_TIMING
-        val canSave: Boolean
-            get() = status == ReceiveDiagnosticStatus.READY ||
-                status == ReceiveDiagnosticStatus.COLLECTING_WITH_TIMING
-    }
-
     interface Actions {
         fun selectSource(deviceId: String, source: AudioSource)
         fun sendChanged(deviceId: String, send: Boolean)
         fun receiveChanged(deviceId: String, receive: Boolean)
         fun sendCodecChanged(deviceId: String, settings: SendCodecSettings)
         fun receiveCodecChanged(deviceId: String, settings: SendCodecSettings) = Unit
+        fun streamVolumeChanged(deviceId: String, remote: Boolean, stream: PeerStream, percent: Int): Boolean = false
         fun playbackBoostChanged(deviceId: String, percent: Int): Boolean
         fun audioPreferenceChanged(deviceId: String, field: AudioPreferenceField, value: Int): Boolean
         fun remoteSendConsent(request: AudioRouteRequest, allow: Boolean)
         fun openDeviceSettings(id: String)
-        fun receiveTimingStatus(id: String): ReceiveTimingPresentation? = null
-        fun collectReceiveTiming(id: String) = Unit
-        fun stopReceiveTiming(id: String) = Unit
-        fun saveReceiveTiming(id: String) = Unit
         fun forgetDevice(id: String)
         fun refresh()
         fun cancelRequest()
@@ -148,9 +136,6 @@ internal class BridgeScreen(
     private val theme = environment.theme.controlTheme
     private val widgets = ReverbApplicationWidgets(activity, environment.theme)
     private val colors = environment.palette
-    private val sheetButtonRecipe = appearance.buttons.neutralText.let { recipe ->
-        recipe.copy(surface = recipe.surface.copy(minimumHeightDp = recipe.minimumTouchTargetDp))
-    }
     val root: FrameLayout = object : FrameLayout(activity), ReverbTextSurfaceScope {
         override fun onInterceptTouchEvent(event: MotionEvent): Boolean =
             pageMotion.isRunning || super.onInterceptTouchEvent(event)
@@ -332,6 +317,7 @@ internal class BridgeScreen(
     val deviceSettingsId get() = settingsDevice?.id
     private var sendControls = SendControlAvailability(enabled = false, sending = false, capturePaused = false)
     private var receiveCodecEnabled = false
+    private var linearCodecsAvailable = true
     private val sourceDropdowns = DropdownGroup(
         theme,
         overlayHost = { settingsSourceHost },
@@ -384,8 +370,8 @@ internal class BridgeScreen(
 
     private fun codecChoices(settings: SendCodecSettings) = codecContent(
         activity.getString(R.string.device_send_codec),
-        settings.codec, SendCodec.entries,
-    ) { activity.getString(it.label) }
+        settings.codec, supportedCodecs(settings.codec, linearCodecsAvailable),
+    ) { it.optionLabel(activity::getString) }
     private val codecField = codecField(codecChoices(savedSendCodec)) { settings, codec -> settings.copy(codec = codec) }
     private val receiveCodecField = sourceDropdowns.field(
         activity, incomingCodecChoices(savedReceiveCodec, activity::getString), inputRoot = { settingsDialog?.contentContext?.inputRoot },
@@ -401,9 +387,10 @@ internal class BridgeScreen(
     )
     private fun bitrateChoices(settings: SendCodecSettings, incoming: Boolean = false) = codecContent(
         activity.getString(if (incoming) R.string.device_receive_quality else R.string.device_send_quality),
-        settings.selectedOptions.bitrateKbps, sendBitratesKbps,
+        settings.selectedOptions.bitrateKbps, settings.bitrates,
     ) { bitrate ->
         if (bitrate == 0) activity.getString(R.string.device_send_bitrate_adaptive)
+        else if (settings.codec != SendCodec.LC3) activity.getString(R.string.device_opus_bitrate, bitrate)
         else activity.getString(R.string.device_send_quality_preset,
             activity.getString(sendQualityLabel(bitrate)), bitrate)
     }
@@ -487,6 +474,8 @@ internal class BridgeScreen(
         addItem(playbackBoost, 0)
         addItem(playbackBoostHint, 0)
     }
+    private val remoteStreams = StreamSection(true, R.string.stream_peer)
+    private val localStreams = StreamSection(false, R.string.stream_local)
     private val playbackPriority = PlaybackPriorityControl()
     private val deviceAudioSettings = group(sendToggle.view).apply {
         addRow(sourceRow, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
@@ -503,133 +492,10 @@ internal class BridgeScreen(
         addRow(receiveCodecHint, NativeGroupLayout.LayoutParams(MATCH, WRAP))
         addRow(actualReceiveCodec, NativeGroupLayout.LayoutParams(MATCH, WRAP))
         addRow(playbackBoostRow, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
+        addRow(remoteStreams.view, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
+        addRow(localStreams.view, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
         addRow(playbackPriority.row, NativeGroupLayout.LayoutParams(MATCH, WRAP).apply { dividerTop = true })
     }
-    private val timingStatus = widgets.text(secondary = true, role = TextRole.BODY_MEDIUM).apply {
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-    }
-    private var presentedTiming: ReceiveTimingPresentation? = null
-    private val startTiming = sheetButton(R.string.receive_timing_collect) {
-        val id = actionableTimingDevice() ?: return@sheetButton
-        val shown = presentedTiming
-        val current = actions.receiveTimingStatus(id)
-        if (current != null && shown?.route != null && shown.route === current.route) {
-            if (shown.canStop && current.canStop) {
-                actions.stopReceiveTiming(id)
-            } else if (shown.status == ReceiveDiagnosticStatus.AVAILABLE &&
-                current.status == ReceiveDiagnosticStatus.AVAILABLE
-            ) {
-                actions.collectReceiveTiming(id)
-            }
-        }
-        bindReceiveTiming()
-    }
-    private val saveTiming = sheetButton(R.string.receive_timing_save) {
-        val id = actionableTimingDevice() ?: return@sheetButton
-        val shown = presentedTiming
-        val current = actions.receiveTimingStatus(id)
-        if (shown?.canSave == true && current?.canSave == true &&
-            shown.route != null && shown.route === current.route
-        ) {
-            actions.saveReceiveTiming(id)
-        } else bindReceiveTiming()
-    }
-    private val timingPanel = column().apply {
-        addItem(section(activity.getString(R.string.receive_timing_title), TextRole.TITLE_MEDIUM), 0)
-        addItem(timingStatus, GAP)
-        addItem(startTiming, 0)
-        addItem(saveTiming, 0)
-        visibility = View.GONE
-    }
-    private val artworkStatus = widgets.text().apply {
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        visibility = View.GONE
-    }
-    private val artworkButton = sheetButton(R.string.artwork_diagnostics, ::openArtworkDiagnostics)
-    private val linkEndStatus = widgets.text().apply { visibility = View.GONE }
-    private fun bindLinkEndStatus() {
-        val end = BridgeRuntime.linkEnds.latest
-        linkEndStatus.visibility = if (end == null) View.GONE else View.VISIBLE
-        if (end == null) return
-        val age = android.text.format.DateUtils.formatElapsedTime(end.ageSeconds(android.os.SystemClock.elapsedRealtime()))
-        val text = activity.getString(
-            if (end.retryRequested) R.string.link_end_retry_summary else R.string.link_end_summary,
-            age, activity.getString(end.reason.label), end.count,
-        )
-        if (linkEndStatus.text.toString() != text) linkEndStatus.text = text
-    }
-
-    private val refreshDiagnostics = object : Runnable {
-        override fun run() {
-            if (!permissionDiagnostics.isAttachedToWindow) return
-            bindLinkEndStatus()
-            bindReceiveTiming()
-            if (artworkStatus.visibility == View.VISIBLE) bindArtworkStatus()
-            permissionDiagnostics.postDelayed(this, 1_000)
-        }
-    }
-    private val permissionDiagnostics: LinearLayout = column().apply {
-        addItem(section(activity.getString(R.string.permissions_diagnostics), TextRole.TITLE_MEDIUM), 0)
-        addItem(linkEndStatus, GAP)
-        addItem(artworkButton, GAP)
-        addItem(artworkStatus, GAP)
-        addItem(timingPanel, GAP)
-        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(view: View) {
-                bindLinkEndStatus()
-                bindReceiveTiming()
-                view.post(refreshDiagnostics)
-            }
-
-            override fun onViewDetachedFromWindow(view: View) {
-                view.removeCallbacks(refreshDiagnostics)
-                artworkStatus.visibility = View.GONE
-                presentedTiming = null
-                timingPanel.visibility = View.GONE
-            }
-        })
-    }
-
-    private fun openArtworkDiagnostics() {
-        if (!permissionsDialog.acceptsDiagnosticActions) return
-        artworkStatus.visibility = View.VISIBLE
-        bindArtworkStatus()
-    }
-
-    private fun bindArtworkStatus() {
-        val value = (activity.application as? VowApplication)?.diagnostics?.artworkStatus()
-        val next = value ?: activity.getString(R.string.artwork_diagnostics_unavailable)
-        if (artworkStatus.text.toString() != next) artworkStatus.text = next
-    }
-
-    private fun actionableTimingDevice(): String? =
-        discovery.selectedDevice?.id?.takeIf { !closed && permissionsDialog.acceptsDiagnosticActions }
-
-    fun canUseReceiveTiming(id: String): Boolean = actionableTimingDevice() == id
-
-    private fun bindReceiveTiming() {
-        val timing = discovery.selectedDevice?.id?.let(actions::receiveTimingStatus)
-        presentedTiming = timing
-        timingPanel.visibility = if (timing == null) View.GONE else View.VISIBLE
-        if (timing == null) return
-        val status = timing.status
-        val message = activity.getString(when (status) {
-            ReceiveDiagnosticStatus.AVAILABLE -> R.string.receive_timing_available
-            ReceiveDiagnosticStatus.UNAVAILABLE -> R.string.receive_timing_unavailable
-            ReceiveDiagnosticStatus.COLLECTING -> R.string.receive_timing_collecting
-            ReceiveDiagnosticStatus.COLLECTING_WITH_TIMING -> R.string.receive_timing_collecting_with_timing
-            ReceiveDiagnosticStatus.READY -> R.string.receive_timing_ready
-            ReceiveDiagnosticStatus.STOPPED -> R.string.receive_timing_stopped
-            ReceiveDiagnosticStatus.EXPIRED -> R.string.receive_timing_expired
-        })
-        if (timingStatus.text.toString() != message) timingStatus.text = message
-        val label = activity.getString(
-            if (timing.canStop) R.string.receive_timing_stop else R.string.receive_timing_collect
-        )
-        widgets.bindButton(startTiming, status == ReceiveDiagnosticStatus.AVAILABLE || timing.canStop, label = label)
-        widgets.bindButton(saveTiming, timing.canSave)
-    }
-
     private var mediaPermissionDialog: VowPermissionReview? = null
     private var mediaAccessAllowed = true
     private var mediaReviewFromPermissions = false
@@ -639,7 +505,14 @@ internal class BridgeScreen(
         if (hasFocus) resumePendingPermissions()
     }
     private val permissionsDialog = VowPermissionsDialog(
-        environment.theme, activity.getString(R.string.permissions_title), permissionDiagnostics,
+        environment.theme, activity.getString(R.string.permissions_title),
+        startupState = {
+            ToggleState(
+                activity.getString(R.string.start_discovery_at_boot), DiscoveryStartup.enabled(activity), true,
+                activity.getString(R.string.start_discovery_at_boot_detail),
+            )
+        },
+        changeStartup = { DiscoveryStartup.setEnabled(activity, it) },
     ) { kind ->
         when (kind) {
             VowPermission.NOTIFICATIONS -> actions.enableNotifications()
@@ -662,7 +535,7 @@ internal class BridgeScreen(
     private val toolbar = VowTopBar(
         activity, environment.theme, root, identity.copy(circularOutline = true), aboutLabel,
         activity.getString(R.string.permissions_title), activity.getString(R.string.connections_title),
-        activity.getColor(R.color.permission_attention), ::openAbout, ::openPermissions, ::openConnections,
+        ::openAbout, ::openPermissions, ::openConnections,
     )
     private val connectionsToolbar = ReverbTopBar(activity, environment.theme, root)
     private val backAction = ReverbTopBarActionContent(ReverbIcon.Back, "Back", { closePage() })
@@ -772,7 +645,7 @@ internal class BridgeScreen(
         val version = activity.packageManager.getPackageInfo(activity.packageName, 0).versionName
         val details = ReverbAboutDetails(
             name = appName,
-            version = version.orEmpty(),
+            version = version.orEmpty() + " · Alpha",
             repositoryTitle = activity.getString(R.string.about_repository),
             repositoryLabel = activity.getString(R.string.about_repository_label),
             repositoryError = activity.getString(R.string.about_repository_error),
@@ -780,13 +653,6 @@ internal class BridgeScreen(
             paneLabel = aboutLabel,
         )
         appInfo.show(anchor, environment.theme, details, ::openRepository)
-    }
-
-    private fun sheetButton(label: Int, action: () -> Unit) = NativeMaterialButtonView(
-        activity, sheetButtonRecipe, environment.textDensity, environment.sharedFontResolver, onClick = action,
-    ).apply {
-        widgets.bindButton(this, enabled = true, label = activity.getString(label))
-        filterTouchesWhenObscured = true
     }
 
     private fun queuePermissionHandoff(dialog: DialogState) {
@@ -947,6 +813,8 @@ internal class BridgeScreen(
         settingsDialog = null
         settingsInput = null
         playbackBoost.cancelUserInteraction()
+        remoteStreams.clear()
+        localStreams.clear()
         playbackPriority.cancel()
         cancelSourceSelection()
         sourceDropdowns.dismiss()
@@ -1100,6 +968,8 @@ internal class BridgeScreen(
     private fun layoutPage(page: LinearLayout, topBar: View, content: LinearLayout) {
         val scroll = ScrollView(activity).apply {
             isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             addView(content, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         }
         page.addItem(topBar, 0)
@@ -1254,7 +1124,7 @@ internal class BridgeScreen(
             setPadding(dp(9), dp(9), dp(9), dp(9))
         }
         private val name = text("", TextRole.TITLE_MEDIUM).apply {
-            setTextLayout(maxLines = 2, overflow = TextOverflow.Ellipsis)
+            setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         private val kind = text("", TextRole.BODY_SMALL, colors.muted)
         private val error = errorNotice().apply { setPaddingRelative(dp(12), 0, dp(12), dp(12)) }
@@ -1430,16 +1300,20 @@ internal class BridgeScreen(
         playbackBoostHint.visibility = if (receiving) View.GONE else View.VISIBLE
         if (!playbackBoost.isUserInteractionActive) restorePlaybackBoost()
         playbackPriority.bind(preference.protectionValue, enabled)
+        remoteStreams.bind(preference.streams.remote, enabled)
+        localStreams.bind(preference.streams.local, enabled)
         val nextReceiveCodecEnabled = enabled && receiving && incomingCodecEnabled
         if ((priorSendControls.sourceEnabled && !sendControls.sourceEnabled) ||
             (priorSendControls.codecEnabled && !sendControls.codecEnabled) ||
             (receiveCodecEnabled && !nextReceiveCodecEnabled) ||
+            linearCodecsAvailable != preference.linearCodecsAvailable ||
             savedSendCodec.codec != preference.sendCodec.codec || savedReceiveCodec?.codec != preference.receiveCodec?.codec
         ) {
             cancelSourceSelection()
             sourceDropdowns.dismiss()
         }
         receiveCodecEnabled = nextReceiveCodecEnabled
+        linearCodecsAvailable = preference.linearCodecsAvailable
         val sourceWasExpanded = sourceDropdowns.isExpanded
         sourceField.bind(sourceChoices(route ?: preference.source, active = route != null, sending = sending))
         actualCodec.updateText(codecStatus.orEmpty())
@@ -1454,7 +1328,7 @@ internal class BridgeScreen(
         bitrateField.bind(bitrateChoices(savedSendCodec))
         channelField.bind(channelChoices(savedSendCodec))
         signalField.bind(signalChoices(savedSendCodec))
-        receiveCodecField.bind(incomingCodecChoices(savedReceiveCodec, activity::getString))
+        receiveCodecField.bind(incomingCodecChoices(savedReceiveCodec, activity::getString, linearCodecsAvailable))
         savedReceiveCodec?.let { settings ->
             receiveBitrateField.bind(bitrateChoices(settings, incoming = true))
             receiveChannelField.bind(channelChoices(settings, incoming = true))
@@ -1465,9 +1339,10 @@ internal class BridgeScreen(
             val incoming = row in receiveCodecRows
             if (row !== sourceRow) {
                 val visible = if (incoming) receiving && (incomingCodecEnabled || incomingCodecHint != null) &&
-                    (row === receiveCodecField.view || savedReceiveCodec != null) &&
+                    (row === receiveCodecField.view || savedReceiveCodec?.codec?.configurable == true) &&
                     (row !== receiveSignalField.view || savedReceiveCodec?.codec == SendCodec.OPUS)
-                    else sending && (row !== signalField.view || savedSendCodec.codec == SendCodec.OPUS)
+                else sending && (row === codecField.view || savedSendCodec.codec.configurable) &&
+                    (row !== signalField.view || savedSendCodec.codec == SendCodec.OPUS)
                 row.visibility = if (visible) View.VISIBLE else View.GONE
             }
             val dropdown = row as NativeDropdown<*>
@@ -1490,11 +1365,11 @@ internal class BridgeScreen(
     private fun receiveState(receive: Boolean) = ToggleState("Play peer audio", receive, true)
 
     private fun restorePlaybackBoost() {
-        playbackBoost.progress = (savedPlaybackBoost - DEFAULT_PLAYBACK_BOOST) / PLAYBACK_BOOST_STEP
+        playbackBoost.progress = (savedPlaybackBoost - MIN_PLAYBACK_BOOST) / PLAYBACK_BOOST_STEP
         showPlaybackBoost(playbackBoost, savedPlaybackBoost)
     }
 
-    private fun playbackBoostPercent(position: Int) = DEFAULT_PLAYBACK_BOOST + position * PLAYBACK_BOOST_STEP
+    private fun playbackBoostPercent(position: Int) = MIN_PLAYBACK_BOOST + position * PLAYBACK_BOOST_STEP
 
     private fun showPlaybackBoost(slider: SeekBar, percent: Int) {
         val value = activity.getString(R.string.device_playback_boost_value, percent)
@@ -1507,16 +1382,127 @@ internal class BridgeScreen(
         return config.screenWidthDp / config.fontScale < 280
     }
 
-    private fun sliderHeading(title: Int, valueLabel: View) = LinearLayout(activity).apply {
-        val stack = stackSliderLabels()
+    private fun sliderHeading(title: Int, valueLabel: View) = sliderHeading(
+        text(activity.getString(title), TextRole.BODY_LARGE).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, valueLabel,
+    )
+
+    private fun sliderHeading(title: View, valueLabel: View, stack: Boolean = stackSliderLabels()) = LinearLayout(activity).apply {
         orientation = if (stack) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         val titleParams = if (stack) LinearLayout.LayoutParams(MATCH, WRAP)
             else LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(8) }
-        addView(text(activity.getString(title), TextRole.BODY_LARGE).apply {
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }, titleParams)
+        addView(title, titleParams)
         addView(valueLabel, LinearLayout.LayoutParams(WRAP, WRAP))
+    }
+
+    private inner class StreamSection(private val remote: Boolean, heading: Int) {
+        private val rows = linkedMapOf<Long, StreamRow>()
+        val view = column().apply {
+            visibility = View.GONE
+            setPaddingRelative(dp(16), dp(10), dp(16), dp(6))
+            addItem(section(activity.getString(heading), TextRole.TITLE_MEDIUM), 0)
+        }
+
+        fun bind(streams: List<PeerStream>, enabled: Boolean) {
+            val current = streams.associateBy { it.id }
+            for ((id, row) in rows.toMap()) {
+                if (current[id]?.app != row.stream.app) {
+                    row.cancel()
+                    view.removeView(row.view)
+                    rows.remove(id)
+                }
+            }
+            val duplicateNames = streams.groupingBy { it.app to it.title }.eachCount()
+            for (stream in streams) {
+                val row = rows.getOrPut(stream.id) {
+                    StreamRow(remote, stream).also { view.addItem(it.view, 8) }
+                }
+                row.bind(stream, enabled, duplicateNames.getValue(stream.app to stream.title) > 1)
+            }
+            view.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
+        }
+
+        fun clear() = bind(emptyList(), false)
+    }
+
+    private inner class StreamRow(private val remote: Boolean, var stream: PeerStream) {
+        private val label = text("", TextRole.BODY_LARGE).apply {
+            setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        private val value = text("", TextRole.BODY_MEDIUM, colors.muted).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val slider = NativeSlider(activity, colors.settingsControls)
+        private val restore = Runnable { if (!slider.isUserInteractionActive) showSaved() }
+        private var awaiting: Int? = null
+        val view = column().apply {
+            addItem(sliderHeading(label, value, stack = false), 0)
+            addItem(slider, 0)
+        }
+
+        init {
+            slider.max = 150
+            slider.filterTouchesWhenObscured = true
+            slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (fromUser) show(progress)
+                }
+            })
+            slider.onInteractionFinished = { _, cancelled -> if (cancelled) showSaved() }
+            slider.onValueCommitted = { position ->
+                val id = deviceSettingsId
+                val dialog = settingsDialog
+                if (id != null && !closed && slider.isEnabled && dialog?.acceptsContentActions == true &&
+                    dialog.hasCurrentWindowFocus && !sourceDropdowns.isExpanded &&
+                    actions.streamVolumeChanged(id, remote, stream, position)
+                ) {
+                    awaiting = position
+                    slider.removeCallbacks(restore)
+                    slider.postDelayed(restore, 1200)
+                } else showSaved()
+            }
+        }
+
+        fun bind(next: PeerStream, enabled: Boolean, duplicate: Boolean) {
+            stream = next
+            val app = next.app.ifBlank { activity.getString(R.string.stream_unknown) }
+            val name = if (duplicate) "#${next.id} · $app" else app
+            val heading = streamHeading(name, app, next.title)
+            label.updateText(heading)
+            slider.contentDescription = heading
+            slider.visibility = if (next.volume == null) View.GONE else View.VISIBLE
+            slider.isEnabled = enabled && next.volume != null
+            slider.isFocusable = slider.isEnabled
+            if (!slider.isEnabled) cancel()
+            if (!slider.isUserInteractionActive && (awaiting == null || awaiting == next.volume)) showSaved()
+        }
+
+        private fun showSaved() {
+            awaiting = null
+            slider.removeCallbacks(restore)
+            slider.progress = stream.volume ?: 0
+            show(stream.volume, stream.muted)
+        }
+
+        private fun show(percent: Int?, muted: Boolean = false) {
+            val display = when {
+                muted -> activity.getString(R.string.stream_muted)
+                percent == null -> ""
+                else -> activity.getString(R.string.device_playback_boost_value, percent)
+            }
+            value.updateText(display)
+            if (ViewCompat.getStateDescription(slider) != display) ViewCompat.setStateDescription(slider, display)
+        }
+
+        fun cancel() {
+            awaiting = null
+            slider.removeCallbacks(restore)
+            slider.cancelUserInteraction()
+        }
     }
 
     private inner class PlaybackPriorityControl {
@@ -2005,12 +1991,12 @@ internal class BridgeScreen(
 
     private inner class PlayerHeading {
         private val label = widgets.text(role = TextRole.TITLE_MEDIUM).apply {
-            maxLines = 2
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             textAlignment = View.TEXT_ALIGNMENT_VIEW_START
         }
         private val title = widgets.text(secondary = true, role = TextRole.BODY_MEDIUM).apply {
-            maxLines = 2
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             textAlignment = View.TEXT_ALIGNMENT_VIEW_END
         }
@@ -2435,9 +2421,6 @@ internal class BridgeScreen(
         receiveToggle.close()
         permissionNotice.close()
         toolbar.cancelInput()
-        artworkButton.close()
-        startTiming.close()
-        saveTiming.close()
         homeCancelRequest.close()
         accept.close()
         decline.close()
@@ -2474,7 +2457,9 @@ internal class BridgeScreen(
     }
 
     private fun text(value: String, role: TextRole, color: Int = colors.ink) =
-        environment.paragraph(activity, value, role, color)
+        environment.paragraph(activity, value, role, color).apply {
+            setTextLayout(maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
 
     private fun glyph(resource: Int, tint: Int) = ImageView(activity).apply {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -2501,7 +2486,7 @@ internal class BridgeScreen(
     }
 
     companion object {
-        private const val REPOSITORY_URL = "https://github.com/ItsMeSamey/VOW-Voiceover-Wi-Fi"
+        private const val REPOSITORY_URL = "https://github.com/ItsMeSamey/myvow"
         private const val REFRESH_FEEDBACK_MS = 850L
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2512,9 +2497,18 @@ internal class BridgeScreen(
 }
 
 
-internal fun incomingCodecChoices(settings: SendCodecSettings?, text: (Int) -> String) = DropdownContent<SendCodec?>(
+private fun SendCodec.optionLabel(text: (Int) -> String): String =
+    fixedKbps?.let { text(R.string.device_fixed_codec).format(text(label), it) } ?: text(label)
+
+// Keep a saved choice visible on an older peer without offering new unsupported choices.
+private fun supportedCodecs(selected: SendCodec?, linear: Boolean) =
+    SendCodec.entries.filter { it != SendCodec.PCM16 && (linear || it.configurable || it == selected) }
+
+internal fun incomingCodecChoices(
+    settings: SendCodecSettings?, text: (Int) -> String, linear: Boolean = true,
+) = DropdownContent<SendCodec?>(
     label = text(R.string.device_receive_codec),
-    selected = settings?.codec,
-    options = SendCodec.entries,
-    optionLabel = { text(it?.label ?: R.string.device_receive_codec_default) },
+    selected = settings?.selectable()?.codec,
+    options = supportedCodecs(settings?.selectable()?.codec, linear),
+    optionLabel = { it?.optionLabel(text) ?: text(R.string.device_receive_codec_default) },
 )

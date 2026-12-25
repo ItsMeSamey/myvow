@@ -133,7 +133,7 @@ impl Encoder {
         &mut self,
         interleaved: &[i16],
         rate: Rate,
-        output: &mut [u8; MAX_PACKET],
+        output: &mut [u8],
     ) -> io::Result<usize> {
         debug_assert!(matches!(interleaved.len(), FRAME_SAMPLES | MAX_SAMPLES));
         if self.configured != Some(rate) {

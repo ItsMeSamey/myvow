@@ -221,7 +221,11 @@ impl Playback {
                 repeat_decision_limit: None,
                 slots: 1,
                 next_slots: 1,
-                data: repeat.data,
+                data: {
+                    let mut data = [0; linear::MAX_SOURCE];
+                    data[..repeat.len].copy_from_slice(&repeat.data[..repeat.len]);
+                    data
+                },
                 len: repeat.len,
                 protected: false,
                 tag: repeat.tag,

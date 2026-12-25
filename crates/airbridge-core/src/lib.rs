@@ -34,6 +34,8 @@ pub use latency::{
 };
 pub mod discovery;
 mod media;
+mod streams;
+pub use streams::Stream;
 mod playback_gain;
 mod playback_preroll;
 #[cfg(all(test, feature = "audio-latency"))]
@@ -126,7 +128,9 @@ const PLAYOUT_TARGET_FRAMES: usize = codec::MAX_SAMPLES / CHANNELS;
 const PING_OPUS_DECODER: u64 = 1 << 63;
 const PING_CODEC_PROFILES: u64 = 1 << 62;
 const PING_OPUS_REPEAT: u64 = 1 << 61;
-const PING_CAPABILITIES: u64 = PING_OPUS_DECODER | PING_CODEC_PROFILES | PING_OPUS_REPEAT;
+const PING_LINEAR_CODECS: u64 = 1 << 58;
+const PING_STREAMS: u64 = 1 << 59;
+const PING_CAPABILITIES: u64 = PING_STREAMS | PING_LINEAR_CODECS | PING_OPUS_DECODER | PING_CODEC_PROFILES | PING_OPUS_REPEAT;
 const HEARTBEAT: Duration = Duration::from_millis(350);
 const HELLO_RETRY: Duration = Duration::from_millis(150);
 const LINK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -479,6 +483,7 @@ struct Shared {
     remote_disconnected: AtomicBool,
     peer: Mutex<PeerAddress>,
     media: media::MediaState,
+    mixer: streams::Mixer,
     routes: routes::RouteState,
     preferences: audio_preferences::PreferenceState,
     send_codec: send_codec_preference::SendCodecState,
@@ -486,6 +491,7 @@ struct Shared {
     feedback_receipt: feedback_receipt::FeedbackReceipt,
     local_quality_report: AtomicU64,
     peer_quality_report: AtomicU64,
+    peer_linear_generation: AtomicU64,
     peer_opus_generation: AtomicU64,
     peer_opus_repeat_generation: AtomicU64,
     sent_encoding: Mutex<Option<SentEncoding>>,
@@ -523,6 +529,7 @@ struct Shared {
     dropped_playback: AtomicU64,
     rtt_micros: AtomicU64,
     rtt_observed_ms: AtomicU64,
+    last_bound_rx_us: AtomicU64,
     rtt_evidence: rtt_evidence::Evidence,
     return_path: return_probe::Tx,
 }
@@ -871,6 +878,7 @@ impl Session {
             remote_disconnected: AtomicBool::new(false),
             peer: Mutex::new(PeerAddress::default()),
             media: media::MediaState::default(),
+            mixer: streams::Mixer::default(),
             routes: routes::RouteState::default(),
             preferences: audio_preferences::PreferenceState::default(),
             send_codec: send_codec_preference::SendCodecState::default(),
@@ -878,6 +886,7 @@ impl Session {
             feedback_receipt: feedback_receipt::FeedbackReceipt::default(),
             local_quality_report: AtomicU64::new(0),
             peer_quality_report: AtomicU64::new(0),
+            peer_linear_generation: AtomicU64::new(0),
             peer_opus_generation: AtomicU64::new(0),
             peer_opus_repeat_generation: AtomicU64::new(0),
             sent_encoding: Mutex::new(None),
@@ -914,6 +923,7 @@ impl Session {
             dropped_playback: AtomicU64::new(0),
             rtt_micros: AtomicU64::new(0),
             rtt_observed_ms: AtomicU64::new(0),
+            last_bound_rx_us: AtomicU64::new(0),
             rtt_evidence: rtt_evidence::Evidence::default(),
             return_path: Default::default(),
         });
@@ -2602,6 +2612,7 @@ impl Shared {
             }
             if different {
                 self.media.bind_peer(peer.map(|peer| peer.epoch));
+                self.mixer.bind(peer.map(|peer| peer.epoch));
                 wake_routes = self.routes.bind_peer(peer.map(|peer| peer.epoch));
                 self.preferences.bind_peer(peer.map(|peer| peer.epoch));
                 self.audio_feedback.store(0, Ordering::Relaxed);
@@ -2640,6 +2651,7 @@ impl Shared {
         if reset_after_publication {
             self.reset_playback();
         }
+        self.last_bound_rx_us.store(self.elapsed_micros(), Ordering::Relaxed);
         self.rtt_observed_ms.store(0, Ordering::Release);
         self.rtt_micros.store(0, Ordering::Relaxed);
         self.wake_sender();
@@ -2751,6 +2763,12 @@ impl Shared {
             route,
             cutoff,
         }
+    }
+
+    fn peer_accepts_linear(&self, generation: u64) -> bool {
+        generation != 0
+            && self.peer_linear_generation.load(Ordering::Acquire) == generation
+            && self.audio_evidence.link_generation.load(Ordering::Acquire) == generation
     }
 
     fn peer_accepts_opus(&self, generation: u64) -> bool {
@@ -3212,7 +3230,10 @@ fn transmit_with_clock_guarded(
                 let preferences = s.send_codec_preference();
                 let repeat_settings = (preferences.codec == SendCodec::Opus && s.peer_accepts_opus_repeat(generation))
                     .then(|| s.repeat_settings()).flatten();
-                let requested_codec = if preferences.codec == SendCodec::Opus && s.peer_accepts_opus(generation) {
+                let requested_codec = if matches!(preferences.codec, SendCodec::Pcm16 | SendCodec::Flac | crate::SendCodec::Ldac)
+                    && s.peer_accepts_linear(generation) {
+                    preferences.codec
+                } else if preferences.codec == SendCodec::Opus && s.peer_accepts_opus(generation) {
                     SendCodec::Opus
                 } else {
                     SendCodec::Lc3
@@ -3263,6 +3284,7 @@ fn transmit_with_clock_guarded(
                     active_codec = codec;
                 }
                 let (kbps, channels) = match codec {
+                    SendCodec::Pcm16 | SendCodec::Flac | crate::SendCodec::Ldac => (0, SendChannels::Stereo),
                     SendCodec::Lc3 => (preferences.lc3_bitrate_kbps, preferences.lc3_channels),
                     SendCodec::Opus => (preferences.opus_bitrate_kbps, preferences.opus_channels),
                 };
@@ -3270,7 +3292,7 @@ fn transmit_with_clock_guarded(
                 let rate = if recovering { control.unconfirmed_rate() } else { control.rate };
                 let encoding = codec::PrimaryEncoding::selected(rate, policy.protection.strength(), codec, kbps, channels, preferences.opus_signal);
                 let opus_permit = repeat_settings.filter(|settings| {
-                    codec == SendCodec::Opus && settings.preference == preferences
+                    codec == SendCodec::Opus && kbps <= 160 && settings.preference == preferences
                         && settings.protection == policy.protection.strength()
                         && s.peer_accepts_opus_repeat(generation)
                 }).map(|settings| codec::repair_repeat::OpusPermit {
@@ -3330,7 +3352,7 @@ fn transmit_with_clock_guarded(
                     latency::PendingTag::for_packet(&mut pending_tag, first, frames, epoch)
                         .or(carried)
                 });
-                let mut encoded = [0; codec::MAX_PACKET];
+                let mut encoded = [0; codec::linear::MAX_SOURCE];
                 let observed = codec::sample_stage(sequence).then(Instant::now);
                 let encoded_len = ready.and_then(|()| encoder.encode(samples, encoding, &mut encoded));
                 // The sender may have been descheduled after reading PCM.
@@ -3477,7 +3499,7 @@ fn transmit_with_clock_guarded(
                 #[cfg(not(feature = "audio-latency"))]
                 const PREFIX: usize = 0;
                 let mut body =
-                    [0; silence_run::WRAP_BYTES + PREFIX + codec::HEADER + codec::MAX_PACKET];
+                    [0; silence_run::WRAP_BYTES + PREFIX + codec::HEADER + codec::linear::CHUNK];
                 #[cfg(feature = "audio-latency")]
                 let kind = if let Some(stamp) = stamp {
                     body[prefix..prefix + header].copy_from_slice(&stamp);
@@ -3519,7 +3541,7 @@ fn transmit_with_clock_guarded(
                 let sent = repair.send(carrier, &encoded[..len], |protected, payload| {
                     carries_repair = protected;
                     write_header(&mut body, protected);
-                    body[offset..offset + payload.len()].copy_from_slice(payload);
+
                     let same_route = || {
                         input_source == s.capture_source.load(Ordering::Acquire)
                             && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
@@ -3548,13 +3570,17 @@ fn transmit_with_clock_guarded(
                     };
                     #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
                     if stamp.is_some() {handoff_lower.set(Some(s.timing_now()));}
-                    let sent = same_route()
-                        && send(
-                            peer.addr,
-                            kind,
-                            &body[..offset + payload.len()],
-                            Some(&allowed),
-                        );
+                    // Each PCM half is separately authenticated and fits a
+                    // standard Wi-Fi MTU. A partial handoff is a lost source.
+                    let sent = payload.chunks(codec::linear::CHUNK).enumerate().all(|(part, chunk)| {
+                        if part == 1 {
+                            body[header..offset].copy_from_slice(&codec::typed_header(
+                                id.sequence, signal, 2, id.format, false,
+                            ));
+                        }
+                        body[offset..offset + chunk.len()].copy_from_slice(chunk);
+                        same_route() && send(peer.addr, kind, &body[..offset + chunk.len()], Some(&allowed))
+                    });
                     #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
                     if sent && stamp.is_some() {handoff_upper.set(Some(s.timing_now()));}
                     if !sent && !same_route() {
@@ -3562,7 +3588,7 @@ fn transmit_with_clock_guarded(
                     }
                     s.audio_evidence.record_audio_handoff(
                         sent,
-                        wire_overhead + payload.len(),
+                        wire_overhead * payload.len().div_ceil(codec::linear::CHUNK) + payload.len(),
                         Some(if protected { payload.len() - len } else { 0 }),
                     )
                 });
@@ -3577,7 +3603,7 @@ fn transmit_with_clock_guarded(
                         generation,
                         source: input_source,
                         codec,
-                        bitrate: encoding.bitrate() as u32,
+                        bitrate: if codec == SendCodec::Flac { len as u32 * 800 } else { encoding.bitrate() as u32 },
                     };
                     #[cfg(target_os = "linux")]
                     {
@@ -3699,7 +3725,9 @@ fn transmit_with_clock_guarded(
                     },
                     generation,
                 );
-                heartbeat = heartbeat_now + HEARTBEAT;
+                let last_rx = Duration::from_micros(s.last_bound_rx_us.load(Ordering::Relaxed));
+                let quiet = heartbeat_now.saturating_duration_since(s.start).saturating_sub(last_rx);
+                heartbeat = heartbeat_now + heartbeat_retry::interval(quiet, !recovering && !nudge);
                 let retry_scope = retry_scope.filter(|_| {
                     !nudge && handoff == heartbeat_retry::PingHandoff::Failed && retry_current()
                 });
@@ -3807,6 +3835,13 @@ fn transmit_with_clock_guarded(
                 continue;
             }
             // Artwork uses the nonblocking socket path after fresh and repair audio.
+            // Optional state stays behind audio, heartbeat, route and repair traffic.
+            s.mixer.transmit(peer.epoch, clock(), |kind, body| {
+                let current = || !s.stopped.load(Ordering::Acquire)
+                    && generation == s.audio_evidence.link_generation.load(Ordering::Acquire)
+                    && !s.playback_owner.retained() && !s.return_path.recovering(generation);
+                current() && try_repeat(peer.addr, kind, body, Some(&current))
+            });
             s.media.try_transmit_artwork(peer.epoch, clock(), |kind, body| {
                 let allowed = || {
                     !s.return_path.recovering(generation) && s.capture.len() < codec::FRAME_SAMPLES
@@ -3834,6 +3869,7 @@ fn transmit_with_clock_guarded(
             delay
                 .min(repair.repeat_wait(evidence_time(now)))
                 .min(s.media.sender_wait_time(now))
+                .min(s.mixer.wait(now))
                 .min(s.routes.wait_time(now))
                 .min(s.preferences.wait_time(now))
         } else {
@@ -4456,6 +4492,15 @@ impl Receiver {
         let now = received_at.unwrap_or_else(return_probe::control_now);
         #[cfg(not(test))]
         let now = return_probe::control_now();
+        let mut source = [0; codec::HEADER + codec::linear::MAX_SOURCE];
+        let payload = if codec::linear::fragment(payload) {
+            if repeat { return; }
+            let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+            let Some(record) = self.opus.fragments.assemble(payload, generation, now, &mut source) else { return; };
+            record
+        } else {
+            payload
+        };
         let mut arrival =
             self.opus
                 .ingest_record_at(payload, now, tag, repeat, Some(s.playback_capacity().1), Some(ingress));
@@ -4921,6 +4966,8 @@ impl Receiver {
                     }
                 } else if self.returns.ordinary(feedback_ingress, accepted_at) {
                     self.last_seen = self.returns.last.unwrap().active;
+                    let elapsed = self.last_seen.saturating_duration_since(s.start);
+                    s.last_bound_rx_us.store(elapsed.as_micros() as u64, Ordering::Relaxed);
                 }
                 self.activity.handled(frame.kind, handled_at.active);
             }
@@ -4996,6 +5043,16 @@ impl Receiver {
                 Kind::Ping => {
                     let (stamp, suffix) = frame.payload.split_at(8);
                     let capabilities = u64::from_le_bytes(stamp.try_into().unwrap());
+                    if capabilities & PING_STREAMS != 0 && s.mixer.advertise(frame.epoch, handled_at.active) {
+                        s.wake_sender();
+                    }
+                    if capabilities & PING_LINEAR_CODECS != 0 {
+                        let generation = s.audio_evidence.link_generation.load(Ordering::Acquire);
+                        s.peer_linear_generation.store(generation, Ordering::Release);
+                        if s.preferences.advertise_linear_profiles(frame.epoch, handled_at.active) {
+                            s.wake_sender();
+                        }
+                    }
                     if capabilities & PING_CODEC_PROFILES != 0 && s.preferences.advertise_profiles(frame.epoch, handled_at.active) {
                         s.wake_sender();
                     }
@@ -5086,6 +5143,9 @@ impl Receiver {
                     if s.media.receive(frame.kind,frame.payload) =>
                 {
                     s.wake_sender()
+                }
+                Kind::StreamPage | Kind::StreamVolume => {
+                    s.mixer.receive(frame.epoch, frame.kind, frame.payload, handled_at.active);
                 }
                 Kind::AudioPreferences | Kind::AudioPreferencesAck
                     if s.preferences.receive(

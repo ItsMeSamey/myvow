@@ -17,7 +17,8 @@ class PeerAudioPreferencesTest {
         val picker = incomingCodecChoices(unresolved, Int::toString)
         assertNull(picker.selected)
         assertEquals(R.string.device_receive_codec_default.toString(), picker.optionLabel(picker.selected))
-        assertEquals(listOf(SendCodec.LC3, SendCodec.OPUS), picker.options)
+        assertEquals(listOf(SendCodec.LC3, SendCodec.OPUS, SendCodec.FLAC, SendCodec.LDAC), picker.options)
+        assertEquals(listOf(SendCodec.LC3, SendCodec.OPUS), incomingCodecChoices(null, Int::toString, false).options)
         saved.writeRouteChoice("peer", AudioRoute.RECEIVE, false)
         saved.writePlaybackBoost("peer", 150)
         saved.writeRouteChoice("peer", AudioRoute.RECEIVE, true)
@@ -39,16 +40,16 @@ class PeerAudioPreferencesTest {
     }
 
     @Test
-    fun existingDevicesWithoutBoostStartAtUnity() {
+    fun existingDevicesWithoutBoostUseSavedPhoneDefault() {
         val store = MemoryPreferences()
         store.edit().putBoolean("peer.send", true).putInt("invalid.playbackBoost", 400)
             .putInt("offStep.playbackBoost", 155).apply()
         val saved = PeerAudioPreferences(store)
 
         assertTrue(saved.read("peer").send)
-        assertEquals(100, saved.readPlaybackBoost("peer"))
-        assertEquals(100, saved.readPlaybackBoost("invalid"))
-        assertEquals(100, saved.readPlaybackBoost("offStep"))
+        assertEquals(150, saved.readPlaybackBoost("peer"))
+        assertEquals(150, saved.readPlaybackBoost("invalid"))
+        assertEquals(150, saved.readPlaybackBoost("offStep"))
     }
 
     @Test
@@ -87,13 +88,19 @@ class PeerAudioPreferencesTest {
     }
 
     @Test
-    fun unsetProfilePrefersOpusAndStoredZeroRetainsLc3() {
+    fun unsetProfileFollowsPhoneAndStoredZeroRetainsLc3() {
         val store = MemoryPreferences()
         val saved = PeerAudioPreferences(store)
-        val opus = SendCodecSettings(codec = SendCodec.OPUS)
+        val preferred = SendCodecSettings(codec = SendCodec.LC3, opusSignal = OpusSignal.AUTO)
         val lc3 = SendCodecSettings()
 
-        assertEquals(opus, saved.read("unset").sendCodec)
+        assertEquals(preferred, saved.read("unset").sendCodec)
+        assertEquals(4194304, preferred.toWireInt())
+        assertEquals(AudioSource.MICROPHONE, saved.read("unset").source)
+        assertFalse(saved.read("unset").send)
+        assertTrue(saved.read("unset").receive)
+        saved.writePlaybackBoost("unset", 100)
+        assertEquals(100, saved.readPlaybackBoost("unset"))
         assertNull(saved.readLegacySendCodec("unset"))
         assertFalse(store.contains("unset.sendCodec"))
         assertEquals(0, lc3.toStoredInt())
@@ -103,25 +110,69 @@ class PeerAudioPreferencesTest {
         val reopened = PeerAudioPreferences(store)
         assertEquals(lc3, reopened.readLegacySendCodec("lc3"))
         assertEquals(lc3, reopened.read("lc3").sendCodec)
-        assertEquals(opus, reopened.read("unset").sendCodec)
+        assertEquals(preferred, reopened.read("unset").sendCodec)
     }
 
     @Test
     fun codecStorageRoundTripsAllOptions() {
-        val choices = sendBitratesKbps.flatMap { rate -> SendChannels.entries.map { SendCodecOptions(rate, it) } }
+        fun choices(rates: List<Int>) = rates.flatMap { rate -> SendChannels.entries.map { SendCodecOptions(rate, it) } }
         for (codec in SendCodec.entries) for (signal in OpusSignal.entries) {
-            for (lc3 in choices) for (opus in choices) {
+            for (lc3 in choices(sendBitratesKbps)) for (opus in choices(opusBitratesKbps)) {
                 val settings = SendCodecSettings(codec, signal, lc3, opus)
                 assertEquals(settings, SendCodecSettings.fromStoredInt(settings.toStoredInt()))
+                assertEquals(settings, SendCodecSettings.fromWireInt(settings.toWireInt()))
             }
         }
+    }
+
+    @Test
+    fun codecProfilesPreserveLegacyFieldsAndAddLdacAtBit26() {
+        val words = listOf(0, 1, 0x800000, 0x800001, 0x4000000)
+        for (codec in SendCodec.entries) {
+            assertEquals(words[codec.wire], SendCodecSettings(codec).toWireInt())
+            assertEquals(codec, SendCodecSettings.fromWireInt(words[codec.wire])?.codec)
+        }
+        assertNull(SendCodecSettings.fromWireInt(1 shl 27))
+    }
+
+    @Test
+    fun opusHighRatesPreserveChannelsAndSignal() {
+        val settings = SendCodecSettings(codec = SendCodec.OPUS, opusSignal = OpusSignal.VOICE)
+        assertEquals(listOf(192, 256, 320, 512), settings.bitrates.takeLast(4))
+        assertEquals(160, SendCodecSettings().bitrates.last())
+        for ((rate, packed) in mapOf(192 to 0x180000, 256 to 0x1000000, 320 to 0x1080000, 512 to 0x2000000)) {
+            val profile = settings.copy(opus = SendCodecOptions(rate, SendChannels.STEREO))
+            assertEquals(packed or 0x200011, profile.toWireInt())
+            assertEquals(profile, SendCodecSettings.fromWireInt(profile.toWireInt()))
+        }
+        assertNull(SendCodecSettings.fromWireInt(3 shl 24))
+        assertNull(SendCodecSettings.fromWireInt((1 shl 26) or 1))
+    }
+
+    @Test
+    fun legacyPcmAndMuLawBecomeFlacWithoutReplacingNewerSelections() {
+        val pcm = SendCodecSettings(codec = SendCodec.PCM16, opus = SendCodecOptions(320))
+        val flac = pcm.copy(codec = SendCodec.FLAC)
+        val store = MemoryPreferences()
+        store.edit().putInt("old.sendCodec", 3).putInt("pcm.sendCodec", pcm.toStoredInt()).apply()
+        val saved = PeerAudioPreferences(store)
+        assertEquals(SendCodec.FLAC, saved.readSendCodec("old").codec)
+        assertEquals(flac, saved.readSendCodec("pcm"))
+        assertEquals(SendCodec.FLAC, SendCodecSettings.fromWireInt(0x800001)?.codec)
+        assertFalse(incomingCodecChoices(pcm, Int::toString).options.contains(SendCodec.PCM16))
+        val register = VersionedCodecPreference(pcm, 3, 1)
+        val migrated = AudioPreferences(firstCodec = register, secondCodec = register)
+        assertEquals(mapOf(AudioPreferenceField.SEND_CODEC to flac, AudioPreferenceField.RECEIVE_CODEC to flac),
+            migrated.codecMigrations(1, null))
+        val newer = AudioPreferences(firstCodec = VersionedCodecPreference(SendCodecSettings(SendCodec.OPUS), 4, 0))
+        assertTrue(newer.codecMigrations(0, pcm).isEmpty())
     }
 
     @Test
     fun malformedCodecProfileRestoresDefaults() {
         val store = MemoryPreferences()
         val saved = PeerAudioPreferences(store)
-        for (invalid in listOf(-1, 1 shl 24, 2, 1 shl 2, 3 shl 10, 1 shl 12, 3 shl 20, 3 shl 22)) {
+        for (invalid in listOf(-1, 1 shl 27, 1 shl 2, 3 shl 10, 1 shl 12, 3 shl 20, 3 shl 22)) {
             store.edit().putInt("peer.sendCodec", invalid).apply()
             assertEquals(SendCodecSettings.preferredDefault(), saved.readSendCodec("peer"))
         }

@@ -1,0 +1,14 @@
+[Unit]
+Description=myvow desktop window at login
+After=myvow.service
+Wants=myvow.service
+StartLimitIntervalSec=120
+StartLimitBurst=45
+
+[Service]
+ExecStart=/usr/bin/myvow --login
+RestartForceExitStatus=75
+RestartSec=2
+
+[Install]
+WantedBy=default.target

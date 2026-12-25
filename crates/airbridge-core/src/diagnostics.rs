@@ -429,6 +429,9 @@ impl fmt::Display for AudioDiagnostic {
             let name = match codec {
                 SendCodec::Lc3 => "lc3",
                 SendCodec::Opus => "opus",
+                SendCodec::Pcm16 => "pcm16",
+                SendCodec::Flac => "flac",
+                SendCodec::Ldac => "ldac",
             };
             write!(f, " tx_audio_codec={name} tx_audio_target_bps={bitrate}")?;
         }

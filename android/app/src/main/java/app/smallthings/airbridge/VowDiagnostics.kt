@@ -179,6 +179,7 @@ internal class DiagnosticAudioCadence {
 
 /** Take only known scalar fields from the native event, never the raw line. */
 internal object DiagnosticFields {
+    private val codecs = setOf("lc3", "opus", "pcm16", "flac", "ldac")
     private val events = setOf(
         "link_connected", "link_lost", "audio_spike", "audio_degraded", "audio_recovered",
         "audio_pitch_recovery", "audio_sample",
@@ -246,6 +247,8 @@ internal object DiagnosticFields {
             val value = part.substring(separator + 1)
             val accepted = when {
                 key == "event" -> value in events
+                key == "tx_audio_codec" -> value in codecs
+                key == "tx_audio_target_bps" -> timingUnsigned(value)
                 key == "reason" -> value in reasons
                 key == "aaudio_timing_state" -> value in timingStates
                 key in timingUnsigned -> timingUnsigned(value)
@@ -340,7 +343,7 @@ internal class DiagnosticLog(
 }
 
 /** App-private numeric journal. The audio and UI paths only enqueue onto a bounded worker. */
-internal class VowDiagnostics(directory: () -> File) {
+internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () -> File) {
     private val receiveCollection = ReceiveDiagnosticCollection()
 
     private val stopRequested = AtomicReference<ReceiveBurstRequest?>()
@@ -426,7 +429,7 @@ internal class VowDiagnostics(directory: () -> File) {
     private val log by lazy { DiagnosticLog(journalDirectory) }
     private val burstParent by lazy { journalDirectory.parentFile ?: throw IOException("Missing VOW diagnostics parent.") }
     private val burstStore by lazy { ReceiveBurstStore(File(burstParent, "vow-rx-bursts")) }
-    private val burstGate = ReceiveBurstGate()
+    private val burstGate = ReceiveBurstGate(automaticTiming)
     private val burstQueued = AtomicBoolean()
     private var lastBurstPollNs = Long.MIN_VALUE
     private var lastBurstNativePollNs = Long.MIN_VALUE
@@ -474,6 +477,10 @@ internal class VowDiagnostics(directory: () -> File) {
         val sessionField = if (session > 0) " audio_session=$session" else ""
         val baseBytes = append(stamp, "event=${event.wire}$sessionField")
         appendGaps(stamp, gaps, baseBytes)
+    }
+
+    fun dropEvent(session: Long, fields: String) = enqueue { stamp ->
+        append(stamp, "audio_session=$session $fields")
     }
 
     fun audio(

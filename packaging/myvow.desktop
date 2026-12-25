@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=myvow
+Comment=Stream audio between your phone and desktop
+Exec=/usr/bin/myvow
+Icon=/usr/share/icons/hicolor/512x512/apps/myvow-speech.png
+Terminal=false
+Categories=AudioVideo;Audio;Qt;
+StartupNotify=true

@@ -2,7 +2,6 @@ package app.smallthings.airbridge
 
 import android.Manifest
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Intent
@@ -18,7 +17,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.ViewGroup
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -98,7 +96,6 @@ class MainActivity : ComponentActivity() {
         var savedScreen: BridgeScreen.ViewState? = null
         val permissionReadings = PermissionReadings()
         val connectionMetrics = ConnectionMetrics()
-        val timingDocuments = ReceiveTimingDocuments()
     }
 
     private data class Controls(
@@ -202,29 +199,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val timingDocument = registerForActivityResult(ActivityResultContracts.CreateDocument(ReceiveTimingDocuments.MIME)) { uri ->
-        val expected = form.timingDocuments.awaitingResult
-        val selection = form.timingDocuments.finish()
-        if (uri == null) return@registerForActivityResult
-        if (selection == null) {
-            if (expected) Toast.makeText(this, R.string.receive_timing_save_failed, Toast.LENGTH_SHORT).show()
-            return@registerForActivityResult
-        }
-        val app = application as VowApplication
-        Thread({
-            val saved = ReceiveTimingDocuments.write(app.contentResolver, uri, selection, app.diagnostics::receiveDiagnosticReport)
-            val message = if (saved) R.string.receive_timing_saved else R.string.receive_timing_save_failed
-            main.post { Toast.makeText(app, message, Toast.LENGTH_SHORT).show() }
-        }, "vow-save-receive-timing").start()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val retained = lastCustomNonConfigurationInstance as? Form
         form = retained ?: Form()
-        if (retained == null && savedInstanceState?.getBoolean("receiveTimingPickerOpen") == true) {
-            form.timingDocuments.discardRestoredRequest()
-        }
         peerAudio = PeerAudioPreferences(applicationContext)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -275,6 +253,14 @@ class MainActivity : ComponentActivity() {
                 audioPreferenceChanged(deviceId, AudioPreferenceField.RECEIVE_CODEC, settings.toWireInt())
             }
 
+            override fun streamVolumeChanged(deviceId: String, remote: Boolean, stream: PeerStream, percent: Int): Boolean {
+                val snapshot = BridgeRuntime.snapshot
+                if (!ownsForeground || screen?.deviceSettingsId != deviceId ||
+                    BridgeRuntime.desiredLink?.device?.id != deviceId || snapshot.phase != Phase.CONNECTED ||
+                    !audioControlsEnabled(deviceId, snapshot)) return false
+                return BridgeRuntime.mixer?.change(remote, stream, percent) == true
+            }
+
             override fun playbackBoostChanged(deviceId: String, percent: Int): Boolean {
                 val snapshot = BridgeRuntime.snapshot
                 if (!ownsForeground || screen?.deviceSettingsId != deviceId || !audioControlsEnabled(deviceId, snapshot) ||
@@ -311,39 +297,6 @@ class MainActivity : ComponentActivity() {
                 val device = resolveAudioDevice(id) ?: return
                 pendingDialog = null
                 showDeviceSettings(device)
-            }
-
-            override fun receiveTimingStatus(id: String): BridgeScreen.ReceiveTimingPresentation? {
-                if (BridgeRuntime.desiredLink?.device?.id != id || BridgeRuntime.snapshot.phase != Phase.CONNECTED) return null
-                val route = BridgeRuntime.receiveDiagnosticRoute?.takeIf { it.peer.device.id == id }
-                val status = if (route == null) ReceiveDiagnosticStatus.UNAVAILABLE
-                    else (application as VowApplication).diagnostics.receiveDiagnosticStatus(id)
-                return BridgeScreen.ReceiveTimingPresentation(status, route)
-            }
-
-            override fun collectReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.status != ReceiveDiagnosticStatus.AVAILABLE) return
-                if (!(application as VowApplication).diagnostics.beginReceiveDiagnostic(id)) {
-                    Toast.makeText(this@MainActivity, R.string.receive_timing_unavailable, Toast.LENGTH_SHORT).show()
-                }
-            }
-
-            override fun stopReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.canStop != true) return
-                (application as VowApplication).diagnostics.stopReceiveDiagnostic(id)
-            }
-
-            override fun saveReceiveTiming(id: String) {
-                if (!ownsForeground || screen?.canUseReceiveTiming(id) != true || receiveTimingStatus(id)?.canSave != true) return
-                val ticket = (application as VowApplication).diagnostics.receiveDiagnosticTicket(id) ?: return
-                if (!form.timingDocuments.begin(id, ticket)) return
-                try {
-                    timingDocument.launch(ReceiveTimingDocuments.FILE_NAME)
-                } catch (_: ActivityNotFoundException) {
-                    timingPickerFailed()
-                } catch (_: SecurityException) {
-                    timingPickerFailed()
-                }
             }
 
             override fun forgetDevice(id: String) = this@MainActivity.forgetDevice(id)
@@ -416,6 +369,7 @@ class MainActivity : ComponentActivity() {
         super.onPostResume()
         resumed = true
         BridgeRuntime.listenerOwner = listenerOwner
+        BridgeRuntime.openBootListener?.invoke()
         BridgeRuntime.holdIncomingConsent(null)
         startListening()
         main.postDelayed(discoveryRescan, RESCAN_INTERVAL_MS)
@@ -447,11 +401,6 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) leaveForeground()
         releaseScreen()
         super.onStop()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean("receiveTimingPickerOpen", form.timingDocuments.awaitingResult)
     }
 
     override fun onRetainCustomNonConfigurationInstance(): Any = form
@@ -527,11 +476,6 @@ class MainActivity : ComponentActivity() {
         bindSetup()
     }
 
-    private fun timingPickerFailed() {
-        form.timingDocuments.finish()
-        Toast.makeText(this, R.string.receive_timing_save_failed, Toast.LENGTH_SHORT).show()
-    }
-
     private fun updateDiscoveryPolling() {
         val next = ownsForeground && BridgeRuntime.snapshot.listener == ListenerPhase.LISTENING
         if (pollingDiscovery == next) return
@@ -582,7 +526,7 @@ class MainActivity : ComponentActivity() {
         val codecStatus = connectedStats?.takeIf { snapshot.plan?.source != null }?.let { stats ->
             val actual = SendCodec.entries.firstOrNull { it.wire == stats.txCodec } ?: return@let null
             val label = getString(actual.label)
-            if (stats.txBitrateBps > 0) {
+            if (stats.txBitrateBps > 0 && actual != SendCodec.FLAC) {
                 getString(R.string.device_send_active_encoding, label, stats.txBitrateBps / 1000)
             } else getString(R.string.device_send_active_codec, label)
         }
@@ -619,8 +563,10 @@ class MainActivity : ComponentActivity() {
         return Controls(
             deviceId, preference.copy(
                 protectionPreview = edits.displayValue(deviceId, AudioPreferenceField.PROTECTION, preference.protectionValue),
-                sendCodec = SendCodecSettings.fromWireInt(sendPreview) ?: sendCodec,
-                receiveCodec = receiveCodec,
+                sendCodec = (SendCodecSettings.fromWireInt(sendPreview) ?: sendCodec).selectable(),
+                receiveCodec = receiveCodec?.selectable(),
+                linearCodecsAvailable = connectedStats?.peerSupportsLinearCodecs != false,
+                streams = if (connectedStats != null) snapshot.streams else StreamInventory(),
             ), displayPlan, enabled,
             enabled || canCancelOpeningPlayback(deviceId, snapshot), codecStatus,
             incomingCodecEnabled, incomingCodecStatus, incomingCodecHint,
@@ -660,7 +606,7 @@ class MainActivity : ComponentActivity() {
             renderedPending = pending
         }
         val incoming = BridgeRuntime.incoming?.takeIf {
-            !it.remembered && attempt == null && snapshot.listener == ListenerPhase.LISTENING
+            !it.autoAccept && attempt == null && snapshot.listener == ListenerPhase.LISTENING
         }
         screen.bindDiscovery(
             DiscoveryUi(
@@ -1009,7 +955,7 @@ class MainActivity : ComponentActivity() {
             }
         }) hasFreshNearby = true
         val incoming = BridgeRuntime.incoming
-        if (incoming?.remembered == true) begin(incoming.device, incoming.id, automatic = true)
+        if (incoming?.autoAccept == true) begin(incoming.device, incoming.id, automatic = true)
         render()
         restoreDialog()
     }

@@ -1,5 +1,17 @@
 use std::time::{Duration, Instant};
 
+// A successful UDP write says nothing about delivery. If three heartbeat
+// intervals pass without authenticated ingress, probe more frequently until
+// the ordinary deadline. These sends never renew the receive deadline or
+// extend an existing recovery episode.
+pub(super) fn interval(quiet: Duration, ordinary: bool) -> Duration {
+    if ordinary && (super::HEARTBEAT * 3..super::LINK_TIMEOUT).contains(&quiet) {
+        Duration::from_millis(100)
+    } else {
+        super::HEARTBEAT
+    }
+}
+
 const RETRY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +97,18 @@ impl<Scope: Copy + PartialEq> HeartbeatRetry<Scope> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_returns_only_accelerate_probes_before_expiry() {
+        let normal = super::super::HEARTBEAT;
+        let expiry = super::super::LINK_TIMEOUT;
+        assert_eq!(interval(Duration::ZERO, true), normal);
+        assert_eq!(interval(normal * 2, true), normal);
+        assert_eq!(interval(normal * 3, true), Duration::from_millis(100));
+        assert_eq!(interval(normal * 3, false), normal);
+        assert_eq!(interval(expiry, true), normal);
+        assert_eq!(interval(expiry + normal, true), normal);
+    }
 
     const REGULAR_INTERVAL: Duration = Duration::from_millis(350);
 

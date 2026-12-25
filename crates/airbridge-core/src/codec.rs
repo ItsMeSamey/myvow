@@ -5,6 +5,10 @@ mod admission;
 pub(crate) use admission::OutputCapacity;
 use admission::{admit_output, Admission};
 mod primary_decode;
+pub(crate) mod linear;
+mod flac;
+mod ldac;
+const MAX_OPUS: usize = 769;
 mod demand_source;
 pub(crate) use demand_source::{DemandCondition, DemandOutput};
 #[cfg(test)]
@@ -72,7 +76,7 @@ pub(crate) const HEADER: usize = 4;
 // Sample at most once per 250 ms of source time, on the codec worker.
 const STAGE_SAMPLE_SLOTS: u64 = 25;
 const SIGNAL: u32 = 1 << 31;
-const LONG_NEXT: u32 = 1 << 30;
+pub(crate) const LONG_NEXT: u32 = 1 << 30;
 const FORMAT_SHIFT: u32 = 27;
 const REPAIR: u32 = 1 << 26;
 const SEQUENCE_MODULUS: u64 = 1 << 26;
@@ -154,30 +158,29 @@ pub(crate) struct RateControl {
     primary_kbps: u16,
     stable_rtt_reports: u8,
     last_stable_rtt_ms: Option<u64>,
-    recovery_target: i32,
 }
 
 impl RateControl {
     pub(crate) fn unconfirmed_rate(&self) -> Rate {
         Rate {
-            bitrate: self.rate.bitrate.min(self.start()).min(START_RATE),
+            bitrate: if self.primary_kbps == 0 {
+                self.rate.bitrate.min(START_RATE)
+            } else {
+                self.start()
+            },
             loss_percent: 0,
         }
     }
 
-    /// Reserve up to one eighth for repair while targeting the chosen primary rate.
-    /// A congested link keeps its lower budget when the requested ceiling rises.
+    /// Manual targets include a separate one-eighth repair allowance. A new
+    /// choice takes effect on the next packet, even during link recovery.
     pub(crate) fn select_bitrate(&mut self, kbps: u16) {
         if kbps != self.primary_kbps {
-            let previous_start = self.start();
-            self.primary_kbps = kbps;
-            self.rate.bitrate = if self.rate.bitrate >= previous_start && self.recovery_target == 0 {
-                self.start()
-            } else {
-                self.rate.bitrate.min(self.start())
+            *self = Self {
+                primary_kbps: kbps,
+                ..Self::default()
             };
-            self.recovery_target = self.recovery_target.min(self.ceiling());
-            self.clean = 0;
+            self.rate.bitrate = self.start();
         }
     }
 
@@ -187,10 +190,6 @@ impl RateControl {
         } else {
             ((i32::from(self.primary_kbps) * 8000 + 6) / 7).clamp(MIN_RATE, MAX_RATE)
         }
-    }
-
-    fn ceiling(&self) -> i32 {
-        if self.primary_kbps == 0 { MAX_RATE } else { self.start() }
     }
 
     #[cfg(any(test, not(target_os = "linux")))]
@@ -226,9 +225,13 @@ impl RateControl {
         rtt: Option<(u64, u64)>,
         #[cfg(target_os = "linux")] record_rtt_decision: impl FnOnce(bool),
     ) {
+        self.rate.loss_percent = i32::from(loss_permille.div_ceil(10)).min(25);
+        // Preserve loss feedback for Opus FEC without overriding a fixed rate.
+        if self.primary_kbps != 0 {
+            return;
+        }
         let clean = loss_permille <= 10;
         let delay = self.rtt_floor.observe(rtt, clean);
-        self.rate.loss_percent = i32::from(loss_permille.div_ceil(10)).min(25);
         // A single missing 10 ms unit in a typical 250 ms report is about
         // 40 permille. On a level path, an isolated loss need not derate a
         // healthy link. Require four clean reports to earn this again.
@@ -250,8 +253,14 @@ impl RateControl {
         }
         if loss_permille >= 30 || delay == Delay::Rising {
             self.clean = 0;
-            self.recovery_target = self.recovery_target.max(self.rate.bitrate);
-            let retained_percent = if loss_permille >= 180 { 60 } else { 80 };
+            // Small loss bursts are common on Wi-Fi. Preserve most of the
+            // primary budget unless the path also shows a growing queue.
+            let retained_percent = match loss_permille {
+                180.. => 75,
+                100.. => 80,
+                _ if delay == Delay::Rising => 80,
+                _ => 95,
+            };
             #[cfg(target_os = "linux")]
             let previous_bitrate = self.rate.bitrate;
             self.rate.bitrate =
@@ -262,16 +271,9 @@ impl RateControl {
             }
         } else if clean && delay == Delay::Clear {
             self.clean = self.clean.saturating_add(1);
-            if self.clean >= 8 {
-                let step = if self.rate.bitrate < START_RATE {
-                    4000
-                } else {
-                    8000
-                };
-                self.rate.bitrate = (self.rate.bitrate + step).min(self.ceiling());
-                if self.rate.bitrate >= self.recovery_target {
-                    self.recovery_target = 0;
-                }
+            if self.clean >= 4 {
+                let step = if self.rate.bitrate < START_RATE { 8_000 } else { 16_000 };
+                self.rate.bitrate = (self.rate.bitrate + step).min(MAX_RATE);
                 self.clean = 0;
             }
         } else {
@@ -377,7 +379,7 @@ struct Block {
     repeat_decision_limit: Option<Instant>,
     slots: u8,
     next_slots: u8,
-    data: [u8; MAX_PACKET],
+    data: [u8; linear::MAX_SOURCE],
     len: usize,
     protected: bool,
     tag: Option<AudioTag>,
@@ -797,6 +799,7 @@ struct IdleBoundary {
 }
 
 pub(crate) struct Playback {
+    pub(crate) fragments: linear::Fragments,
     decoder: PrimaryDecoder,
     opus_repeats: [Option<OpusRepeat>; OPUS_REPEAT_WINDOW],
     opus_repeat_decoder: Option<Decoder>,
@@ -921,6 +924,7 @@ impl Playback {
     pub(crate) fn new(decoder: PrimaryDecoder, now: Instant) -> Self {
         Self {
             decoder,
+            fragments: Default::default(),
             opus_repeats: std::array::from_fn(|_| None),
             opus_repeat_decoder: None,
             opus_repeat_ready: false,
@@ -972,6 +976,7 @@ impl Playback {
     }
 
     pub(crate) fn reset(&mut self, now: Instant) {
+        self.fragments = Default::default();
         self.opus_repeats = std::array::from_fn(|_| None);
         self.opus_repeat_decoder = None;
         self.opus_repeat_ready = false;
@@ -1457,7 +1462,8 @@ impl Playback {
         }
         let protected = word & REPAIR != 0;
         let signal = word & SIGNAL != 0;
-        if bytes.len() > MAX_PACKET
+        if bytes.len() > linear::MAX_SOURCE
+            || (bytes.len() > MAX_PACKET && format.is_lc3())
             || protected && !format.is_lc3()
             || repeat && (protected || !signal || !format.is_lc3())
         {
@@ -1548,7 +1554,7 @@ impl Playback {
             && !self.quiet.engaged() && format.is_lc3();
         let next = self.next.unwrap_or(sequence);
         let make_block = |age: Duration, applied_extra: usize| {
-            let mut data = [0; MAX_PACKET];
+            let mut data = [0; linear::MAX_SOURCE];
             data[..bytes.len()].copy_from_slice(bytes);
             let lifetime = age + crate::ACTIVE_RECEIVE_WAIT;
             let max_lifetime = FRAME_TIME * MAX_READY_SLOTS as u32;

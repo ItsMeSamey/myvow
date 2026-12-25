@@ -76,8 +76,8 @@ internal data class ReceiveBurstRequest(
     fun beforeDeadline(nowNs: Long): Boolean = nowNs in (expiresMonotonicNs - RECEIVE_BURST_WINDOW_NS) until expiresMonotonicNs
 }
 
-/** Owned by the diagnostics writer. A marker grants a single window for its current receive scope. */
-internal class ReceiveBurstGate {
+/** Owned by the diagnostics writer. A debug build or explicit marker grants a single window for its current receive scope. */
+internal class ReceiveBurstGate(private val automatic: Boolean = false) {
     private var lastArmedHandle = 0L
     private var armedRequest: ReceiveBurstRequest? = null
 
@@ -118,7 +118,7 @@ internal class ReceiveBurstGate {
             armedRequest = ownerRequest
             return ownerRequest
         }
-        val claimedAtNs = consumeMarker(scope) ?: return null
+        val claimedAtNs = if (automatic) nowNs else consumeMarker(scope) ?: return null
         if (claimedAtNs !in 0..(Long.MAX_VALUE - RECEIVE_BURST_WINDOW_NS)) return null
         val request = ReceiveBurstRequest(handle, scope, claimedAtNs + RECEIVE_BURST_WINDOW_NS, armed = true)
         if (nowNs !in 0 until request.expiresMonotonicNs) return null

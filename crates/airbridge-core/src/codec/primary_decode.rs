@@ -5,6 +5,7 @@ use std::io;
 /// Decoder state follows the playout timeline, including missing frames.
 pub(crate) struct PrimaryDecoder {
     lc3: lc3::Decoder,
+    ldac: Option<super::ldac::Decoder>,
     opus: Option<super::Decoder>,
     last: Option<PrimaryFormat>,
 }
@@ -13,6 +14,7 @@ impl PrimaryDecoder {
     pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             lc3: lc3::Decoder::new()?,
+            ldac: None,
             opus: None,
             last: None,
         })
@@ -22,6 +24,7 @@ impl PrimaryDecoder {
         self.lc3.reset();
         self.opus = None;
         self.last = None;
+        self.ldac = None;
     }
 
     /// Forks established native decoder history into worker-owned scratch.
@@ -108,6 +111,20 @@ impl PrimaryDecoder {
             self.decode_plc(pcm);
             return (0, false);
         }
+        if format.is_linear() {
+            if self.last != Some(format) {
+                self.reset();
+                self.last = Some(format);
+            }
+            let valid = if format == PrimaryFormat::Flac && super::linear::is_ldac(bytes) {
+                self.ldac.get_or_insert_with(Default::default).decode(bytes,pcm)
+            } else {
+                self.ldac = None;
+                super::linear::decode(format,bytes,pcm)
+            };
+            if !valid {pcm.fill(0); return (0,false);}
+            return (1, false);
+        }
         if format == PrimaryFormat::Opus {
             if self
                 .select_opus()
@@ -150,6 +167,11 @@ impl PrimaryDecoder {
             pcm.fill(0);
             return;
         };
+        if format.is_linear() {
+            self.ldac = None;
+            pcm.fill(0);
+            return;
+        }
         if format == PrimaryFormat::Opus {
             if !self
                 .opus
