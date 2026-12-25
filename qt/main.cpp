@@ -1,4 +1,6 @@
 #include "media.hpp"
+#include "live_presentation.hpp"
+#include "bridge.hpp"
 #include "mixer.hpp"
 #include "preferences.hpp"
 #include "theme_watcher.hpp"
@@ -7,76 +9,6 @@
 #include <QtWidgets>
 using O = QJsonObject;
 using J = QJsonValue;
-class Bridge : public QObject {
-  QLocalSocket socket;
-  QQueue<QByteArray> queue;
-  QTimer timeout;
-  QByteArray reply;
-  bool busy = false;
-  void finish() {
-    busy = false;
-    timeout.stop();
-    socket.abort();
-  }
-  void fail(QString e) {
-    if (busy) {
-      finish();
-      queue.clear();
-      error(e);
-    }
-  }
-
-public:
-  std::function<void(O)> state;
-  std::function<void(QString)> error;
-  Bridge() {
-    timeout.setSingleShot(true);
-    connect(&timeout, &QTimer::timeout, this,
-            [this] { fail("Audio service timed out"); });
-    connect(&socket, &QLocalSocket::errorOccurred, this,
-            [this] { fail("Audio service unavailable"); });
-    connect(&socket, &QLocalSocket::readyRead, this, [this] {
-      reply += socket.readAll();
-      if (reply.size() < 8)
-        return;
-      auto n = qFromBigEndian<quint32>(reply.constData() + 4);
-      if (reply.left(4) != "VOWA" || n > 1024 * 1024)
-        return fail("Incompatible service");
-      if (reply.size() < 8 + n)
-        return;
-      auto res = QJsonDocument::fromJson(reply.mid(8, n)).object();
-      finish();
-      if (res.contains("State"))
-        state(res["State"].toObject());
-      else
-        error(res["Rejected"].toString("Invalid response"));
-      if (!queue.empty())
-        QTimer::singleShot(0, this, [this] { poll(); });
-    });
-  }
-  void send(J action) {
-    queue.enqueue(
-        QJsonDocument(O{{"Action", action}}).toJson(QJsonDocument::Compact));
-    poll();
-  }
-  void poll() {
-    if (busy)
-      return;
-    busy = true;
-    reply.clear();
-    timeout.start(1500);
-    QByteArray body =
-        queue.empty() ? QByteArray("\"Status\"") : queue.dequeue();
-    QByteArray frame("VOWA");
-    frame.resize(8);
-    qToBigEndian<quint32>(body.size(), frame.data() + 4);
-    socket.connectToServer(
-        QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) +
-        "/vow/control.sock");
-    if (busy)
-      socket.write(frame + body);
-  }
-};
 QLabel *label(QString text = "", int size = 0) {
   auto l = new QLabel(text);
   l->setTextFormat(Qt::PlainText);
@@ -104,48 +36,6 @@ QComboBox *combo(QStringList items = {}) {
   b->setMaxVisibleItems(10);
   return b;
 }
-class LinkHistory : public QWidget {
-  QList<double> samples;
-  QElapsedTimer clock;
-  QString session;
-
-public:
-  LinkHistory() {
-    setFixedHeight(50);
-    setToolTip("Recent round-trip time in milliseconds, newest at right");
-  }
-  void record(QString key, J rtt) {
-    if (key != session) {
-      session = key;
-      samples.clear();
-      clock.invalidate();
-    }
-    if (clock.isValid() && clock.elapsed() < 350)
-      return;
-    clock.restart();
-    samples.append(rtt.toDouble(-1));
-    if (samples.size() > 90)
-      samples.removeFirst();
-    update();
-  }
-  void paintEvent(QPaintEvent *) override {
-    QPainter p(this);
-    p.fillRect(rect(), palette().alternateBase());
-    if (samples.empty())
-      return;
-    double maxMs = qMax(20., *std::max_element(samples.begin(), samples.end()));
-    auto color = palette().highlight().color();
-    for (int i = 0; i < samples.size(); ++i) {
-      if (samples[i] < 0)
-        continue;
-      double h = qMax(2., (height() - 5) * samples[i] / maxMs);
-      double step = width() / 90.;
-      p.fillRect(QRectF(width() - step * (samples.size() - i), height() - h,
-                        step - 1, h),
-                 color);
-    }
-  }
-};
 class AppMark : public QLabel {
   void updateIcon() {
     QFile file(":/myvow.svg");
@@ -248,6 +138,8 @@ class Window : public QWidget {
       action("Respond", {{"offer_id", data.value("pending")["id"]},
                          {"decision", accept ? "Accept" : no->text()}});
   }
+  int bitrateModelCodec = -1;
+  BitratePopupContext bitratePopupContext;
   const QStringList codecIds{"Lc3", "Opus", "Flac", "Ldac"};
   QString codecName(const J &value) const {
     const int index = codecIds.indexOf(value.toString());
@@ -269,6 +161,10 @@ class Window : public QWidget {
   }
   void codecOptions() {
     int index = codec->currentIndex();
+    const int dir = direction->currentIndex();
+    const BitratePopupContext next{id, prefs.value("owner"), dir,
+        prefs.value("local_sender").toInt() ^ dir, index};
+    const bool defer = deferBitratePopup(*rate, next, bitratePopupContext);
     bool fixed = index >= 2;
     rate->setEnabled(!fixed);
     channels->setEnabled(!fixed);
@@ -280,20 +176,14 @@ class Window : public QWidget {
                     "Lossless stereo at 48 kHz. Bitrate follows the audio.",
                     "High-quality stereo at 990 kb/s. Use a reliable network."}
             .value(index));
-    if (rate->view()->isVisible()) return;
-    rate->clear();
+    if (defer) return;
+    bool opus = index == 1;
+    const int target = profile[opus ? "opus_bitrate_kbps" : "lc3_bitrate_kbps"].toInt();
+    syncBitrateOptions(*rate, index, target, bitrateModelCodec);
     if (fixed) {
-      rate->addItem(index == 2 ? "Variable" : "990 kb/s");
       channels->setCurrentText("Stereo");
       return;
     }
-    bool opus = index == 1;
-    rate->addItem("Adaptive", 0);
-    for (int n : {32, 64, 96, 128, 160, 192, 256, 320, 512})
-      if (opus || n <= 160)
-        rate->addItem(QString("%1 kb/s").arg(n), n);
-    int target = profile[opus ? "opus_bitrate_kbps" : "lc3_bitrate_kbps"].toInt();
-    rate->setCurrentIndex(qMax(0, rate->findData(target)));
     channels->setCurrentText(
         profile[opus ? "opus_channels" : "lc3_channels"].toString("Auto"));
     signal->setCurrentText(profile["opus_signal"].toString("Music"));
