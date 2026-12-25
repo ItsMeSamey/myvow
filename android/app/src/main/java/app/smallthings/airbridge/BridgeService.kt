@@ -3,9 +3,7 @@ package app.smallthings.airbridge
 import android.Manifest
 import android.app.Activity
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -165,9 +163,7 @@ class BridgeService : Service() {
         BridgeRuntime.systemMediaChanged = systemMediaPublication::publish
         diagnostics.serviceStarted()
         notifications = requireNotNull(getSystemService(NotificationManager::class.java))
-        notifications.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "${getString(R.string.app_name)} sessions", NotificationManager.IMPORTANCE_LOW),
-        )
+        createSessionChannel(notifications)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -2761,24 +2757,7 @@ class BridgeService : Service() {
 
     private fun notification(detail: String): MediaNotification<Notification> {
         lastNotificationDetail = detail
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val (builder, complete) = systemMediaPublication.notificationBuilder(
-            base = {
-                Notification.Builder(this, CHANNEL_ID)
-                    .setContentTitle(getString(R.string.app_name))
-                    .setContentText(detail)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentIntent(open)
-                    .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-            },
-            decorate = { systemMedia.decorate(it, open) },
-        )
-        return MediaNotification(builder.build(), complete)
+        return sessionNotification(detail, systemMediaPublication) { builder, open -> systemMedia.decorate(builder, open) }
     }
 
     companion object {

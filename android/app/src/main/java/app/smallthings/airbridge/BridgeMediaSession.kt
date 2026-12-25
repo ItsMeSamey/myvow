@@ -4,11 +4,9 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
-import android.net.Uri
 import android.os.SystemClock
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -286,21 +284,7 @@ internal class BridgeMediaSession(
         val value = player ?: return
         val media = session ?: return
         media.setSessionActivity(open)
-        builder.setContentTitle(value.title ?: value.label).setContentText(subtitle(value)).setLargeIcon(value.artwork)
-        val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
-        val buttons = listOf(
-            Triple(RemoteMediaCommand.PREVIOUS, android.R.drawable.ic_media_previous, "Previous"),
-            if (value.playing) Triple(RemoteMediaCommand.PAUSE, android.R.drawable.ic_media_pause, "Pause")
-            else Triple(RemoteMediaCommand.PLAY, android.R.drawable.ic_media_play, "Play"),
-            Triple(RemoteMediaCommand.NEXT, android.R.drawable.ic_media_next, "Next"),
-        ).filter { value.showsControl(it.first) }
-        buttons.forEach { (command, icon, name) ->
-            val intent = Intent(context, BridgeService::class.java).setAction(ACTION_CONTROL)
-                .setData(Uri.Builder().scheme("vow-control").authority(actionScope).appendPath(command.name).build())
-            val pending = PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(Notification.Action.Builder(Icon.createWithResource(context, icon), name, pending).build())
-        }
-        builder.setStyle(style.setShowActionsInCompactView(*buttons.indices.toList().toIntArray()))
+        renderMediaControls(context, builder, value, subtitle(value), media, actionScope)
     }
 
     fun handle(intent: Intent) {

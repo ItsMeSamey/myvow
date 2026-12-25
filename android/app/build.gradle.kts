@@ -47,7 +47,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    val vowHost = project(":native-ui").projectDir.resolve("applications/vow/host/src")
+    sourceSets.named("test") { kotlin.directories += vowHost.resolve("test/java").absolutePath }
     sourceSets.named("main") {
+        kotlin.directories += vowHost.resolve("main/java").absolutePath
+        res.directories += vowHost.resolve("main/res").absolutePath
         jniLibs.srcDir(nativeOutput.get().asFile)
         assets.srcDir(rustWorkspace.dir("crates/airbridge-core/vendor/notices"))
     }

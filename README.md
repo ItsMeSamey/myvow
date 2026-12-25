@@ -21,7 +21,7 @@ Open **Settings** with Ctrl+, on Linux. The audio service can start in the backg
 
 On Android, **Permissions & startup → Start discovery at boot** is off by default. When enabled, discovery starts after the first unlock. Open the app to resume audio or approve capture.
 
-Both launchers use `qt/myvow.svg`. After preparing the Android dependencies, run `python tools/render-launcher.py` with `rsvg-convert` installed after editing the icon.
+The desktop launcher uses `qt/myvow.svg`. Android UI and launcher resources live in `SmallThingz/kotlin-ui` under `applications/vow`.
 
 ## Connect two devices
 
