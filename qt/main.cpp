@@ -146,6 +146,33 @@ public:
     }
   }
 };
+class AppMark : public QLabel {
+  void updateIcon() {
+    QFile file(":/myvow.svg");
+    if (!file.open(QIODevice::ReadOnly)) return;
+    auto svg = file.readAll();
+    const auto palette = qApp->palette();
+    const auto accent = palette.color(QPalette::Active, QPalette::Accent);
+    if (accent.isValid() && accent.alpha() == 255 && accent.lightness() > 70)
+      svg.replace("white", accent.name().toLatin1());
+    QPixmap image;
+    if (!image.loadFromData(svg, "SVG")) return;
+    const QIcon icon(image);
+    qApp->setWindowIcon(icon);
+    setPixmap(icon.pixmap(QSize(30, 30), devicePixelRatioF()));
+  }
+
+  bool event(QEvent *event) override {
+    if (event->type() == QEvent::PaletteChange ||
+        event->type() == QEvent::DevicePixelRatioChange)
+      updateIcon();
+    return QLabel::event(event);
+  }
+
+public:
+  AppMark() { updateIcon(); }
+};
+
 class Window : public QWidget {
   LinkHistory *history = new LinkHistory;
   QLabel *loss = label(), *late = label(), *gaps = label();
@@ -453,7 +480,6 @@ class Window : public QWidget {
 public:
   Window() {
     setWindowTitle("myvow");
-    setWindowIcon(QIcon(":/myvow.png"));
     setMinimumSize(710, 490);
     resize(options->initialSize().boundedTo(
         screen()->availableGeometry().size() * 0.94));
@@ -491,8 +517,8 @@ public:
     auto head = new QHBoxLayout;
     head->setContentsMargins(14, 0, 10, 10);
     rail->addLayout(head);
-    auto mark = new QLabel;
-    mark->setPixmap(windowIcon().pixmap(30));
+    auto mark = new AppMark;
+
     head->addWidget(mark);
     head->addWidget(label("Devices", 12), 1);
     auto refresh = button("view-refresh", "Refresh devices and audio", true);
@@ -697,7 +723,6 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   VowThemeWatcher theme;
   app.setApplicationVersion("0.1.0");
-  app.setWindowIcon(QIcon(":/myvow.png"));
   app.setDesktopFileName("myvow");
   QProcess::startDetached("systemctl", {"--user", "start", "myvow.service"});
   Window window;
