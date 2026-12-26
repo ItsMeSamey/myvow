@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::UdpSocket,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -720,6 +720,60 @@ fn write_audio_setting(path: &Path, value: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
+// Re-selecting the already applied output may still be a legitimate request
+// to reapply its route. Avoid the durable settings replacement only when the
+// actual private file remains exactly the value we would write.
+fn output_setting_matches(path: &Path, choice: &Option<String>) -> bool {
+    let Ok(bytes) = serde_json::to_vec(choice) else {
+        return false;
+    };
+    if bytes.len() as u64 > MAX_AUDIO_PREFERENCES_BYTES {
+        return false;
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(before) = file.metadata() else {
+        return false;
+    };
+    // geteuid takes no arguments and returns this process's effective uid.
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.mode() & 0o7777 != 0o600
+        || before.uid() != unsafe { libc::geteuid() }
+        || before.len() != bytes.len() as u64
+    {
+        return false;
+    }
+    let mut scratch = [0u8; 4096];
+    for chunk in bytes.chunks(scratch.len()) {
+        if file.read_exact(&mut scratch[..chunk.len()]).is_err() || scratch[..chunk.len()] != *chunk {
+            return false;
+        }
+    }
+    if file.read(&mut scratch[..1]).ok() != Some(0) {
+        return false;
+    }
+    let Ok(after) = path.symlink_metadata() else {
+        return false;
+    };
+    after.is_file()
+        && after.dev() == before.dev()
+        && after.ino() == before.ino()
+        && after.uid() == before.uid()
+        && after.nlink() == before.nlink()
+        && after.mode() == before.mode()
+        && after.len() == before.len()
+        && after.mtime() == before.mtime()
+        && after.mtime_nsec() == before.mtime_nsec()
+        && after.ctime() == before.ctime()
+        && after.ctime_nsec() == before.ctime_nsec()
+}
+
 #[derive(Default)]
 struct PeerDirections {
     path: Option<PathBuf>,
@@ -1349,7 +1403,13 @@ impl Engine {
                     return Err(stale_action("That output device is no longer available."));
                 }
                 if let Some(directory) = &self.pairing_directory {
-                    write_audio_setting(&directory.join("output-device.json"), &name)?;
+                    let path = directory.join("output-device.json");
+                    if self.state.output_unreadable
+                        || self.state.output != name
+                        || !output_setting_matches(&path, &name)
+                    {
+                        write_audio_setting(&path, &name)?;
+                    }
                 }
                 self.state.output = name;
                 self.state.output_unreadable = false;

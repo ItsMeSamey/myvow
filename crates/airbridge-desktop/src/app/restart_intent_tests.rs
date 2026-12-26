@@ -41,6 +41,94 @@ fn restore_storage(directory: &Path) {
     fs::rename(directory.with_file_name("original-pairing"), directory).unwrap();
 }
 
+#[test]
+fn repeated_output_choice_skips_only_an_exact_private_receipt() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let directory = TestDirectory::new();
+    let path = directory.0.join("output-device.json");
+    let default = Device {
+        name: "fixture-default".into(), label: "Fixture default".into(),
+        kind: DeviceKind::Output, is_default: true,
+    };
+    let wired = Device {
+        name: "fixture-wired".into(), is_default: false, ..default.clone()
+    };
+    let mut e = Engine::with_audio_preferences(directory.0.clone());
+    e.select_direction(Direction::Receive);
+    e.state.devices = Devices { outputs: vec![default.clone(), wired.clone()], ..Devices::default() };
+    assert!(e.live.is_none()); // no real audio route, daemon or device
+    let stamp = || {
+        let meta = path.metadata().unwrap();
+        (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+    };
+    let auto = || DaemonCommand::SetOutput(None);
+    let explicit = || DaemonCommand::SetOutput(Some(wired.name.clone()));
+
+    // First intentional Auto choice still establishes the setting on disk.
+    assert!(!path.exists());
+    e.apply(auto()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"null");
+    let auto_stamp = stamp();
+    e.apply(auto()).unwrap();
+    assert_eq!(stamp(), auto_stamp);
+    assert_eq!(e.route().0.playback.unwrap().name, default.name);
+
+    e.apply(explicit()).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let explicit_stamp = stamp();
+    for _ in 0..5 {
+        e.apply(explicit()).unwrap();
+        assert_eq!(stamp(), explicit_stamp);
+        assert_eq!(e.route().0.playback.unwrap().name, wired.name);
+    }
+    // A known in-memory selection never suppresses repair of missing,
+    // corrupt, wrongly permissioned, hard-linked or symbolic-link files.
+    fs::remove_file(&path).unwrap();
+    e.apply(explicit()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, vec![b'x'; bytes.len()]).unwrap();
+    e.apply(explicit()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    e.apply(explicit()).unwrap();
+    assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+    let linked = directory.0.join("linked-fixture");
+    fs::hard_link(&path, &linked).unwrap();
+    e.apply(explicit()).unwrap();
+    assert_eq!(path.metadata().unwrap().nlink(), 1);
+    assert_ne!(path.metadata().unwrap().ino(), linked.metadata().unwrap().ino());
+    assert_eq!(fs::read(&linked).unwrap(), bytes);
+    fs::remove_file(&path).unwrap();
+    symlink(&linked, &path).unwrap();
+    e.apply(explicit()).unwrap();
+    assert!(path.symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&linked).unwrap(), bytes);
+    let repaired_stamp = stamp();
+    e.apply(explicit()).unwrap();
+    assert_eq!(stamp(), repaired_stamp);
+
+    // The equality probe must not hang on a replaced FIFO or acknowledge a
+    // directory obstruction as a successful persistence operation.
+    fs::remove_file(&path).unwrap();
+    let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    e.apply(explicit()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(e.apply(explicit()).is_err());
+    assert_eq!(e.route().0.playback.unwrap().name, wired.name);
+    fs::remove_dir(&path).unwrap();
+    e.apply(explicit()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    e.apply(auto()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"null");
+    assert_eq!(e.route().0.playback.unwrap().name, default.name);
+}
+
 fn peer(key_digit: char) -> Peer {
     Peer {
         id: key_digit.to_string().repeat(64),
