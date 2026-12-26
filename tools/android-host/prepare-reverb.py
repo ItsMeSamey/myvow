@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DONOR = ROOT / ".dependencies/kotlin-ui"
 EFFECTIVE = DONOR.with_name("kotlin-ui-effective")
 SETTINGS = ROOT / "android/settings.gradle.kts"
-UPSTREAM = "https://github.com/SmallThingz/kotlin-ui.git"
+UPSTREAM = "https://github.com/SmallThingz/ui.git"
 
 
 def pinned_revision():
