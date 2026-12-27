@@ -52,10 +52,10 @@ int main(int argc, char **argv) {
   control.show();
   if (!matches(true)) return 4;
   qputenv("QT_QPA_PLATFORMTHEME","gtk3");
-  if (SystemPalette::needsKdeFallback()) return 5;
+  if (smallthingz::SystemPalette::needsKdeFallback()) return 5;
   qputenv("QT_QPA_PLATFORMTHEME","xdgdesktopportal");
   qputenv("MYWM_QT_THEME_DEFAULT","xdgdesktopportal");
-  if (!SystemPalette::needsKdeFallback()) return 6;
+  if (!smallthingz::SystemPalette::needsKdeFallback()) return 6;
   qunsetenv("QT_QPA_PLATFORMTHEME");
   qunsetenv("MYWM_QT_THEME_DEFAULT");
   // Atomic replacement exercises the watcher re-arm path. No production

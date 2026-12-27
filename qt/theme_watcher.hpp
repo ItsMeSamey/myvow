@@ -1,5 +1,5 @@
 #pragma once
-#include "system_palette.hpp"
+#include <smallthingz/system_palette.hpp>
 #include <QFileSystemWatcher>
 #include <QIcon>
 #include <QLabel>
@@ -84,8 +84,8 @@ class VowThemeWatcher final : public QObject {
   void refresh() {
     if (refreshing) return;
     QScopedValueRollback<bool> guard(refreshing, true);
-    if (SystemPalette::needsKdeFallback()) armFile();
-    const bool fallback = SystemPalette::apply();
+    if (smallthingz::SystemPalette::needsKdeFallback()) armFile();
+    const bool fallback = smallthingz::SystemPalette::apply();
     const auto palette = qApp->palette();
     if (fallback) {
       if (!nativeTip) nativeTip = QToolTip::palette();
@@ -119,7 +119,7 @@ public:
     deferred.setSingleShot(true);
     deferred.setInterval(100);
     connect(&deferred, &QTimer::timeout, this, [this] { refresh(); });
-    if (SystemPalette::needsKdeFallback()) {
+    if (smallthingz::SystemPalette::needsKdeFallback()) {
       armFile();
       connect(&files, &QFileSystemWatcher::fileChanged, this,
               [this](const QString &) { schedule(); });

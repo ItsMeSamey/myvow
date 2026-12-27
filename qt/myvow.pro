@@ -1,5 +1,8 @@
 QT += widgets network
 CONFIG += c++17
 TARGET = myvow
+isEmpty(VOW_UI_ROOT): error(Use tools/stage_desktop_ui.py and pass VOW_UI_ROOT)
+!exists($$VOW_UI_ROOT/qt/include/smallthingz/system_palette.hpp): error(Missing pinned shared UI header)
+INCLUDEPATH += $$quote($$VOW_UI_ROOT/qt/include)
 SOURCES = main.cpp
 RESOURCES = icons.qrc

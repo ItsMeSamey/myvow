@@ -15,6 +15,23 @@ systemctl --user enable --now myvow.service
 
 Open **myvow** in your application launcher. The package installs the executable in /usr/bin, two systemd user units, and a launcher with a scalable icon. If upgrading from the old manual installation, disable and stop vow.service before starting myvow.service. Both use the same socket and pairing store.
 
+For standalone Qt builds and palette fixtures, supply the exact public UI archive
+and raw staging helper named by `ui.lock` and `ui.stage.lock`:
+
+```sh
+shared_ui=$(python3 -I -B scripts/stage_ui_bootstrap.py \
+  --archive /path/to/smallthingz-ui-COMMIT.tar.gz \
+  --helper /path/to/smallthingz-stage-HELPER_SHA.py \
+  --cache "$PWD/build/ui-cache" --policy archive-manifest-v1 \
+  --namespace myvow-ui-palette-v1)
+qmake6 qt/myvow.pro "VOW_UI_ROOT=$shared_ui"
+```
+
+Standalone C++ palette fixtures use `-I"$shared_ui/qt/include"`. Arch builds
+automatically acquire and verify both dependencies and the exact two-file
+selection. The shared staging bootstrap is Apache-2.0 (see
+`scripts/LICENSE-ui-Apache-2.0.txt`). The Android pin is independent.
+
 ## Startup
 
 Open **Settings** with Ctrl+, on Linux. The audio service can start in the background at login. Enable **Open the window at login** to start the Qt interface too. These switches manage the user units `myvow.service` and `myvow-window.service`. Changes apply at the next login and leave current playback alone.
