@@ -17,7 +17,7 @@ rootProject.name = "VOW"
 include(":app", ":native-ui")
 
 val nativeUiSource = file("../.dependencies/kotlin-ui-effective")
-val nativeUiRevision = "a5d5cff5ab25bdff58aba3e91b8abf7c02a9154d"
+val nativeUiRevision = "d4f4fe1d5c58d9785d0bc557e8400c09d2674629"
 val nativeUiSetup = "Run python3 tools/android-host/prepare-reverb.py from the repository root."
 check(nativeUiSource.resolve(".git").exists()) { nativeUiSetup }
 
