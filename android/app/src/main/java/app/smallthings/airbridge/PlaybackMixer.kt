@@ -13,7 +13,6 @@ import androidx.annotation.Keep
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicReference
 
 internal data class MixSource(val id: Long, val app: String, val title: String, val volume: Int, val muted: Boolean)
 
@@ -50,8 +49,7 @@ private fun discoverApps(context: Context): List<CaptureApp> {
 internal fun scaleSample(sample: Short, percent: Int): Int = sample.toInt() * percent / 100
 internal fun clampSample(sample: Int): Short = sample.coerceIn(-32768, 32767).toShort()
 
-private class Channel(val source: CaptureApp, val record: AudioRecord, initial: Int) {
-    @Volatile var gain = initial
+private class Channel(val source: CaptureApp, val record: AudioRecord, val gain: CaptureGain) {
     val buffer = ByteBuffer.allocateDirect(4096).order(ByteOrder.nativeOrder())
     fun stop() {
         try {
@@ -65,12 +63,12 @@ private class Channel(val source: CaptureApp, val record: AudioRecord, initial: 
 }
 
 private class CaptureGroup(val channels: List<Channel>) {
-    fun close() = channels.forEach { it.close() }
+    fun close() = closeCaptureResources(channels) { it.close() }
     fun stop() = channels.forEach { it.stop() }
     fun read(target: ByteBuffer, size: Int, mode: Int): Int {
         val base = channels[0]
         val bytes = base.record.read(target, size, mode)
-        val commonGain = base.gain
+        val commonGain = base.gain.percent
         if (bytes <= 0 || (channels.size == 1 && commonGain == 100)) return bytes
         if (bytes % 4 != 0 || bytes > 4096) return AudioRecord.ERROR_BAD_VALUE
         target.order(ByteOrder.nativeOrder())
@@ -86,7 +84,7 @@ private class CaptureGroup(val channels: List<Channel>) {
             var sum = scaleSample(target.getShort(at), commonGain)
             for (i in 1 until channels.size) {
                 val c = channels[i]
-                if (at + 2 <= c.buffer.limit()) sum += scaleSample(c.buffer.getShort(at), c.gain)
+                if (at + 2 <= c.buffer.limit()) sum += scaleSample(c.buffer.getShort(at), c.gain.percent)
             }
             target.putShort(at, clampSample(sum))
             at += 2
@@ -104,9 +102,8 @@ internal class PlaybackMix(
 ) {
     private val context = PlaybackMixer.context
     private val preferences = context.getSharedPreferences("stream-gain", Context.MODE_PRIVATE)
-    private val pending = AtomicReference<CaptureGroup?>()
-    private val retired = AtomicReference<CaptureGroup?>()
-    @Volatile private var current: CaptureGroup? = null
+    private val groups = CaptureGroupHandoff<CaptureGroup>()
+    private val topology = CaptureTopologyPending()
     @Volatile private var closed = false
     private var scanned = 0L
     private var apps = emptyList<CaptureApp>()
@@ -114,6 +111,10 @@ internal class PlaybackMix(
 
     private fun create(list: List<CaptureApp>): CaptureGroup {
         val channels = mutableListOf<Channel>()
+        // Only the worker prepares groups, and the pending slot remains
+        // occupied until the reader publishes its replacement. An admitted
+        // preparation therefore starts from the actual current group.
+        val prior = groups.current
         try {
             val other = CaptureApp(0, "other", if (list.isEmpty()) "Device playback" else "Other apps", "")
             for (app in listOf(other) + list) {
@@ -127,8 +128,16 @@ internal class PlaybackMix(
                 } else {
                     builder.addMatchingUid(app.uid)
                 }
+                val previous = prior?.channels?.firstOrNull {
+                    it.source.uid == app.uid && it.source.key == app.key
+                }?.gain
+                val gain = CaptureGain.retain(previous, app.uid, app.key) {
+                    preferences.getInt(app.key, 100)
+                }
+                // Resolve the gain before opening a recorder so a failing
+                // preference read cannot orphan a freshly opened channel.
                 val record = open(builder.build()) ?: throw IOException("Cannot open playback capture")
-                channels.add(Channel(app, record, preferences.getInt(app.key, 100).coerceIn(0, 150)))
+                channels.add(Channel(app, record, gain))
             }
             // Start the pacing recorder last, to let the other inputs fill first.
             for (c in channels.asReversed()) {
@@ -139,81 +148,96 @@ internal class PlaybackMix(
             }
             return CaptureGroup(channels)
         } catch (failure: Exception) {
-            channels.forEach { it.close() }
+            try { closeCaptureResources(channels) { it.close() } }
+            catch (closeFailure: RuntimeException) {
+                if (closeFailure !== failure) failure.addSuppressed(closeFailure)
+            }
             throw failure
         }
     }
 
     @Synchronized fun start() {
         apps = discoverApps(context)
-        current = try {
+        groups.installInitial(try {
             create(apps)
         } catch (failure: Exception) {
             if (apps.isEmpty()) throw failure
             nextRetry = SystemClock.elapsedRealtime() + 30_000
             create(emptyList())
-        }
+        })
         PlaybackMixer.active = this
     }
 
     @Synchronized fun sources(): List<MixSource> {
         if (closed) return emptyList()
-        retired.getAndSet(null)?.close()
-        val group = current ?: return emptyList()
+        groups.takeRetired()?.close()
+        val group = groups.current ?: return emptyList()
         val now = SystemClock.elapsedRealtime()
         if (now - scanned >= 2_000) {
             scanned = now
             apps = discoverApps(context)
+            topology.observed()
+        }
+        // A scan arriving while the reader owns a pending replacement keeps
+        // the latest desired topology eligible on the next worker visit.
+        // Do not rescan or reopen until the exact handoff has settled.
+        if (topology.takeIfReady(groups.canPrepare(), now, nextRetry)) {
             val previous = group.channels.drop(1).map { it.source.key to it.source.uid }
-            if (pending.get() == null && retired.get() == null && now >= nextRetry &&
-                previous != apps.map { it.key to it.uid }) {
+            if (previous != apps.map { it.key to it.uid }) {
                 try {
-                    pending.set(create(apps))
+                    groups.offer(create(apps))
                 } catch (_: Exception) {
                     // Keep the existing complete partition on recorder-limited ROMs.
                     nextRetry = now + 30_000
+                    topology.observed()
                 }
             }
         }
         return group.channels.mapNotNull { channel ->
             val app = channel.source
-            val fresh = if (app.uid == 0) app else apps.find { it.key == app.key } ?: return@mapNotNull null
-            MixSource(app.uid + 1L, fresh.app, fresh.title, channel.gain, channel.gain == 0)
+            val fresh = if (app.uid == 0) app else apps.find {
+                it.uid == app.uid && it.key == app.key
+            } ?: return@mapNotNull null
+            val gain = channel.gain.percent
+            MixSource(app.uid + 1L, fresh.app, fresh.title, gain, gain == 0)
         }
     }
 
     @Synchronized fun volume(id: Long, percent: Int): Boolean {
         if (closed || percent !in 0..150) return false
-        val c = current?.channels?.find { it.source.uid + 1L == id } ?: return false
-        c.gain = percent
-        pending.get()?.channels?.find { it.source.key == c.source.key }?.gain = percent
-        preferences.edit().putInt(c.source.key, percent).apply()
-        return true
+        val c = groups.current?.channels?.find { it.source.uid + 1L == id } ?: return false
+        // Same identity across current and pending shares this cell. Even
+        // if the reader has claimed the replacement, this edit applies to
+        // the actual successor. Skip only an already canonical saved value.
+        val persisted = try {
+            if (preferences.contains(c.source.key)) preferences.getInt(c.source.key, 100) else null
+        } catch (_: ClassCastException) { null }
+        return c.gain.update(percent, persisted) {
+            preferences.edit().putInt(c.source.key, it).apply()
+        }
     }
 
     fun read(target: ByteBuffer, size: Int, mode: Int): Int {
         if (closed) return AudioRecord.ERROR_DEAD_OBJECT
-        val replacement = pending.getAndSet(null)
-        if (replacement != null) {
-            val old = current
-            current = replacement
-            retired.set(old)
-        }
+        val replacement = groups.claimForReader()
+        if (replacement != null) groups.publishForReader(replacement)
         if (closed) return AudioRecord.ERROR_DEAD_OBJECT
-        return current?.read(target, size, mode) ?: AudioRecord.ERROR_DEAD_OBJECT
+        return groups.current?.read(target, size, mode) ?: AudioRecord.ERROR_DEAD_OBJECT
     }
     fun getRecordingState() = if (closed) AudioRecord.RECORDSTATE_STOPPED else AudioRecord.RECORDSTATE_RECORDING
 
     @Synchronized fun stop() {
         closed = true
         if (PlaybackMixer.active === this) PlaybackMixer.active = null
-        current?.stop()
-        pending.get()?.stop()
+        val active = groups.current
+        active?.stop()
+        val pending = groups.pendingForStop()
+        if (pending !== active) pending?.stop()
     }
     @Synchronized fun close() {
-        current?.close()
-        current = null
-        pending.getAndSet(null)?.close()
-        retired.getAndSet(null)?.close()
+        // CaptureInput calls this after joining the sole reader. A pending
+        // reference may alias current during publication; release each owned
+        // recorder group once, and continue cleanup if one release fails.
+        closeCaptureResources(groups.takeAllAfterReaderStopped()) { it.close() }
     }
 }
