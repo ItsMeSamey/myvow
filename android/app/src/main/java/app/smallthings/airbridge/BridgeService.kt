@@ -2599,16 +2599,15 @@ class BridgeService : Service() {
         }
         input = null
         if (retainProjection) return
-        try {
-            projection?.let {
-                projectionCallback?.let(it::unregisterCallback)
-                it.stop()
-            }
-        } catch (_: RuntimeException) {
-            // Android may already have revoked the projection.
-        }
+        val retired = projection
+        val callback = projectionCallback
+        // Detach before cleanup. A late onStop for this projection must not end a replacement.
         projection = null
         projectionCallback = null
+        if (retired != null) releaseCaptureProjection(
+            unregister = { callback?.let(retired::unregisterCallback) },
+            stop = retired::stop,
+        )
     }
 
     override fun onDestroy() {

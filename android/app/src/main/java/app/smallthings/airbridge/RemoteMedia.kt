@@ -245,28 +245,26 @@ internal class RemoteMediaLink(
 
     private class ArtworkJob(private val load: (ArtworkJob) -> Unit) : Runnable {
         val cancellation = CancellationSignal()
-        @Volatile var canceled = false
-            private set
+        private val retirement = ArtworkCancellation(artworkDeadlines, ARTWORK_TIMEOUT_MS) {
+            try {
+                cancellation.cancel()
+            } catch (_: RuntimeException) {
+                // A provider may have disconnected while cancellation was being sent.
+            }
+        }
+        val canceled: Boolean get() = retirement.canceled
 
         override fun run() {
-            if (canceled) return
-            // A separate deadline lane can signal a provider while its client call is blocked.
-            val timeout = artworkDeadlines.schedule({
-                try {
-                    cancellation.cancel()
-                } catch (_: RuntimeException) {
-                    // A provider may have disconnected while cancellation was being sent.
-                }
-            }, ARTWORK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (!retirement.start()) return
             try {
                 load(this)
             } finally {
-                timeout.cancel(false)
+                retirement.finish()
             }
         }
 
         fun cancel() {
-            canceled = true
+            retirement.cancel()
             artworkWorker.remove(this)
         }
     }
