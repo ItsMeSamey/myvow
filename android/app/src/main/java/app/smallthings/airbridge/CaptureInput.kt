@@ -85,7 +85,7 @@ internal class CaptureInput private constructor(
     companion object {
         fun open(source: AudioSource, projection: MediaProjection?, handle: Long, onError: (Boolean) -> Unit): CaptureInput {
             if (source == AudioSource.PLAYBACK) {
-                val mix = PlaybackMix(requireNotNull(projection)) { config ->
+                val mix = PlaybackMix(handle, requireNotNull(projection)) { config ->
                     openRecord(AudioFormat.CHANNEL_IN_STEREO, config)
                 }
                 return CaptureInput(null, mix, false, handle, onError)

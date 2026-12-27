@@ -19,10 +19,14 @@ internal data class MixSource(val id: Long, val app: String, val title: String, 
 internal object PlaybackMixer {
     lateinit var context: Context
         private set
-    @Volatile var active: PlaybackMix? = null
+    private val captures = CaptureOwnerSlot<PlaybackMix>()
     fun initialize(application: Context) { context = application }
-    fun streams(): List<MixSource> = active?.sources().orEmpty()
-    fun volume(id: Long, percent: Int) = active?.volume(id, percent) == true
+    fun activate(owner: CaptureOwner<PlaybackMix>) = captures.install(owner)
+    fun retire(owner: CaptureOwner<PlaybackMix>) = captures.retire(owner)
+    fun owner(handle: Long) = captures.owner(handle)
+    fun owns(owner: CaptureOwner<PlaybackMix>) = captures.owns(owner)
+    fun <R> invoke(owner: CaptureOwner<PlaybackMix>?, action: (PlaybackMix) -> R): R? =
+        captures.invoke(owner, action)
 }
 
 internal data class CaptureApp(val uid: Int, val key: String, val app: String, val title: String)
@@ -97,9 +101,11 @@ private class CaptureGroup(val channels: List<Channel>) {
 // between reads. A later worker visit releases the retired group.
 @Keep
 internal class PlaybackMix(
+    handle: Long,
     private val projection: MediaProjection,
     private val open: (AudioPlaybackCaptureConfiguration) -> AudioRecord?,
 ) {
+    private val owner = CaptureOwner(handle, this)
     private val context = PlaybackMixer.context
     private val preferences = context.getSharedPreferences("stream-gain", Context.MODE_PRIVATE)
     private val groups = CaptureGroupHandoff<CaptureGroup>()
@@ -165,11 +171,11 @@ internal class PlaybackMix(
             nextRetry = SystemClock.elapsedRealtime() + 30_000
             create(emptyList())
         })
-        PlaybackMixer.active = this
+        PlaybackMixer.activate(owner)
     }
 
-    @Synchronized fun sources(): List<MixSource> {
-        if (closed) return emptyList()
+    @Synchronized fun sources(stillCurrent: () -> Boolean): List<MixSource> {
+        if (closed || !PlaybackMixer.owns(owner) || !stillCurrent()) return emptyList()
         groups.takeRetired()?.close()
         val group = groups.current ?: return emptyList()
         val now = SystemClock.elapsedRealtime()
@@ -203,8 +209,8 @@ internal class PlaybackMix(
         }
     }
 
-    @Synchronized fun volume(id: Long, percent: Int): Boolean {
-        if (closed || percent !in 0..150) return false
+    @Synchronized fun volume(id: Long, percent: Int, stillCurrent: () -> Boolean): Boolean {
+        if (closed || !PlaybackMixer.owns(owner) || !stillCurrent() || percent !in 0..150) return false
         val c = groups.current?.channels?.find { it.source.uid + 1L == id } ?: return false
         // Same identity across current and pending shares this cell. Even
         // if the reader has claimed the replacement, this edit applies to
@@ -228,7 +234,7 @@ internal class PlaybackMix(
 
     @Synchronized fun stop() {
         closed = true
-        if (PlaybackMixer.active === this) PlaybackMixer.active = null
+        PlaybackMixer.retire(owner)
         val active = groups.current
         active?.stop()
         val pending = groups.pendingForStop()

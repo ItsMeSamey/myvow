@@ -72,7 +72,10 @@ internal class StreamMixer(
     private val worker = Handler(thread.looper)
     @Volatile private var closed = false
     @Volatile private var connected = false
+    private data class LocalCapture(val owner: CaptureOwner<PlaybackMix>?, val rows: List<PeerStream>)
     private var inventory = StreamInventory()
+    private var inventoryOwner: CaptureOwner<PlaybackMix>? = null
+    @Volatile private var displayedOwner: CaptureOwner<PlaybackMix>? = null
 
     fun connected(value: Boolean) {
         if (closed || connected == value) return
@@ -85,14 +88,26 @@ internal class StreamMixer(
 
     private fun current() = !closed && connected && active()
 
-    private fun local() = PlaybackMixer.streams().take(128).map {
-        PeerStream(it.id, it.app, it.title, it.volume, it.muted)
+    private fun local(owner: CaptureOwner<PlaybackMix>? = PlaybackMixer.owner(handle)): LocalCapture {
+        val rows = PlaybackMixer.invoke(owner) { capture ->
+            capture.sources(::current).take(128).map {
+                PeerStream(it.id, it.app, it.title, it.volume, it.muted)
+            }
+        } ?: return LocalCapture(null, emptyList())
+        return LocalCapture(owner, rows)
     }
 
-    private fun publish(next: StreamInventory) {
-        if (inventory == next) return
+    private fun publish(next: StreamInventory, owner: CaptureOwner<PlaybackMix>? = null) {
+        val changedInventory = inventory != next
+        if (!changedInventory && inventoryOwner === owner) return
         inventory = next
-        main.post { if (!closed && active()) changed(next) }
+        inventoryOwner = owner
+        main.post {
+            if (!closed && active()) {
+                displayedOwner = owner
+                if (changedInventory) changed(next)
+            }
+        }
     }
 
     private val refresh = object : Runnable {
@@ -100,12 +115,16 @@ internal class StreamMixer(
             if (!current()) return
             try {
                 val own = local()
-                val reply = MixerFrames.decode(NativeBridge.syncMixer(handle, MixerFrames.encode(own)))
+                val reply = MixerFrames.decode(NativeBridge.syncMixer(handle, MixerFrames.encode(own.rows)))
                 for ((id, value) in reply.changes) {
                     if (!current()) return
-                    if (own.any { it.id == id && it.volume != null }) PlaybackMixer.volume(id, value)
+                    if (own.rows.any { it.id == id && it.volume != null }) {
+                        PlaybackMixer.invoke(own.owner) { it.volume(id, value, ::current) }
+                    }
                 }
-                if (current()) publish(StreamInventory(reply.streams, if (reply.changes.isEmpty()) own else local()))
+                // Re-read the admitted capture only, never a new route installed during JNI.
+                val next = if (reply.changes.isEmpty()) own else local(own.owner)
+                if (current()) publish(StreamInventory(reply.streams, next.rows), next.owner)
             } catch (_: Exception) {
                 publish(StreamInventory())
             } catch (_: LinkageError) {
@@ -118,13 +137,15 @@ internal class StreamMixer(
 
     fun change(remote: Boolean, stream: PeerStream, percent: Int): Boolean {
         if (!current() || percent !in 0..150 || stream.volume == null) return false
+        // Bind the UI action to the capture identity represented when clicked.
+        val owner = if (remote) null else displayedOwner ?: return false
         return worker.post {
-            if (!current()) return@post
+            if (!current() || (!remote && inventoryOwner !== owner)) return@post
             val rows = if (remote) inventory.remote else inventory.local
             if (rows.none { it.id == stream.id && it.app == stream.app && it.volume != null }) return@post
             try {
                 if (remote) NativeBridge.setRemoteVolume(handle, stream.id, percent)
-                else PlaybackMixer.volume(stream.id, percent)
+                else PlaybackMixer.invoke(owner) { it.volume(stream.id, percent, ::current) }
             } catch (_: Exception) {
                 // Teardown raced a pending edit. The next snapshot is authoritative.
             } catch (_: LinkageError) {
