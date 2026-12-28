@@ -1,7 +1,7 @@
 pkgname=itsmesamey.myvow
 pkgver=0.1.0
 epoch=1
-pkgrel=7
+pkgrel=8
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
@@ -37,7 +37,7 @@ noextract=("$_ui_archive" "$_ui_helper")
 stage_desktop_ui() {
   python3 -I -B scripts/stage_ui_bootstrap.py \
     --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper" \
-    --cache "$srcdir/ui-cache" --policy archive-manifest-v1 --namespace myvow-ui-palette-v1
+    --cache "$srcdir/ui-cache" --policy archive-manifest-v1 --namespace myvow-native-theme-v1
 }
 build() {
   cd "$startdir"
@@ -69,6 +69,7 @@ package() {
   shared_ui=$(stage_desktop_ui) || return 1
   mkdir -p "$dest"
   install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$dest/native-ui-MyTed-MIT"
+  install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$dest/native-ui-MyVid-MIT"
   cp -r crates/airbridge-core/vendor/notices "$dest/core"
   cp -r crates/airbridge-desktop/notices "$dest/desktop"
 }

@@ -91,6 +91,7 @@ public:
     setWidgetResizable(true);
     setFrameShape(QFrame::NoFrame);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    setObjectName("vowPlayers");
     setStyleSheet(
         "QScrollArea, QScrollArea > QWidget > QWidget "
         "{background:transparent;} "

@@ -3,7 +3,7 @@
 #include "bridge.hpp"
 #include "mixer.hpp"
 #include "preferences.hpp"
-#include "theme_watcher.hpp"
+#include "theme_options.hpp"
 #include <QLocalSocket>
 #include <QtEndian>
 #include <QtWidgets>
@@ -369,6 +369,7 @@ class Window : public QWidget {
 
 public:
   Window() {
+    setObjectName("vowWindow");
     setWindowTitle("myvow");
     setMinimumSize(710, 490);
     resize(options->initialSize().boundedTo(
@@ -611,12 +612,11 @@ int main(int argc, char **argv) {
       return 75;
   }
   QApplication app(argc, argv);
-  VowThemeWatcher theme;
+  smallthingz::DesktopUi theme(app, vowThemeOptions());
   app.setApplicationVersion("0.1.0");
   app.setDesktopFileName("myvow");
   QProcess::startDetached("systemctl", {"--user", "start", "myvow.service"});
   Window window;
-  theme.watchWindow(&window);
   window.show();
   return app.exec();
 }

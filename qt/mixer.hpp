@@ -23,6 +23,7 @@ public:
     box->setContentsMargins(0, 0, 0, 0);
     slider.setRange(low, high);
     slider.setPageStep(5);
+    slider.setObjectName("vowLevelSlider");
     slider.setStyleSheet(
         "QSlider{min-height:24px} "
         "QSlider::groove:horizontal{height:4px;background:palette(mid)} "
@@ -144,6 +145,7 @@ public:
     setFrameShape(QFrame::NoFrame);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    setObjectName("vowStreamMixer");
     setStyleSheet(
         "QScrollArea,QScrollArea > QWidget > QWidget {background:transparent;} "
         "QScrollBar:vertical{width:6px;background:transparent} "
