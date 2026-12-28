@@ -72,4 +72,7 @@ package() {
   install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$dest/native-ui-MyVid-MIT"
   cp -r crates/airbridge-core/vendor/notices "$dest/core"
   cp -r crates/airbridge-desktop/notices "$dest/desktop"
+  # Bundled public notices must be readable regardless of checkout umask.
+  find "$dest/core" "$dest/desktop" -type d -exec chmod 755 {} +
+  find "$dest/core" "$dest/desktop" -type f -exec chmod 644 {} +
 }
