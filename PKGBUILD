@@ -77,7 +77,9 @@ package() {
   local shared_ui
   shared_ui=$(stage_desktop_ui) || return 1
   mkdir -p "$dest"
-  install -Dm644 LICENSE "$dest/LICENSE"
+  if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+      install -Dm644 LICENSE "$dest/LICENSE"
+  fi
   install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$dest/native-ui-MyTed-MIT"
   install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$dest/native-ui-MyVid-MIT"
   cp -r crates/airbridge-core/vendor/notices "$dest/core"
@@ -85,4 +87,10 @@ package() {
   # Bundled public notices must be readable regardless of checkout umask.
   find "$dest/core" "$dest/desktop" -type d -exec chmod 755 {} +
   find "$dest/core" "$dest/desktop" -type f -exec chmod 644 {} +
+  if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+      python3 packaging/local_notice_store.py \
+          --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+          --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+          --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+  fi
 }
