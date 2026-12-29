@@ -99,3 +99,11 @@ adb logcat -s VOWAudio:I
 `cargo test --locked --release -p airbridge-core -- --nocapture` checks the transport, including bidirectional stereo LC3. Its loopback timing measures enqueue to read on one machine and excludes audio hardware and Wi-Fi. On a system with multicast loopback, `cargo test --locked --release -p airbridge-core --test discovery -- --ignored` checks the nearby discovery and approval flow. For end-to-end latency, measure from a known sound at the sender to the corresponding sound at the receiver.
 
 Device verification requires an Android 10 or later phone and a Linux desktop on the same reachable Wi-Fi network. Test desktop output to phone playback and Android microphone to desktop playback using an audible test signal. Android device-playback testing requires microphone permission and the system playback-capture consent prompt. Use a source that allows capture, then confirm that an opted-out source stays silent. Measure send-to-play latency on each route with the devices' audio outputs and Wi-Fi in use.
+
+## License
+
+Original MyVow code and artwork are licensed under the [MIT License](LICENSE).
+Bundled third-party code retains its original licenses and attribution; see
+[codec notices](crates/airbridge-core/vendor/notices),
+[desktop notices](crates/airbridge-desktop/notices), and the Apache-2.0 license
+for the shared UI staging bootstrap in `scripts/LICENSE-ui-Apache-2.0.txt`.

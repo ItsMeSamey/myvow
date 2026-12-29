@@ -2,6 +2,8 @@
 name = "airbridge-core"
 version = "0.1.0"
 edition = "2021"
+# First-party code is MIT; the bundled LC3/LDAC sources retain their licenses.
+license = "MIT AND Apache-2.0"
 rust-version = "1.95"
 
 [features]

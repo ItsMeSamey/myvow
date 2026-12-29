@@ -5,6 +5,8 @@ pkgrel=10
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
+# Original MyVow is MIT; bundled codec and artwork notices also apply.
+license=('MIT AND Apache-2.0 AND BSD-3-Clause AND IJG')
 depends=(qt6-base qt6-svg libpulse libpipewire dbus systemd 'opus>=1.5')
 makedepends=(librsvg cargo cmake pkgconf python binutils)
 options=(!debug !lto)
@@ -75,6 +77,7 @@ package() {
   local shared_ui
   shared_ui=$(stage_desktop_ui) || return 1
   mkdir -p "$dest"
+  install -Dm644 LICENSE "$dest/LICENSE"
   install -Dm644 "$shared_ui/qt/include/smallthingz/LICENSE-myted" "$dest/native-ui-MyTed-MIT"
   install -Dm644 "$shared_ui/qt/licenses/MyVid-MIT.txt" "$dest/native-ui-MyVid-MIT"
   cp -r crates/airbridge-core/vendor/notices "$dest/core"
