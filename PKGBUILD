@@ -1,12 +1,12 @@
 pkgname=itsmesamey.myvow
 pkgver=0.1.0
 epoch=1
-pkgrel=9
+pkgrel=10
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
-depends=(qt6-base qt6-svg libpulse libpipewire dbus systemd)
-makedepends=(librsvg cargo cmake pkgconf python)
+depends=(qt6-base qt6-svg libpulse libpipewire dbus systemd 'opus>=1.5')
+makedepends=(librsvg cargo cmake pkgconf python binutils)
 options=(!debug !lto)
 # Read exact data lines, never execute the dependency lock.
 _ui_lock="${startdir:-$PWD}/ui.lock"
@@ -44,7 +44,14 @@ build() {
   local shared_ui
   shared_ui=$(stage_desktop_ui) || return 1
   unset CFLAGS CXXFLAGS RUSTFLAGS
-  cargo build --locked --release -p airbridge-desktop --bin myvow
+  # opus_packet_has_lbrr requires Opus 1.5 or newer; reject missing build ABI.
+  pkg-config --atleast-version=1.5 opus || return 1
+  cargo build --locked --release -p airbridge-desktop --bin myvow || return 1
+  # Do not silently accept bundled/incorrect linkage when building Arch.
+  local needed
+  needed=$(readelf -dW target/release/myvow) || return 1
+  grep -F '[libopus.so.0]' <<<"$needed" >/dev/null || return 1
+  grep -F '[libdbus-1.so.3]' <<<"$needed" >/dev/null || return 1
   mkdir -p "$srcdir/gui"
   cd "$srcdir/gui"
   qmake6 "$startdir/qt/myvow.pro" "VOW_UI_ROOT=$shared_ui"

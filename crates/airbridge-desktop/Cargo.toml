@@ -13,7 +13,6 @@ sender-stage-diagnostics = ["airbridge-core/sender-stage-diagnostics"]
 
 [dependencies]
 airbridge-core = { path = "../airbridge-core", features = ["serde", "audio-latency"] }
-dbus = { version = "0.9", features = ["vendored"] }
 dbus-crossroads = "0.5"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 libc = "0.2"
@@ -26,3 +25,9 @@ zeroize = "1"
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+dbus = "0.9"
+
+[target.'cfg(not(all(target_os = "linux", target_env = "gnu")))'.dependencies]
+dbus = { version = "0.9", features = ["vendored"] }

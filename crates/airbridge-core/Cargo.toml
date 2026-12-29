@@ -15,7 +15,6 @@ chacha20poly1305 = "0.10.1"
 getrandom = "0.3"
 hkdf = "0.12"
 if-addrs = "0.15"
-libopus_sys = { version = "0.4", features = ["bundled", "static"] }
 mdns-sd = "0.22"
 serde = { version = "1", optional = true, features = ["derive"] }
 sha2 = "0.10"
@@ -31,3 +30,11 @@ rustix = { version = "0.38", features = ["fs", "net", "process", "time"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
+
+# Linux GNU desktop packages guarantee the Opus ABI via their dependencies.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libopus_sys = { version = "0.4", features = ["dynamic"] }
+
+# Android and non-GNU/cross targets do not guarantee a public system Opus.
+[target.'cfg(not(all(target_os = "linux", target_env = "gnu")))'.dependencies]
+libopus_sys = { version = "0.4", features = ["bundled", "static"] }
