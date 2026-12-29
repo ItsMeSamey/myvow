@@ -3,7 +3,7 @@ Description=myvow audio bridge
 After=pipewire-pulse.service pulseaudio.service
 
 [Service]
-ExecStart=/usr/lib/myvow/airbridge-desktop --daemon
+ExecStart=/usr/bin/myvow --daemon
 Restart=on-failure
 RestartSec=2s
 RuntimeDirectory=vow

@@ -1,8 +1,9 @@
 mod app;
 mod audio;
-mod background_status;
 mod audio_preference_store;
+mod background_status;
 mod connection_intent_store;
+mod gui;
 mod ipc;
 mod media;
 mod media_art;
@@ -15,7 +16,9 @@ use std::{env, io, process::ExitCode};
 pub(crate) const APP_NAME: &str = "VOW";
 
 fn main() -> ExitCode {
-    let result = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+    let args = env::args_os().collect::<Vec<_>>();
+    let mode = args.get(1).map(|arg| arg.to_string_lossy());
+    let result = match &args[1..] {
         [arg] if arg == "--daemon" => ipc::run_daemon(),
         [arg] if arg == "--desktop-media-session" => media::desktop_bus::run(),
         [arg] if arg == "--smoke" => smoke::run(),
@@ -52,18 +55,47 @@ fn main() -> ExitCode {
             Ok(())
         }
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("{APP_NAME} service  --daemon  --devices  --smoke  --artwork-license  --dbus-license  --lc3-license  --opus-license");
+            println!("{APP_NAME}  [--login]  --daemon  --devices  --smoke  --artwork-license  --dbus-license  --lc3-license  --opus-license");
             Ok(())
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Unknown arguments. Use --help for usage.",
-        )),
+        [arg, ..]
+            if matches!(
+                arg.to_str(),
+                Some(
+                    "--daemon"
+                        | "--desktop-media-session"
+                        | "--smoke"
+                        | "--normalize-local-artwork"
+                        | "--devices"
+                        | "--artwork-license"
+                        | "--dbus-license"
+                        | "--lc3-license"
+                        | "--opus-license"
+                        | "--help"
+                        | "-h"
+                )
+            ) =>
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This mode takes no additional arguments. Use --help for usage.",
+            ))
+        }
+        // Preserve the original Qt default/--login and QApplication arguments.
+        _ => {
+            return match gui::run(&args) {
+                Ok(code) => ExitCode::from(code as u8),
+                Err(error) => {
+                    eprintln!("MyVow GUI: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("VOW: {error}");
+            eprintln!("MyVow {}: {error}", mode.as_deref().unwrap_or("GUI"));
             ExitCode::FAILURE
         }
     }

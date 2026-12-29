@@ -1,7 +1,7 @@
 pkgname=itsmesamey.myvow
 pkgver=0.1.0
 epoch=1
-pkgrel=8
+pkgrel=9
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
@@ -44,7 +44,7 @@ build() {
   local shared_ui
   shared_ui=$(stage_desktop_ui) || return 1
   unset CFLAGS CXXFLAGS RUSTFLAGS
-  cargo build --locked --release -p airbridge-desktop
+  cargo build --locked --release -p airbridge-desktop --bin myvow
   mkdir -p "$srcdir/gui"
   cd "$srcdir/gui"
   qmake6 "$startdir/qt/myvow.pro" "VOW_UI_ROOT=$shared_ui"
@@ -52,8 +52,8 @@ build() {
 }
 package() {
   cd "$startdir"
-  install -Dm755 "$srcdir/gui/myvow" "$pkgdir/usr/bin/myvow"
-  install -Dm755 target/release/airbridge-desktop "$pkgdir/usr/lib/myvow/airbridge-desktop"
+  install -Dm755 target/release/myvow "$pkgdir/usr/bin/myvow"
+  install -Dm644 "$srcdir/gui/libmyvow-ui.so" "$pkgdir/usr/lib/myvow/libmyvow-ui.so"
   install -Dm644 packaging/myvow.service "$pkgdir/usr/lib/systemd/user/myvow.service"
   install -Dm644 packaging/myvow-window.service "$pkgdir/usr/lib/systemd/user/myvow-window.service"
   install -Dm644 packaging/myvow.desktop "$pkgdir/usr/share/applications/myvow.desktop"

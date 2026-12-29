@@ -152,7 +152,7 @@ fn open() -> io::Result<(Child, UnixDatagram)> {
     let channel = unsafe { UnixDatagram::from_raw_fd(fds[0]) };
     let input = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     channel.set_nonblocking(true)?;
-    let child = Command::new(std::env::current_exe()?)
+    let child = Command::new("/proc/self/exe")
         .arg("--desktop-media-session").stdin(input).stdout(Stdio::null()).spawn()?;
     Ok((child, channel))
 }

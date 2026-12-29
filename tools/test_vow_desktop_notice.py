@@ -14,7 +14,7 @@ from PyQt5.QtCore import QCoreApplication, QObject, QVariant, pyqtSlot
 from PyQt5.QtDBus import QDBus, QDBusConnection, QDBusMessage
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("VOW_DESKTOP_BINARY", ROOT / "target/debug/airbridge-desktop")).resolve()
+BINARY = Path(os.environ.get("VOW_DESKTOP_BINARY", ROOT / "target/debug/myvow")).resolve()
 NAME = "org.freedesktop.Notifications"
 PATH = "/org/freedesktop/Notifications"
 
@@ -85,7 +85,7 @@ class DesktopNotice(unittest.TestCase):
         cls.app = QCoreApplication.instance() or QCoreApplication([])
 
     def setUp(self):
-        self.assertTrue(BINARY.is_file(), f"Set VOW_DESKTOP_BINARY to the built airbridge-desktop ELF: {BINARY}")
+        self.assertTrue(BINARY.is_file(), f"Set VOW_DESKTOP_BINARY to the built myvow ELF: {BINARY}")
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         bus_socket = Path(folder.name) / "bus"

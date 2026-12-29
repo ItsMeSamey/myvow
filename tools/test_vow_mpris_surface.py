@@ -12,7 +12,7 @@ from gi.repository import Gio, GLib
 ROOT = "org.mpris.MediaPlayer2"
 PLAYER = ROOT + ".Player"
 PATH = "/org/mpris/MediaPlayer2"
-BINARY = os.environ.get("VOW_DESKTOP_BINARY", Path(__file__).resolve().parents[1] / "target/debug/airbridge-desktop")
+BINARY = os.environ.get("VOW_DESKTOP_BINARY", Path(__file__).resolve().parents[1] / "target/debug/myvow")
 
 
 class Surface(unittest.TestCase):

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 
+[[bin]]
+name = "myvow"
+path = "src/main.rs"
+
 [features]
 sender-stage-diagnostics = ["airbridge-core/sender-stage-diagnostics"]
 

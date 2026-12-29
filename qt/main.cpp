@@ -7,6 +7,8 @@
 #include <QLocalSocket>
 #include <QtEndian>
 #include <QtWidgets>
+#include <cstdio>
+#include <exception>
 using O = QJsonObject;
 using J = QJsonValue;
 QLabel *label(QString text = "", int size = 0) {
@@ -601,7 +603,7 @@ public:
     bridge.poll();
   }
 };
-int main(int argc, char **argv) {
+static int runGui(int argc, char **argv) {
   // The user manager can start before the compositor imports its environment.
   if (argc > 1 && QByteArray(argv[1]) == "--login") {
     auto wayland = qEnvironmentVariable("WAYLAND_DISPLAY");
@@ -619,4 +621,15 @@ int main(int argc, char **argv) {
   Window window;
   window.show();
   return app.exec();
+}
+
+extern "C" Q_DECL_EXPORT int myvow_gui_main(int argc, char **argv) noexcept {
+  try {
+    return runGui(argc, argv);
+  } catch (const std::exception &error) {
+    std::fprintf(stderr, "MyVow GUI: %s\n", error.what());
+  } catch (...) {
+    std::fputs("MyVow GUI: unexpected C++ exception\n", stderr);
+  }
+  return 1;
 }

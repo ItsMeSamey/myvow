@@ -46,9 +46,14 @@ PipeWire integrations also use the PipeWire headers during compilation.
 
 ```sh
 cargo test --locked --release -p airbridge-desktop
-cargo run --locked --release -p airbridge-desktop -- --smoke
-cargo run --locked --release -p airbridge-desktop -- --devices
+cargo run --locked --release -p airbridge-desktop --bin myvow -- --smoke
+cargo run --locked --release -p airbridge-desktop --bin myvow -- --devices
 ```
+
+The installed `myvow` executable also dispatches the GUI (default and `--login`).
+The GUI module is a package-owned Qt shared library, loaded only for those GUI
+requests. Headless daemon, media session and bounded artwork helpers are
+re-executions of the same native binary and do not load Qt.
 
 The smoke test exercises stereo LC3 over loopback without using audio hardware.
 The device probe lists available PulseAudio inputs and outputs. For a local
