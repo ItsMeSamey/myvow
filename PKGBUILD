@@ -7,7 +7,7 @@ arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
 # Original MyVow is MIT; bundled codec and artwork notices also apply.
 license=('MIT AND Apache-2.0 AND BSD-3-Clause AND IJG')
-depends=(qt6-base qt6-svg libpulse libpipewire dbus systemd 'opus>=1.5')
+depends=(qt6-base qt6-svg libpulse libpipewire dbus systemd 'opus>=1.5' 'glibc>=2.36')
 makedepends=(librsvg cargo cmake pkgconf python binutils)
 options=(!debug !lto)
 # Read exact data lines, never execute the dependency lock.
@@ -48,12 +48,24 @@ build() {
   unset CFLAGS CXXFLAGS RUSTFLAGS
   # opus_packet_has_lbrr requires Opus 1.5 or newer; reject missing build ABI.
   pkg-config --atleast-version=1.5 opus || return 1
-  cargo build --locked --release -p airbridge-desktop --bin myvow || return 1
+  # Pack relative relocations only in the final executable; do not rebuild
+  # dependencies with new global flags or change the codec/optimization profile.
+  # glibc 2.36+ provides the required GLIBC_ABI_DT_RELR loader contract.
+  cargo rustc --locked --release -p airbridge-desktop --bin myvow -- \
+      -C link-arg=-Wl,-z,pack-relative-relocs || return 1
   # Do not silently accept bundled/incorrect linkage when building Arch.
   local needed
   needed=$(readelf -dW target/release/myvow) || return 1
   grep -F '[libopus.so.0]' <<<"$needed" >/dev/null || return 1
   grep -F '[libdbus-1.so.3]' <<<"$needed" >/dev/null || return 1
+  grep -F '(RELR)' <<<"$needed" >/dev/null || {
+      printf 'MyVow final executable is missing packed relative relocations.\n' >&2
+      return 1
+  }
+  readelf -VW target/release/myvow | grep -F 'GLIBC_ABI_DT_RELR' >/dev/null || {
+      printf 'MyVow final executable is missing the glibc RELR loader contract.\n' >&2
+      return 1
+  }
   mkdir -p "$srcdir/gui"
   cd "$srcdir/gui"
   qmake6 "$startdir/qt/myvow.pro" "VOW_UI_ROOT=$shared_ui"
