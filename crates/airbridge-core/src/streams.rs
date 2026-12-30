@@ -146,6 +146,15 @@ impl Session {
         state.remote.iter().map(|e| e.stream.clone()).collect()
     }
 
+    /// Visit the current fresh remote rows in publication order without cloning
+    /// their owned labels. The visitor must be bounded, nonblocking and must
+    /// not reenter this session (the mixer lock is held for the visit). No
+    /// borrowed row can escape this call; take an owned snapshot if needed.
+    pub fn visit_remote_streams(&self, visit: impl FnMut(&Stream)) {
+        let state = self.inner.mixer.0.lock().unwrap();
+        state.visit_remote_at(Instant::now(), visit);
+    }
+
     pub fn set_remote_stream_volume(&self, id: u32, percent: u16) -> bool {
         let mut state = self.inner.mixer.0.lock().unwrap();
         let now = Instant::now();
@@ -242,6 +251,14 @@ impl State {
             && self
                 .received
                 .is_some_and(|at| now.saturating_duration_since(at) < STALE)
+    }
+
+    fn visit_remote_at(&self, now: Instant, mut visit: impl FnMut(&Stream)) {
+        if self.fresh(now) {
+            for entry in self.remote.iter().take(LIMIT) {
+                visit(&entry.stream);
+            }
+        }
     }
 
     fn packet(&mut self, now: Instant) -> Option<(Kind, Vec<u8>)> {
@@ -831,6 +848,98 @@ pub(crate) mod tests {
         assert!(host.take_stream_volume().is_none());
         peer.shutdown();
         assert!(peer.remote_streams().is_empty());
+    }
+
+    #[test]
+    fn remote_visit_has_exact_freshness_order_and_never_republishes() {
+        let rows: Vec<_> = (0..LIMIT as u32).map(row).collect();
+        let now = Instant::now();
+        let epoch = [4; 16];
+        let original = inventory_pages(&rows, now);
+        let receiver = Mixer::default();
+        receiver.bind(Some(epoch));
+        assert!(receiver.advertise(epoch, now));
+        receiver.receive(epoch, Kind::StreamPage, &original[0], now);
+        {
+            let state = receiver.0.lock().unwrap();
+            state.visit_remote_at(now, |_| panic!("partial pages are not a fresh inventory"));
+            assert_eq!(state.received, None);
+        }
+        for page in &original[1..] {
+            receiver.receive(epoch, Kind::StreamPage, page, now);
+        }
+        {
+            let state = receiver.0.lock().unwrap();
+            let mut i = 0;
+            state.visit_remote_at(now + STALE - Duration::from_millis(1), |stream| {
+                assert_eq!(stream, &rows[i]);
+                i += 1;
+            });
+            assert_eq!(i, LIMIT);
+            state.visit_remote_at(now + STALE, |_| panic!("expired inventory was visited"));
+            assert_eq!(state.received, Some(now));
+        }
+        receiver.bind(Some([9; 16]));
+        let state = receiver.0.lock().unwrap();
+        state.visit_remote_at(now, |_| panic!("old epoch inventory was visited"));
+    }
+
+    #[test]
+    fn actual_session_remote_visit_avoids_owned_snapshot_allocations() {
+        let key = PairingKey::generate().unwrap();
+        let host = Session::start(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::Host,
+            key: key.clone(),
+        }).unwrap();
+        let peer = Session::start(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            mode: Mode::Join(host.local_addr()),
+            key,
+        }).unwrap();
+        let rows: Vec<_> = (0..LIMIT as u32).map(row).collect();
+        host.set_local_streams_ref(&rows);
+        wait(|| peer.remote_streams() == rows);
+
+        let rounds = 16;
+        let mut old_call_time = Duration::ZERO;
+        let (same, old_allocations) = count_allocations(|| {
+            for _ in 0..rounds {
+                let began = Instant::now();
+                let owned = peer.remote_streams();
+                old_call_time += began.elapsed();
+                if std::hint::black_box(&owned) != &rows { return false; }
+            }
+            true
+        });
+        assert!(same);
+        let mut new_call_time = Duration::ZERO;
+        let (same, new_allocations) = count_allocations(|| {
+            for _ in 0..rounds {
+                let mut n = 0;
+                let mut equal = true;
+                let began = Instant::now();
+                peer.visit_remote_streams(|stream| {
+                    equal &= rows.get(n) == Some(std::hint::black_box(stream));
+                    n += 1;
+                });
+                new_call_time += began.elapsed();
+                if !equal || n != LIMIT { return false; }
+            }
+            true
+        });
+        assert!(same);
+        assert!(old_allocations >= rounds * LIMIT * 2);
+        assert_eq!(new_allocations, 0);
+        println!("ACTUAL_MIXER_REMOTE_VISIT rounds={rounds} rows={LIMIT} owned_allocations={old_allocations} borrowed_allocations={new_allocations} owned_call_ns={} borrowed_call_ns={}",
+            old_call_time.as_nanos(), new_call_time.as_nanos());
+        assert!(peer.set_remote_stream_volume(127, 150));
+        wait(|| host.take_stream_volume() == Some((127, 150)));
+        host.set_local_streams(vec![]);
+        wait(|| peer.remote_streams().is_empty());
+        peer.visit_remote_streams(|_| panic!("empty current inventory visited"));
+        peer.shutdown();
+        peer.visit_remote_streams(|_| panic!("retired inventory visited"));
     }
 
     #[test]

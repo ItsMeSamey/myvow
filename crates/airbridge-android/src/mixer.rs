@@ -53,16 +53,14 @@ fn decode(mut input: &[u8]) -> io::Result<Vec<Stream>> {
     Ok(rows)
 }
 
-fn encode(streams: &[Stream], out: &mut Vec<u8>) {
-    for row in streams.iter().take(LIMIT) {
-        out.extend(row.id.to_be_bytes());
-        out.push(row.volume.map_or(255, |v| v.min(150) as u8));
-        out.push(u8::from(row.muted));
-        for s in [&row.app, &row.title] {
-            let text = &s[..s.floor_char_boundary(s.len().min(512))];
-            out.extend((text.len() as u16).to_be_bytes());
-            out.extend(text.as_bytes());
-        }
+fn encode_row(row: &Stream, out: &mut Vec<u8>) {
+    out.extend(row.id.to_be_bytes());
+    out.push(row.volume.map_or(255, |v| v.min(150) as u8));
+    out.push(u8::from(row.muted));
+    for s in [&row.app, &row.title] {
+        let text = &s[..s.floor_char_boundary(s.len().min(512))];
+        out.extend((text.len() as u16).to_be_bytes());
+        out.extend(text.as_bytes());
     }
 }
 
@@ -91,7 +89,10 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_syncMixer(
             out.extend(id.to_be_bytes());
             out.push(percent as u8);
         }
-        encode(&session.remote_streams(), &mut out);
+        // The same fresh rows, visited once: no owned list or label clones.
+        // The callback only appends bounded bytes; JNI allocation remains
+        // outside the mixer lock, after draining the original commands.
+        session.visit_remote_streams(|row| encode_row(row, &mut out));
         Ok(env.byte_array_from_slice(&out)?.into_raw())
     })
 }
@@ -117,6 +118,43 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeBridge_setRemoteVolu
 mod tests {
     use super::*;
 
+    // Exact previous encoder, retained only as byte-equivalence oracle.
+    fn previous_encode(streams: &[Stream], out: &mut Vec<u8>) {
+        for row in streams.iter().take(LIMIT) {
+            out.extend(row.id.to_be_bytes());
+            out.push(row.volume.map_or(255, |v| v.min(150) as u8));
+            out.push(u8::from(row.muted));
+            for s in [&row.app, &row.title] {
+                let text = &s[..s.floor_char_boundary(s.len().min(512))];
+                out.extend((text.len() as u16).to_be_bytes());
+                out.extend(text.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_row_encoder_keeps_exact_previous_wire_bytes() {
+        let rows: Vec<_> = (0..LIMIT as u32).map(|id| Stream {
+            id,
+            volume: (id != 0).then_some((id % 151) as u16),
+            muted: id % 2 == 0,
+            app: format!("{}🎧", "a".repeat(510)),
+            title: if id == 1 { String::new() } else { format!("Track {id}") },
+        }).collect();
+        // Include actual command prefix to ensure appending never mutates it.
+        let prefix = vec![1, 0, 0, 0, 7, 25];
+        let mut old = prefix.clone();
+        previous_encode(&rows, &mut old);
+        let mut new = prefix.clone();
+        for row in &rows { encode_row(row, &mut new); }
+        assert_eq!(new, old);
+        assert_eq!(&new[..prefix.len()], &prefix);
+        assert_eq!(decode(&new[prefix.len()..]).unwrap(), decode(&old[prefix.len()..]).unwrap());
+        let mut empty = prefix.clone();
+        for row in &rows[..0] { encode_row(row, &mut empty); }
+        assert_eq!(empty, prefix);
+    }
+
     #[test]
     fn mixer_frame_matches_java_and_rejects_partial_records() {
         let row = Stream {
@@ -127,7 +165,7 @@ mod tests {
             title: "x".into(),
         };
         let mut bytes = Vec::new();
-        encode(std::slice::from_ref(&row), &mut bytes);
+        encode_row(&row, &mut bytes);
         assert_eq!(
             bytes,
             [255, 255, 255, 255, 255, 1, 0, 4, 240, 159, 142, 167, 0, 1, 120]
