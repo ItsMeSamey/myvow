@@ -11,13 +11,15 @@ serde = ["dep:serde"]
 audio-latency = []
 sender-stage-diagnostics = ["audio-latency"]
 receive-burst-diagnostics = []
+# Discovery is synchronous. Opt in to upstream diagnostic logging only when needed.
+mdns-logging = ["mdns-sd/logging"]
 
 [dependencies]
 chacha20poly1305 = "0.10.1"
 getrandom = "0.3"
 hkdf = "0.12"
 if-addrs = "0.15"
-mdns-sd = "0.22"
+mdns-sd = { version = "0.22", default-features = false }
 serde = { version = "1", optional = true, features = ["derive"] }
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
