@@ -453,16 +453,14 @@ impl Discovery {
     }
 
     pub fn devices(&self) -> Vec<Device> {
-        let mut devices: Vec<_> = self
-            .shared
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|peer| peer.device.clone())
-            .collect();
-        devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        devices
+        snapshot_devices(&self.shared.peers, None).expect("unconditional snapshot")
+    }
+
+    /// Return a sorted snapshot only when the visible peer list differs from `previous`.
+    /// Compare and collect under the same lock, including ordering and exact device fields.
+    /// The ordinary empty/event-only polling path does not allocate a peer snapshot.
+    pub fn devices_if_changed(&self, previous: &[Device]) -> Option<Vec<Device>> {
+        snapshot_devices(&self.shared.peers, Some(previous))
     }
 
     /// Return remembered peers, including devices outside mDNS range.
@@ -603,6 +601,25 @@ impl Discovery {
     pub fn poll(&self) -> Vec<Event> {
         self.shared.events.lock().unwrap().drain(..).collect()
     }
+}
+
+fn device_order(a: &Device, b: &Device) -> std::cmp::Ordering {
+    a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id))
+}
+
+fn snapshot_devices(peers: &Mutex<HashMap<String, Peer>>, previous: Option<&[Device]>) -> Option<Vec<Device>> {
+    let peers = peers.lock().unwrap();
+    if previous.is_some_and(|previous| {
+        previous.len() == peers.len()
+            && previous.windows(2).all(|pair| device_order(&pair[0], &pair[1]).is_lt())
+            && previous.iter().all(|row| peers.get(&row.id).is_some_and(|peer| peer.device == *row))
+    }) {
+        return None;
+    }
+    let mut devices: Vec<_> = peers.values().map(|peer| peer.device.clone()).collect();
+    drop(peers);
+    devices.sort_by(device_order);
+    Some(devices)
 }
 
 impl Drop for Discovery {
@@ -961,6 +978,98 @@ fn decode_public(id: &str) -> Option<[u8; 32]> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn roster_peer(id: &str, name: &str, kind: DeviceKind) -> Peer {
+        Peer {
+            instance: format!("{id}._vow._udp.local."),
+            device: Device { id: id.to_owned(), name: name.to_owned(), kind },
+            public: [0; 32],
+            addresses: vec![(Ipv4Addr::LOCALHOST, 49760).into()],
+            supports_recovery: true,
+        }
+    }
+
+    #[test]
+    fn conditional_roster_matches_owned_snapshot_for_all_visible_changes() {
+        let peers = Mutex::new(HashMap::new());
+        let compare = |prior: &[Device]| {
+            let owned = snapshot_devices(&peers, None).unwrap();
+            let expected = (owned != prior).then_some(owned);
+            assert_eq!(snapshot_devices(&peers, Some(prior)), expected);
+        };
+        compare(&[]);
+        for (id, name, kind) in [
+            ("z", "same", DeviceKind::Android), ("a", "same", DeviceKind::Desktop),
+            ("c", "Écran", DeviceKind::Laptop), ("d", "🦀", DeviceKind::Pc),
+        ] {
+            peers.lock().unwrap().insert(id.to_owned(), roster_peer(id, name, kind));
+        }
+        let stable = snapshot_devices(&peers, None).unwrap();
+        assert_eq!(stable.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["a", "z", "c", "d"]);
+        compare(&[]);
+        compare(&stable);
+        let mut wrong = stable.clone();
+        wrong.swap(0, 1);
+        compare(&wrong);
+        wrong = stable.clone();
+        wrong[1] = wrong[0].clone();
+        compare(&wrong);
+        wrong = stable.clone();
+        wrong[0].kind = DeviceKind::Unknown;
+        compare(&wrong);
+        // Transport-only change must not publish a different visible list.
+        peers.lock().unwrap().get_mut("a").unwrap().addresses.push((Ipv4Addr::LOCALHOST, 49761).into());
+        compare(&stable);
+        peers.lock().unwrap().get_mut("a").unwrap().device.name = "renamed".into();
+        compare(&stable);
+        let changed = snapshot_devices(&peers, None).unwrap();
+        compare(&changed);
+        peers.lock().unwrap().get_mut("a").unwrap().device.kind = DeviceKind::Laptop;
+        compare(&changed);
+        let changed = snapshot_devices(&peers, None).unwrap();
+        peers.lock().unwrap().remove("d");
+        compare(&changed);
+        let changed = snapshot_devices(&peers, None).unwrap();
+        peers.lock().unwrap().clear();
+        compare(&changed);
+        compare(&[]);
+    }
+
+    #[test]
+    fn steady_roster_skips_allocations_at_one_and_maximum_peers() {
+        use crate::streams::tests::count_allocations;
+        for count in [1, MAX_DEVICES] {
+            let peers = Mutex::new((0..count).map(|n| {
+                // Actual discovery IDs are 64 hexadecimal bytes; valid names can be 64 bytes.
+                let id = format!("{n:064x}");
+                (id.clone(), roster_peer(&id, &"a".repeat(NAME_BYTES), DeviceKind::Desktop))
+            }).collect::<HashMap<_, _>>());
+            let prior = snapshot_devices(&peers, None).unwrap();
+            let (unchanged_owned, owned) = count_allocations(|| snapshot_devices(&peers, None).unwrap() == prior);
+            let (unchanged_borrowed, borrowed) = count_allocations(|| snapshot_devices(&peers, Some(&prior)).is_none());
+            assert!(unchanged_owned && unchanged_borrowed && owned >= 2 * count + 1);
+            assert_eq!(borrowed, 0);
+            println!("steady peer roster {count}: owned={owned} conditional={borrowed}");
+            // Timing is informational only; allocation parity is the deterministic assertion.
+            // Include the old caller's equality comparison, and use protocol-sized strings.
+            const ITERATIONS: usize = 1_000;
+            let run = |conditional| {
+                let start = Instant::now();
+                for _ in 0..ITERATIONS {
+                    let unchanged = if conditional {
+                        snapshot_devices(std::hint::black_box(&peers), Some(std::hint::black_box(&prior))).is_none()
+                    } else {
+                        snapshot_devices(std::hint::black_box(&peers), None).unwrap() == *std::hint::black_box(&prior)
+                    };
+                    assert!(std::hint::black_box(unchanged));
+                }
+                start.elapsed().as_nanos() / ITERATIONS as u128
+            };
+            let owned_ns = run(false);
+            let conditional_ns = run(true);
+            println!("steady peer roster {count}: owned_ns={owned_ns} conditional_ns={conditional_ns}");
+        }
+    }
 
     #[test]
     fn discovery_change_wakes_coalesce_and_preserve_changes_during_delivery() {

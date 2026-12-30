@@ -2534,9 +2534,9 @@ impl Engine {
         let Some(discovery) = &self.discovery else {
             return false;
         };
-        let peers = discovery.devices();
+        let peers = discovery.devices_if_changed(&self.state.peers);
         let events = discovery.poll();
-        let mut changed = self.update_nearby_peers(peers, now);
+        let mut changed = peers.is_some_and(|peers| self.update_nearby_peers(peers, now));
         for event in events {
             match event {
                 Event::Incoming(offer) => {

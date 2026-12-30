@@ -459,7 +459,7 @@ fn decode(mut data: &[u8]) -> Option<Vec<Entry>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Config, Mode, PairingKey};
 
@@ -514,7 +514,7 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: CountAlloc = CountAlloc;
 
-    fn count_allocations(f: impl FnOnce() -> bool) -> (bool, usize) {
+    pub(crate) fn count_allocations(f: impl FnOnce() -> bool) -> (bool, usize) {
         ALLOCATIONS.with(|n| {
             assert_eq!(n.replace(Some(0)), None);
             let result = f();
