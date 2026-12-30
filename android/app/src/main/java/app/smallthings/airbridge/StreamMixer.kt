@@ -61,6 +61,45 @@ internal object MixerFrames {
     }
 }
 
+/** Worker-owned reuse of one exact validated, command-free JNI reply.
+ * Rows and strings never change after publication; command frames are always
+ * decoded and delivered, even if their bytes happen to repeat. */
+internal class MixerReplyReuse(private val decoder: (ByteArray) -> MixerReply = MixerFrames::decode) {
+    private var epoch: Any? = null
+    // A retired capture resource must not be kept alive by a cache key.
+    private var owner: java.lang.ref.WeakReference<Any>? = null
+    private var cached: ByteArray? = null
+    private var reply: MixerReply? = null
+
+    fun clear() {
+        epoch = null
+        owner = null
+        cached = null
+        reply = null
+    }
+
+    fun decode(currentEpoch: Any, currentOwner: Any?, bytes: ByteArray): MixerReply {
+        val sameOwner = if (currentOwner == null) owner == null else owner?.get() === currentOwner
+        if (epoch !== currentEpoch || !sameOwner) {
+            clear()
+            epoch = currentEpoch
+            owner = currentOwner?.let { java.lang.ref.WeakReference(it) }
+        }
+        if (bytes.firstOrNull() == 0.toByte() && cached?.contentEquals(bytes) == true) {
+            return checkNotNull(reply)
+        }
+        // Never preserve a previous hit across a changed or malformed frame.
+        cached = null
+        reply = null
+        val decoded = decoder(bytes)
+        if (bytes.firstOrNull() != 0.toByte() || decoded.changes.isNotEmpty()) return decoded
+        val immutable = decoded.copy(streams = java.util.Collections.unmodifiableList(decoded.streams))
+        cached = bytes.copyOf()
+        reply = immutable
+        return immutable
+    }
+}
+
 /** Owned by one native handle. Platform mixer calls cannot block link health checks. */
 internal class StreamMixer(
     private val handle: Long,
@@ -72,6 +111,8 @@ internal class StreamMixer(
     private val worker = Handler(thread.looper)
     @Volatile private var closed = false
     @Volatile private var connected = false
+    @Volatile private var connectionIdentity = Any()
+    private val replyReuse = MixerReplyReuse()
     private data class LocalCapture(val owner: CaptureOwner<PlaybackMix>?, val rows: List<PeerStream>)
     private var inventory = StreamInventory()
     private var inventoryOwner: CaptureOwner<PlaybackMix>? = null
@@ -79,8 +120,10 @@ internal class StreamMixer(
 
     fun connected(value: Boolean) {
         if (closed || connected == value) return
+        connectionIdentity = Any()
         connected = value
         worker.post {
+            replyReuse.clear()
             worker.removeCallbacks(refresh)
             if (connected) refresh.run() else publish(StreamInventory())
         }
@@ -114,8 +157,17 @@ internal class StreamMixer(
         override fun run() {
             if (!current()) return
             try {
+                val identity = connectionIdentity
                 val own = local()
-                val reply = MixerFrames.decode(NativeBridge.syncMixer(handle, MixerFrames.encode(own.rows)))
+                val bytes = NativeBridge.syncMixer(handle, MixerFrames.encode(own.rows))
+                val reply = if (identity === connectionIdentity) {
+                    replyReuse.decode(identity, own.owner, bytes)
+                } else {
+                    // Existing command/owner behavior is unchanged; only reuse
+                    // is retired if transport changed during this invocation.
+                    replyReuse.clear()
+                    MixerFrames.decode(bytes)
+                }
                 for ((id, value) in reply.changes) {
                     if (!current()) return
                     if (own.rows.any { it.id == id && it.volume != null }) {
@@ -126,8 +178,10 @@ internal class StreamMixer(
                 val next = if (reply.changes.isEmpty()) own else local(own.owner)
                 if (current()) publish(StreamInventory(reply.streams, next.rows), next.owner)
             } catch (_: Exception) {
+                replyReuse.clear()
                 publish(StreamInventory())
             } catch (_: LinkageError) {
+                replyReuse.clear()
                 publish(StreamInventory())
                 return
             }
