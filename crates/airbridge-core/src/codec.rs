@@ -285,8 +285,27 @@ impl RateControl {
 mod primary_format;
 pub(crate) use primary_format::PrimaryFormat;
 
-/// Write unprotected audio. The encoder's overlapping tail is preserved even
-/// when the capture block itself consists entirely of zero samples.
+/// Borrow unprotected audio unless a reversible compact record is available.
+/// The encoder's overlapping tail is preserved even for zero capture samples.
+pub(crate) fn plain_payload<'a>(
+    format: PrimaryFormat,
+    signal: bool,
+    encoded: &'a [u8],
+    output: &'a mut [u8],
+) -> &'a [u8] {
+    if !signal {
+        if let Some(len) = format
+            .minimum_lc3_bytes()
+            .and_then(|minimum| silence::compact(encoded, minimum, output))
+        {
+            return &output[..len];
+        }
+    }
+    encoded
+}
+
+/// Previous copy-based unprotected writer, retained only for regression tests.
+#[cfg(test)]
 pub(crate) fn write_plain(
     format: PrimaryFormat,
     signal: bool,
