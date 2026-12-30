@@ -134,6 +134,7 @@ class BridgeService : Service() {
     @Volatile private var recoveryStatusRetry: RecoveryStatusRetry? = null
     private var statsUnavailableSince: Long? = null
     private val diagnosticAudioCadence = DiagnosticAudioCadence()
+    private var audioHealthWatchdog: Runnable? = null
     private var reportedDiagnosticFailure = false
     @Volatile private var diagnosticGaps = DiagnosticLatencyGaps(0L)
     private val diagnosticSession get() = diagnosticGaps.session
@@ -711,8 +712,10 @@ class BridgeService : Service() {
             val plan = checkNotNull(workerPlan)
             val routes = workerLatencyRoutes
             val handle = nativeHandle
+            val healthOwner = diagnosticGaps
             main.post {
                 if (!isCurrentSession(handle)) return@post
+                startAudioHealthWatchdog(handle, healthOwner)
                 BridgeRuntime.mixer = StreamMixer(handle, main, { isCurrentSession(handle) }) { streams ->
                     val state = BridgeRuntime.snapshot
                     if (state.streams != streams) publish(state.copy(streams = streams))
@@ -1921,6 +1924,40 @@ class BridgeService : Service() {
         return now - since >= PLAYBACK_OPEN_NOTICE_MS
     }
 
+    private fun stopAudioHealthWatchdog() {
+        audioHealthWatchdog?.let { main.removeCallbacks(it) }
+        audioHealthWatchdog = null
+    }
+
+    private fun startAudioHealthWatchdog(handle: Long, owner: DiagnosticLatencyGaps) {
+        if (diagnostics.automaticTiming || diagnosticGaps !== owner || !isCurrentSession(handle)) return
+        stopAudioHealthWatchdog()
+        owner.releaseHealth.arm(System.nanoTime())
+        val check = object : Runnable {
+            override fun run() {
+                if (audioHealthWatchdog !== this) return
+                if (diagnosticGaps !== owner || !isCurrentSession(handle)) {
+                    audioHealthWatchdog = null
+                    return
+                }
+                owner.releaseHealth.checkAndReport(System.nanoTime()) {
+                    diagnostics.event(DiagnosticEvent.STATS_POLL_STALLED, owner.session, polls = it)
+                }
+                main.postDelayed(this, ReleaseAudioJournal.WATCHDOG_MS)
+            }
+        }
+        audioHealthWatchdog = check
+        main.postDelayed(check, ReleaseAudioJournal.WATCHDOG_MS)
+    }
+
+    private fun completeAudioHealthPoll(owner: DiagnosticLatencyGaps, success: Boolean) {
+        if (diagnostics.automaticTiming || diagnosticGaps !== owner) return
+        owner.releaseHealth.completeAndReport(System.nanoTime(), success,
+            reportStall = { diagnostics.event(DiagnosticEvent.STATS_POLL_STALLED, owner.session, polls = it) },
+            reportResume = { diagnostics.event(DiagnosticEvent.STATS_POLL_RESUMED, owner.session, polls = it) },
+        )
+    }
+
     private fun pollStats() {
         val handle = nativeHandle
         if (!isCurrentSession(handle)) return
@@ -1931,15 +1968,18 @@ class BridgeService : Service() {
             val stats = try {
                 NativeBridge.stats(handle)
             } catch (_: Exception) {
+                completeAudioHealthPoll(gaps, false)
                 gaps.readFailed(System.nanoTime())
                 onStatsReadFailure(handle)
                 return
             } catch (error: LinkageError) {
+                completeAudioHealthPoll(gaps, false)
                 gaps.readFailed(System.nanoTime())
                 if (!hasConnected) throw error
                 onStatsReadFailure(handle)
                 return
             }
+            completeAudioHealthPoll(gaps, true)
             statsUnavailableSince = null
             val now = SystemClock.elapsedRealtime()
             val metricPollTime = MetricPollTime(now, System.nanoTime())
@@ -2111,8 +2151,38 @@ class BridgeService : Service() {
         gaps.observe(nowNs, connected, receiveEnabled, sendEnabled, routes.receive, routes.send, stats)
         val receive = stats.receiveLatency?.takeIf { it.isFresh(nowNs) }
         val send = stats.sendLatency?.takeIf { it.isFresh(nowNs) }
-        if (!diagnosticAudioCadence.shouldRecord(poll.elapsedMs, stats.audioDiagnostic != null, receive?.lowerNs, send?.lowerNs)) return
-        diagnostics.audio(gaps.session, stats.audioDiagnostic, DiagnosticAudioHealth(
+        val nativeEvent = stats.audioDiagnostic != null
+        val admitted = diagnosticAudioCadence.shouldRecord(poll.elapsedMs, nativeEvent, receive?.lowerNs, send?.lowerNs)
+        val release = !diagnostics.automaticTiming
+        val health = gaps.releaseHealth
+        val changed = if (release) {
+            var flags = 0
+            fun flag(bit: Int, enabled: Boolean) { if (enabled) flags = flags or bit }
+            flag(1, connected)
+            flag(2, receiveEnabled)
+            flag(4, sendEnabled)
+            flag(8, stats.playbackFailed)
+            flag(16, stats.microphoneFailed)
+            flag(32, receive != null)
+            flag(64, send != null)
+            flag(128, receive?.lowerNs?.let { it >= DiagnosticAudioCadence.HIGH_LATENCY_NS } == true)
+            flag(256, send?.lowerNs?.let { it >= DiagnosticAudioCadence.HIGH_LATENCY_NS } == true)
+            flag(512, stats.audioErrorPermille in 1..1_000)
+            flag(1024, stats.audioErrorPermille !in 0..1_000)
+            health.changed(flags, routes.receive, routes.send, stats.receiveScope, stats.sendScope)
+        } else false
+        if (!admitted && !changed) return
+        // Preserve existing gap cadence and durable acknowledgement even if healthy rows coalesce.
+        val checkpoint = gaps.checkpoint(poll.elapsedMs)
+        val manual = if (release && admitted) {
+            val binding = BridgeRuntime.receiveDiagnosticRoute?.takeIf {
+                it.peer === workerLink && it.output === routes.receive
+            }
+            val status = binding?.let { diagnostics.receiveDiagnosticStatus(it.peer.device.id) }
+            status == ReceiveDiagnosticStatus.COLLECTING || status == ReceiveDiagnosticStatus.COLLECTING_WITH_TIMING
+        } else false
+        if (release && !health.shouldPersist(poll.elapsedMs, admitted, changed, nativeEvent, manual, checkpoint != null)) return
+        val accepted = diagnostics.audio(gaps.session, stats.audioDiagnostic, DiagnosticAudioHealth(
             connected = connected,
             send = sendEnabled,
             receive = receiveEnabled,
@@ -2128,7 +2198,8 @@ class BridgeService : Service() {
             receiveLatency = stats.receiveLatency,
             sendLatency = stats.sendLatency,
             sampledAtNs = nowNs,
-        ), gaps.checkpoint(poll.elapsedMs))
+        ), checkpoint, if (release) health.summary() else null)
+        if (release) health.queued(poll.elapsedMs, accepted)
     }
 
     private val statsPoll = Runnable { pollStats() }
@@ -2400,6 +2471,7 @@ class BridgeService : Service() {
         reason: LinkEndReason = LinkEndReason.SERVICE_STOPPED,
     ) {
         if (!active) return
+        stopAudioHealthWatchdog()
         val closingGaps = diagnosticGaps
         val closingSession = closingGaps.session
         diagnostics.invalidateReceiveDiagnostic(closingSession)
@@ -2450,7 +2522,7 @@ class BridgeService : Service() {
             remoteMedia = RemoteMediaState.Empty, remoteMediaOwner = null, recoveringMedia = null))
         val teardownPosted = worker.post {
             // The preceding stats task has now accounted for any in-flight JNI poll.
-            diagnostics.event(closingEvent, closingSession, closingGaps.finish(), closingTime)
+            diagnostics.event(closingEvent, closingSession, closingGaps.finish(), closingTime, closingGaps.releaseHealth.finish())
             if (disconnect == DisconnectOrigin.LOCAL && nativeHandle != 0L) {
                 try {
                     NativeBridge.disconnect(nativeHandle)
@@ -2480,7 +2552,7 @@ class BridgeService : Service() {
                 }
             }
         }
-        if (!teardownPosted) diagnostics.event(closingEvent, closingSession, closingGaps.finish(), closingTime)
+        if (!teardownPosted) diagnostics.event(closingEvent, closingSession, closingGaps.finish(), closingTime, closingGaps.releaseHealth.finish())
     }
 
     private fun stopListening() {
@@ -2611,6 +2683,7 @@ class BridgeService : Service() {
     }
 
     override fun onDestroy() {
+        stopAudioHealthWatchdog()
         BridgeRuntime.openBootListener = null
         val preferenceRetirement = if (sessionWorker.isInitialized()) preferenceWork.beginRetirement() else null
         destroyed = true
@@ -2656,7 +2729,7 @@ class BridgeService : Service() {
         val teardownPosted = preferenceRetirement != null && worker.post {
             var enteredPreferenceDrain = false
             try {
-                diagnostics.serviceStopped(closingGaps.finish(), closingTime)
+                diagnostics.serviceStopped(closingGaps.finish(), closingTime, closingGaps.releaseHealth.finish())
                 closeResources()
                 preferenceWork.drainRetirement(preferenceRetirement) {
                     enteredPreferenceDrain = true
@@ -2677,7 +2750,7 @@ class BridgeService : Service() {
         if (!teardownPosted) {
             preferenceEdits.retirementWake()?.let { preferenceEdits.postFailed(it) }
             preferenceRetirement?.let(preferenceWork::abandonRetirement)
-            diagnostics.serviceStopped(closingGaps.finish(), closingTime)
+            diagnostics.serviceStopped(closingGaps.finish(), closingTime, closingGaps.releaseHealth.finish())
             if (preferenceRetirement != null) Log.w(TAG, "Pending audio preferences await a replacement service.")
         }
         super.onDestroy()

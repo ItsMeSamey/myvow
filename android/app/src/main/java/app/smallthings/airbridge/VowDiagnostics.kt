@@ -41,6 +41,8 @@ internal enum class DiagnosticEvent(val wire: String) {
     MEDIA_CARD_WITHOUT_COVER("media_card_without_cover"),
     MEDIA_CARD_POST_FAILED("media_card_post_failed"),
     STATS_UNAVAILABLE("stats_unavailable"),
+    STATS_POLL_STALLED("stats_poll_stalled"),
+    STATS_POLL_RESUMED("stats_poll_resumed"),
     CLIENT_ACTION_FAILED("client_action_failed"),
     LINK_FAILED("link_failed"),
     CAPTURE_FAILED("capture_failed"),
@@ -172,7 +174,7 @@ internal class DiagnosticAudioCadence {
     }
 
     companion object {
-        private const val HIGH_LATENCY_NS = 100_000_000L
+        const val HIGH_LATENCY_NS = 100_000_000L
         const val AUDIO_HEALTH_MS = 5_000L
     }
 }
@@ -343,7 +345,7 @@ internal class DiagnosticLog(
 }
 
 /** App-private numeric journal. The audio and UI paths only enqueue onto a bounded worker. */
-internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () -> File) {
+internal class VowDiagnostics(val automaticTiming: Boolean = false, directory: () -> File) {
     private val receiveCollection = ReceiveDiagnosticCollection()
 
     private val stopRequested = AtomicReference<ReceiveBurstRequest?>()
@@ -463,12 +465,15 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
         }
     }
 
-    fun serviceStopped(gaps: LatencyGapCheckpoint? = null, observed: DiagnosticTime? = null): Boolean {
+    fun serviceStopped(
+        gaps: LatencyGapCheckpoint? = null, observed: DiagnosticTime? = null, polls: AudioPollSummary? = null,
+    ): Boolean {
         listenerHealth.reset()
         return enqueue(observed) { stamp ->
-            val baseBytes = append(stamp, "event=service_stopped")
+            val baseBytes = append(stamp, "event=service_stopped" + (if (gaps == null) polls?.fields() ?: "" else ""))
             log.closedService()
-            appendGaps(stamp, gaps, baseBytes)
+            val gapBytes = appendGaps(stamp, gaps, baseBytes)
+            if (gaps != null && polls != null) appendPollSummary(stamp, gaps.session, polls, baseBytes + gapBytes)
         }
     }
 
@@ -490,10 +495,12 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
 
     fun event(
         event: DiagnosticEvent, session: Long = 0L, gaps: LatencyGapCheckpoint? = null, observed: DiagnosticTime? = null,
+        polls: AudioPollSummary? = null,
     ) = enqueue(observed) { stamp ->
         val sessionField = if (session > 0) " audio_session=$session" else ""
-        val baseBytes = append(stamp, "event=${event.wire}$sessionField")
-        appendGaps(stamp, gaps, baseBytes)
+        val baseBytes = append(stamp, "event=${event.wire}$sessionField" + (if (gaps == null) polls?.fields() ?: "" else ""))
+        val gapBytes = appendGaps(stamp, gaps, baseBytes)
+        if (gaps != null && polls != null) appendPollSummary(stamp, session, polls, baseBytes + gapBytes)
     }
 
     fun dropEvent(session: Long, fields: String) = enqueue { stamp ->
@@ -502,12 +509,13 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
 
     fun audio(
         session: Long, native: String?, health: DiagnosticAudioHealth, gaps: LatencyGapCheckpoint? = null,
-    ) {
+        polls: AudioPollSummary? = null,
+    ): Boolean {
         val bounded = native?.takeIf { it.length <= 4_096 }
-        enqueue { stamp ->
+        return enqueue { stamp ->
             val event = DiagnosticFields.nativeEvent(bounded)
             val baseBytes = append(stamp, "audio_session=$session " + (event ?: "event=audio_health") +
-                " native_event_present=${event != null}" + health.fields())
+                " native_event_present=${event != null}" + health.fields() + (if (gaps == null) polls?.fields() ?: "" else ""))
             appendGaps(stamp, gaps, baseBytes)
         }
     }
@@ -805,8 +813,9 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
         }
     }
 
-    private fun appendGaps(stamp: String, gaps: LatencyGapCheckpoint?, baseBytes: Int) {
-        if (gaps == null) return
+    private fun appendGaps(stamp: String, gaps: LatencyGapCheckpoint?, baseBytes: Int): Int {
+        if (gaps == null) return 0
+        var written = 0
         gaps.appendParts { parts ->
             val rows = parts.mapIndexed { index, payload ->
                 "$stamp event=latency_gap_summary audio_session=${gaps.session} gap_checkpoint=${gaps.sequence}" +
@@ -816,8 +825,19 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
             // newline and the already appended ordinary row in the job budget.
             require(rows.all { it.length + 1 <= MAX_JOURNAL_ROW_BYTES })
             require(baseBytes + rows.sumOf { it.length + 1 } <= MAX_AUDIO_JOURNAL_JOB_BYTES)
-            rows.forEach(log::append)
+            rows.forEach { written += log.append(it) }
         }
+        return written
+    }
+
+    // Never make a previously valid gap checkpoint exceed its fixed job budget.
+    // Routine/transition summaries are cumulative, so an omitted companion can
+    // be recovered by the next successful checkpoint. Terminal gap totals remain intact.
+    private fun appendPollSummary(stamp: String, session: Long, polls: AudioPollSummary, alreadyWritten: Int) {
+        val fields = "event=audio_poll_summary audio_session=$session" + polls.fields()
+        val row = "$stamp $fields complete=1"
+        val bytes = row.length + 2 // ASCII newline plus conservative possible torn-tail repair
+        if (alreadyWritten + bytes <= MAX_AUDIO_JOURNAL_JOB_BYTES) log.append(row)
     }
 
     private fun append(stamp: String, fields: String): Int {

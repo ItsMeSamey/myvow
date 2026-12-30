@@ -52,6 +52,7 @@ internal class LatencyGapCheckpoint(
 
 /** The stats worker observes polls. The service main thread may close the same session. */
 internal class DiagnosticLatencyGaps(val session: Long) {
+    val releaseHealth = ReleaseAudioJournal()
     private val receive = LatencyGapEpisodes()
     private val send = LatencyGapEpisodes()
     private val progress = GapWriteProgress()
