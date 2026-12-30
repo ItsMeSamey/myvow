@@ -2,6 +2,8 @@
 //! confirmed offer yields audio session configuration.
 
 mod handshake;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod readiness;
 #[cfg(unix)]
 mod pairing;
 mod transport;
@@ -48,7 +50,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{DaemonStatus, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{random_bytes, Config, Mode, PairingKey};
@@ -62,6 +64,7 @@ const OFFER_TIME: Duration = Duration::from_secs(60);
 const RECOVERY_ANSWER_TIME: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIME: Duration = Duration::from_secs(3);
 const RECOVERY_HANDSHAKE_TIME: Duration = Duration::from_millis(700);
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
 const LOOKUP_TICK: Duration = Duration::from_millis(15);
 const RETRY: Duration = Duration::from_millis(100);
 const KEEPALIVE: Duration = Duration::from_millis(300);
@@ -261,11 +264,42 @@ struct Shared {
 struct DiscoveryChanges {
     listener: OnceLock<Box<dyn Fn() + Send + Sync>>,
     dirty: AtomicBool,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    wake: Option<Arc<readiness::WakeFd>>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    stats: readiness::WorkerStats,
 }
 
 impl DiscoveryChanges {
+    fn new() -> io::Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            #[cfg(test)]
+            if TEST_START_FAILURE.with(|flag| flag.get() == 1) {
+                return Err(io::Error::other("injected discovery eventfd setup failure"));
+            }
+            return Ok(Self {
+                wake: Some(readiness::WakeFd::new()?),
+                ..Self::default()
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Ok(Self::default())
+    }
+
+    fn signal(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(wake) = &self.wake {
+            wake.signal()?;
+        }
+        Ok(())
+    }
+
     fn mark(&self) {
-        self.dirty.store(true, Ordering::Release);
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            // Producers may hold peer/pending/event locks. Only wake, never invoke a callback.
+            let _ = self.signal();
+        }
     }
 
     fn deliver(&self) {
@@ -275,6 +309,115 @@ impl DiscoveryChanges {
                 self.dirty.swap(false, Ordering::AcqRel);
                 listener();
             }
+        }
+    }
+}
+
+// Test-only startup fault injection and the actual previous worker for controlled A/B.
+// Neither is compiled into a normal Linux/Android product.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+thread_local! {
+    static TEST_START_FAILURE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_LEGACY_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn startup_cleanup_error(primary: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => io::Error::new(primary.kind(), format!("{primary}; mDNS startup cleanup unconfirmed: {error}")),
+    }
+}
+
+fn shutdown_acknowledged(result: Result<DaemonStatus, impl fmt::Display>) -> io::Result<()> {
+    match result {
+        Ok(DaemonStatus::Shutdown) => Ok(()),
+        Ok(status) => Err(io::Error::other(format!("unexpected shutdown status: {status:?}"))),
+        Err(error) => Err(io::Error::other(format!("waiting for shutdown acknowledgement: {error}"))),
+    }
+}
+
+fn stop_failed_startup(daemon: &ServiceDaemon, primary: io::Error) -> io::Error {
+    // The library provides bounded shutdown acknowledgement, not a thread join.
+    // Retain the primary startup error and explicitly report unresolved cleanup.
+    let cleanup = match daemon.shutdown() {
+        Ok(shutdown) => shutdown_acknowledged(shutdown.recv_timeout(Duration::from_millis(250))),
+        Err(error) => Err(io::Error::other(format!("requesting shutdown: {error}"))),
+    };
+    startup_cleanup_error(primary, cleanup)
+}
+
+fn spawn_discovery(
+    shared: Arc<Shared>,
+    receiver: Receiver<ServiceEvent>,
+    #[cfg(any(target_os = "linux", target_os = "android"))] daemon: ServiceDaemon,
+) -> io::Result<JoinHandle<()>> {
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    if TEST_START_FAILURE.with(|flag| flag.get() == 2) {
+        return Err(io::Error::other("injected discovery thread spawn failure"));
+    }
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    let legacy = TEST_LEGACY_WORKER.with(|flag| flag.get());
+    thread::Builder::new()
+        .name("vow-discovery".to_owned())
+        .spawn(move || {
+            #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+            let cpu_start = readiness::cpu_ns();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                #[cfg(test)]
+                if legacy {
+                    run_legacy(&shared, receiver);
+                    shared.changes.stats.cpu_ns.store(readiness::cpu_ns() - cpu_start, Ordering::Release);
+                    return;
+                }
+                if let Err(error) = readiness::run(&shared, &daemon, receiver) {
+                    if let Some(wake) = &shared.changes.wake {
+                        wake.record_failure(&error);
+                    }
+                    if shared.listening.swap(false, Ordering::AcqRel) {
+                        // No repeated failure or busy polling. Fail a pending request once,
+                        // and stop its route's existing cancellation checks.
+                        let pending = shared.pending.lock().unwrap().take();
+                        if let Some(pending) = pending {
+                            shared.event(Event::Failed {
+                                id: pending.id,
+                                device: pending.peer,
+                                message: error.to_string(),
+                            });
+                        }
+                        eprintln!("Discovery worker stopped: {error}");
+                        shared.changes.deliver();
+                    }
+                }
+                #[cfg(test)]
+                shared.changes.stats.cpu_ns.store(readiness::cpu_ns() - cpu_start, Ordering::Release);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            run_legacy(&shared, receiver);
+        })
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
+fn run_legacy(shared: &Arc<Shared>, mut receiver: Receiver<ServiceEvent>) {
+    let mut next_punch = Instant::now();
+    while shared.listening.load(Ordering::Acquire) {
+        #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+        shared.changes.stats.waits.fetch_add(1, Ordering::Relaxed);
+        if let Ok(event) = receiver.recv_timeout(LOOKUP_TICK) {
+            shared.handle_service(event);
+        } else if receiver.is_disconnected() && receiver.is_empty() {
+            let next_browse = shared.next_browse.lock().unwrap().take();
+            if let Some(next_browse) = next_browse {
+                receiver = next_browse;
+            } else {
+                thread::sleep(LOOKUP_TICK);
+            }
+        }
+        shared.receive_datagrams();
+        shared.changes.deliver();
+        if Instant::now() >= next_punch {
+            shared.punch_discovered();
+            next_punch = Instant::now() + PUNCH_INTERVAL;
         }
     }
 }
@@ -336,6 +479,8 @@ impl Discovery {
         };
         listener.set_nonblocking(true)?;
         let control_port = listener.local_addr()?.port();
+        // Set up the private readiness descriptor before creating any advertised service.
+        let changes = DiscoveryChanges::new()?;
         let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
         let setup = (|| {
             let instance = format!("vow-{}", &id[..20]);
@@ -364,8 +509,7 @@ impl Discovery {
         let receiver = match setup {
             Ok(receiver) => receiver,
             Err(error) => {
-                let _ = daemon.shutdown();
-                return Err(error);
+                return Err(stop_failed_startup(&daemon, error));
             }
         };
         let shared = Arc::new(Shared {
@@ -383,33 +527,15 @@ impl Discovery {
             next_browse: Mutex::new(None),
             pending: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
-            changes: DiscoveryChanges::default(),
+            changes,
         });
         let worker_shared = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name("vow-discovery".to_owned())
-            .spawn(move || {
-                let mut receiver = receiver;
-                let mut next_punch = Instant::now();
-                while worker_shared.listening.load(Ordering::Acquire) {
-                    if let Ok(event) = receiver.recv_timeout(LOOKUP_TICK) {
-                        worker_shared.handle_service(event);
-                    } else if receiver.is_disconnected() && receiver.is_empty() {
-                        let next_browse = worker_shared.next_browse.lock().unwrap().take();
-                        if let Some(next_browse) = next_browse {
-                            receiver = next_browse;
-                        } else {
-                            thread::sleep(LOOKUP_TICK);
-                        }
-                    }
-                    worker_shared.receive_datagrams();
-                    worker_shared.changes.deliver();
-                    if Instant::now() >= next_punch {
-                        worker_shared.punch_discovered();
-                        next_punch = Instant::now() + PUNCH_INTERVAL;
-                    }
-                }
-            });
+        let worker = spawn_discovery(
+            worker_shared,
+            receiver,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            daemon.clone(),
+        );
         match worker {
             Ok(worker) => Ok(Self {
                 shared,
@@ -417,10 +543,23 @@ impl Discovery {
                 worker: Some(worker),
             }),
             Err(error) => {
-                let _ = daemon.shutdown();
-                Err(error)
+                Err(stop_failed_startup(&daemon, error))
             }
         }
+    }
+
+    // Some private native fixtures deliberately remove their own DNS browse while
+    // keeping real UDP routing alive. This intent is not present in the product.
+    #[cfg(test)]
+    fn pause_browse_for_fixture(&self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.shared.changes.stats.paused_for_fixture.store(true, Ordering::Release);
+        if let Err(error) = self.daemon.stop_browse(SERVICE) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            self.shared.changes.stats.paused_for_fixture.store(false, Ordering::Release);
+            return Err(io::Error::other(error));
+        }
+        Ok(())
     }
 
     /// Wake a consumer when new events or a changed peer list can be read. Register once
@@ -429,6 +568,7 @@ impl Discovery {
         &self,
         listener: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<()> {
+        self.shared.check_listening()?;
         self.shared
             .changes
             .listener
@@ -438,16 +578,21 @@ impl Discovery {
                     io::ErrorKind::AlreadyExists,
                     "Discovery listener already set",
                 )
-            })
+            })?;
+        self.shared.changes.signal()
     }
 
     /// Schedule a fresh browse on the current discovery service.
     pub fn refresh(&self) -> io::Result<()> {
+        self.shared.check_listening()?;
         let mut next_browse = self.shared.next_browse.lock().unwrap();
         if next_browse.is_none() {
             // Browsing the same type replaces its subscription. The worker drains the old
             // receiver before switching so queued removal events still reach the peer list.
             *next_browse = Some(self.daemon.browse(SERVICE).map_err(io::Error::other)?);
+            // Old subscription may already have drained before this replacement was stored.
+            drop(next_browse);
+            self.shared.changes.signal()?;
         }
         Ok(())
     }
@@ -625,6 +770,8 @@ fn snapshot_devices(peers: &Mutex<HashMap<String, Peer>>, previous: Option<&[Dev
 impl Drop for Discovery {
     fn drop(&mut self) {
         self.shared.listening.store(false, Ordering::Release);
+        // Shutdown must not depend on the mDNS daemon accepting its shutdown command.
+        let _ = self.shared.changes.signal();
         self.shared.pending.lock().unwrap().take();
         let shutdown = self.daemon.shutdown();
         if let Some(worker) = self.worker.take() {
@@ -651,6 +798,17 @@ enum Outcome {
 }
 
 impl Shared {
+    fn check_listening(&self) -> io::Result<()> {
+        if self.listening.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(error) = self.changes.wake.as_ref().and_then(|wake| wake.failure()) {
+            return Err(io::Error::other(error.to_owned()));
+        }
+        Err(io::Error::new(io::ErrorKind::NotConnected, "Discovery worker is not listening"))
+    }
+
     fn control_target(&self, address: &SocketAddr, interfaces: &[if_addrs::Ifv4Addr]) -> bool {
         on_link(address, interfaces)
             && !self.control.local_addr().is_ok_and(|local| {
@@ -771,6 +929,10 @@ impl Shared {
 
     fn reserve_locked(&self, pending: &mut Option<Pending>, offer: Pending) -> io::Result<()> {
         if !self.listening.load(Ordering::Acquire) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(error) = self.changes.wake.as_ref().and_then(|wake| wake.failure()) {
+                return Err(io::Error::other(error.to_owned()));
+            }
             return Err(inactive_offer());
         }
         if let Some(current) = pending.as_ref() {
@@ -979,6 +1141,265 @@ fn decode_public(id: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn start_readiness_fixture(name: &str) -> Discovery {
+        Discovery::start(DiscoveryConfig {
+            name: name.to_owned(),
+            audio_port: 49760,
+            prefer_host: false,
+        }).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_actual_idle_worker_versus_previous_worker() {
+        fn sample(legacy: bool) -> (usize, u64) {
+            TEST_LEGACY_WORKER.with(|flag| flag.set(legacy));
+            let discovery = start_readiness_fixture(if legacy { "Idle previous" } else { "Idle readiness" });
+            TEST_LEGACY_WORKER.with(|flag| flag.set(false));
+            // A real daemon, no peers or network traffic other than the private loopback.
+            // Allow its initial service discovery events to settle in both cases.
+            thread::sleep(Duration::from_millis(250));
+            let before = discovery.shared.changes.stats.waits.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(750));
+            let waits = discovery.shared.changes.stats.waits.load(Ordering::Relaxed) - before;
+            let shared = Arc::clone(&discovery.shared);
+            drop(discovery);
+            (waits, shared.changes.stats.cpu_ns.load(Ordering::Acquire))
+        }
+        let (old_waits, old_cpu) = sample(true);
+        let (new_waits, new_cpu) = sample(false);
+        assert!(old_waits >= 20 && new_waits < old_waits, "old={old_waits}, new={new_waits}");
+        println!("actual discovery idle 750ms: previous waits={old_waits} readiness waits={new_waits}, total worker CPU ns previous={old_cpu} readiness={new_cpu}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_dirty_registration_callback_and_disconnected_stop() {
+        let mut discovery = start_readiness_fixture("Dirty readiness");
+        discovery.pause_browse_for_fixture().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while discovery.shared.changes.stats.search_stopped.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Early mark survives even if the old subscription has disconnected.
+        discovery.shared.changes.mark();
+        let weak = Arc::downgrade(&discovery.shared);
+        let (tx, rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        discovery.set_change_listener(move || {
+            assert_eq!(thread::current().name(), Some("vow-discovery"));
+            if observed.fetch_add(1, Ordering::Relaxed) == 0 {
+                weak.upgrade().unwrap().changes.mark();
+            }
+            tx.send(()).unwrap();
+        }).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        // Stop independently of daemon.shutdown or channel disconnection.
+        assert_eq!(discovery.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed), 0);
+        discovery.refresh().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while discovery.shared.changes.stats.replacements.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!discovery.shared.changes.stats.paused_for_fixture.load(Ordering::Acquire));
+        assert_eq!(discovery.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed), 0);
+        let start = Instant::now();
+        discovery.shared.listening.store(false, Ordering::Release);
+        discovery.shared.changes.signal().unwrap();
+        discovery.worker.take().unwrap().join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        println!("actual discovery worker stopped with daemon still owned: {:?}", start.elapsed());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_dispatches_real_udp_routes_and_burst() {
+        fn sample(legacy: bool) -> (u128, u128) {
+            TEST_LEGACY_WORKER.with(|flag| flag.set(legacy));
+            let discovery = start_readiness_fixture(if legacy { "UDP previous" } else { "UDP readiness" });
+            TEST_LEGACY_WORKER.with(|flag| flag.set(false));
+            discovery.pause_browse_for_fixture().unwrap();
+            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = sender.local_addr().unwrap();
+            let listener = SocketAddr::from((Ipv4Addr::LOCALHOST, discovery.shared.control.local_addr().unwrap().port()));
+            let id = [7; 16];
+            let (tx, rx) = mpsc::sync_channel(ROUTE_CAPACITY);
+            discovery.shared.routing.lock().unwrap().active.insert((id, address), tx);
+            thread::sleep(Duration::from_millis(50));
+            let mut samples = [0; 32];
+            for (index, elapsed) in samples.iter_mut().enumerate() {
+                let challenge = [index as u8; 16];
+                let packet = Packet::encode(Kind::Challenge, id, &challenge);
+                let start = Instant::now();
+                sender.send_to(&packet, listener).unwrap();
+                let received = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                *elapsed = start.elapsed().as_nanos();
+                assert_eq!(received.kind, Kind::Challenge);
+                assert_eq!(received.payload, challenge);
+            }
+            // Route 65 actual packets to separate normal-capacity exchange channels,
+            // requiring more than two MAX_CONTROL_BURST passes.
+            let mut receivers = Vec::new();
+            for i in 0..65u8 {
+                let id = [i; 16];
+                let (tx, rx) = mpsc::sync_channel(ROUTE_CAPACITY);
+                discovery.shared.routing.lock().unwrap().active.insert((id, address), tx);
+                receivers.push((id, rx));
+            }
+            for (id, _) in &receivers {
+                sender.send_to(&Packet::encode(Kind::Challenge, *id, id), listener).unwrap();
+            }
+            for (id, rx) in receivers {
+                let packet = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(packet.id, id);
+                assert_eq!(packet.payload, id);
+            }
+            samples.sort_unstable();
+            (samples[16], samples[31])
+        }
+        let (old_median, old_max) = sample(true);
+        let (new_median, new_max) = sample(false);
+        println!("actual UDP route 32 dispatches + 65 burst: previous median_ns={old_median} max_ns={old_max}, readiness median_ns={new_median} max_ns={new_max}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_partial_startup_failure_releases_control_port() {
+        for (stage, reason) in [
+            (1, "injected discovery eventfd setup failure"),
+            (2, "injected discovery thread spawn failure"),
+        ] {
+            let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            TEST_START_FAILURE.with(|flag| flag.set(stage));
+            let result = Discovery::start_with_kind_on(DiscoveryConfig {
+                name: "Partial startup".to_owned(),
+                audio_port: 49760,
+                prefer_host: false,
+            }, DeviceKind::Desktop, port);
+            TEST_START_FAILURE.with(|flag| flag.set(0));
+            let Err(error) = result else { panic!("startup unexpectedly succeeded") };
+            assert_eq!(error.to_string(), reason);
+            let bound = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
+            drop(bound);
+            let retry = Discovery::start_with_kind_on(DiscoveryConfig {
+                name: "New startup".to_owned(),
+                audio_port: 49760,
+                prefer_host: false,
+            }, DeviceKind::Desktop, port).unwrap();
+            assert_eq!(retry.shared.control.local_addr().unwrap().port(), port);
+        }
+    }
+
+    #[test]
+    fn startup_cleanup_retains_primary_error_and_reports_unconfirmed_ack() {
+        let primary = || io::Error::new(io::ErrorKind::PermissionDenied, "primary startup error");
+        let successful = shutdown_acknowledged(Ok::<_, &str>(DaemonStatus::Shutdown));
+        assert_eq!(startup_cleanup_error(primary(), successful).to_string(), "primary startup error");
+        let timeout = shutdown_acknowledged(Err::<DaemonStatus, _>("timed out"));
+        let combined = startup_cleanup_error(primary(), timeout);
+        assert_eq!(combined.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(combined.to_string(), "primary startup error; mDNS startup cleanup unconfirmed: waiting for shutdown acknowledgement: timed out");
+        let rejected = Err(io::Error::other(format!("requesting shutdown: {}", mdns_sd::Error::Again)));
+        assert_eq!(startup_cleanup_error(primary(), rejected).to_string(), "primary startup error; mDNS startup cleanup unconfirmed: requesting shutdown: try again");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_unexpected_daemon_death_is_not_silent() {
+        let discovery = start_readiness_fixture("Unexpected daemon termination");
+        let (tx, rx) = mpsc::channel();
+        discovery.set_change_listener(move || { tx.send(()).unwrap(); }).unwrap();
+        discovery.shared.reserve(Pending {
+            id: "daemon-fixture".into(),
+            peer: Device { id: "peer".into(), name: "Peer".into(), kind: DeviceKind::Unknown },
+            mode: OfferMode::Manual, outgoing: true, answer: None, committed: false,
+        }).unwrap();
+        // Shut down the real daemon without stopping the discovery worker or its browse.
+        assert_eq!(discovery.daemon.shutdown().unwrap().recv_timeout(Duration::from_secs(1)).unwrap(), DaemonStatus::Shutdown);
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            let events = discovery.poll();
+            if !events.is_empty() {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], Event::Failed { id, message, .. } if id == "daemon-fixture" && message.contains("daemon has shut down")));
+                break;
+            }
+        }
+        assert!(!discovery.shared.listening.load(Ordering::Acquire));
+        assert!(!discovery.shared.changes.stats.paused_for_fixture.load(Ordering::Acquire));
+        // Reproduces the exact V2 failure: shutdown itself emits SearchStopped.
+        let stopped = discovery.shared.changes.stats.search_stopped.load(Ordering::Relaxed);
+        let attempts = discovery.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed);
+        assert!(stopped >= 1 && attempts >= 1);
+        assert!(discovery.refresh().unwrap_err().to_string().contains("daemon has shut down"));
+        assert!(discovery.poll().is_empty());
+        println!("real daemon death: SearchStopped={stopped}, rebrowse attempts={attempts}, pending failed once");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_unowned_subscription_stop_rebrowses_once() {
+        let discovery = start_readiness_fixture("Unowned browse stop");
+        // Deliberately remove the actual subscription without recording a local
+        // pause. The daemon is alive, so the product should resume the browse.
+        discovery.daemon.stop_browse(SERVICE).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while discovery.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(discovery.shared.listening.load(Ordering::Acquire));
+        assert!(discovery.shared.changes.wake.as_ref().unwrap().failure().is_none());
+        // An ordinary refresh now queues a replacement under the same lock.
+        discovery.refresh().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while discovery.shared.changes.stats.replacements.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(discovery.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(discovery.shared.changes.stats.replacements.load(Ordering::Relaxed), 1);
+        assert!(discovery.shared.listening.load(Ordering::Acquire));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_readiness_worker_failure_reports_pending_and_refresh_error_once() {
+        let discovery = start_readiness_fixture("Fail readiness");
+        let (tx, rx) = mpsc::channel();
+        discovery.set_change_listener(move || { tx.send(()).unwrap(); }).unwrap();
+        let device = Device { id: "synthetic pending peer".into(), name: "Peer".into(), kind: DeviceKind::Unknown };
+        discovery.shared.reserve(Pending {
+            id: "fixture".into(), peer: device.clone(), mode: OfferMode::Manual,
+            outgoing: true, answer: None, committed: false,
+        }).unwrap();
+        discovery.shared.changes.wake.as_ref().unwrap().record_failure(&io::Error::other("injected readiness failure"));
+        discovery.shared.changes.signal().unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            let events = discovery.poll();
+            if !events.is_empty() {
+                assert_eq!(events.len(), 1);
+                assert!(matches!(&events[0], Event::Failed { id, device: current, message } if id == "fixture" && current == &device && message == "injected readiness failure"));
+                break;
+            }
+        }
+        assert!(discovery.shared.pending.lock().unwrap().is_none());
+        assert_eq!(discovery.refresh().unwrap_err().to_string(), "injected readiness failure");
+        assert!(discovery.poll().is_empty());
+    }
+
     fn roster_peer(id: &str, name: &str, kind: DeviceKind) -> Peer {
         Peer {
             instance: format!("{id}._vow._udp.local."),
@@ -1130,7 +1551,7 @@ mod tests {
                 prefer_host: false,
             })
             .unwrap();
-            discovery.daemon.stop_browse(SERVICE).unwrap();
+            discovery.pause_browse_for_fixture().unwrap();
             discovery
         };
         let a = start("Relay A");

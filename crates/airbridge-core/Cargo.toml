@@ -11,7 +11,7 @@ serde = ["dep:serde"]
 audio-latency = []
 sender-stage-diagnostics = ["audio-latency"]
 receive-burst-diagnostics = []
-# Discovery is synchronous. Opt in to upstream diagnostic logging only when needed.
+# Opt in to upstream discovery diagnostic logging only when needed.
 mdns-logging = ["mdns-sd/logging"]
 
 [dependencies]
@@ -34,6 +34,9 @@ rustix = { version = "0.38", features = ["fs", "net", "process", "time"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
+# Event-driven discovery on Linux/Android: only the mDNS receive Future, no runtime or logging.
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+rustix = { version = "0.38", features = ["event"] }
 
 # Linux GNU desktop packages guarantee the Opus ABI via their dependencies.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
