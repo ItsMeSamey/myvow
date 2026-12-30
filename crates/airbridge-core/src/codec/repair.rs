@@ -591,7 +591,10 @@ mod tests {
         let id = FrameIdentity {
             sequence: 1, slots: 1, format: PrimaryFormat::Lc3Stereo10, source: 1,
         };
-        let primary = [0x37; 40];
+        // Stereo compact records require identical channel units. Different
+        // 20-byte halves force the plain path, unlike a repeated literal unit.
+        let mut primary = [0x37; 40];
+        primary[20..].fill(0x38);
         let mut scratch = [0xa5; MAX_PACKET];
         let history = RepairHistory::default();
         assert_eq!(history.write_protected(id, now, &primary, &mut scratch, |_, _| true), 0);
