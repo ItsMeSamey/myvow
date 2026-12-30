@@ -1875,7 +1875,7 @@ impl Engine {
                 // An authenticated rebind clears the transport's list, even
                 // when Pulse has no change to report. Unchanged lists are cheap.
                 if self.stream_refresh_at.is_none_or(|at| now >= at) {
-                    live.session.set_local_streams(self.state.local_streams.clone());
+                    live.session.set_local_streams_ref(&self.state.local_streams);
                     self.stream_refresh_at = Some(now + Duration::from_secs(1));
                 }
                 // Bound work per tick even when a peer continuously moves a slider.
@@ -3039,7 +3039,7 @@ impl Engine {
     ) -> io::Result<()> {
         let session = Arc::new(Session::start_with_socket(config, socket)?);
         session.enable_same_socket_continuation();
-        session.set_local_streams(self.state.local_streams.clone());
+        session.set_local_streams_ref(&self.state.local_streams);
         if let Some(wake) = self.control_wake.clone() {
             session.set_audio_route_wake(Arc::new(move || wake.notify()));
         }

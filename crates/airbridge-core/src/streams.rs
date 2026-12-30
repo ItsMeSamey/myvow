@@ -69,50 +69,70 @@ fn bounded(value: &mut String, bytes: usize) {
     value.shrink_to_fit();
 }
 
+fn canonicalize(streams: &mut Vec<Stream>) {
+    streams.truncate(LIMIT);
+    for stream in streams {
+        bounded(&mut stream.app, 40);
+        bounded(&mut stream.title, 65);
+        stream.volume = stream.volume.map(|v| v.min(150));
+    }
+}
+
+fn bounded_label_eq(raw: &str, canonical: &str, limit: usize) -> bool {
+    // Stored labels are already canonical. The ordinary short label needs
+    // just one byte equality check, not another Unicode scan.
+    if raw == canonical {
+        return true;
+    }
+    let mut remaining = limit;
+    let mut target = canonical.chars();
+    for c in raw.chars().filter(|c| !c.is_control()) {
+        if c.len_utf8() > remaining {
+            break;
+        }
+        if target.next() != Some(c) {
+            return false;
+        }
+        remaining -= c.len_utf8();
+        if remaining == 0 {
+            break;
+        }
+    }
+    target.next().is_none()
+}
+
+// Desktop mixer labels already cap at 128 characters. For larger caller
+// inputs, retain the owned path instead of scanning unbounded text in the lock.
+const FAST_LABEL_BYTES: usize = 128 * 4;
+
 impl Session {
     pub fn set_local_streams(&self, mut streams: Vec<Stream>) {
-        streams.truncate(LIMIT);
-        for stream in &mut streams {
-            bounded(&mut stream.app, 40);
-            bounded(&mut stream.title, 65);
-            stream.volume = stream.volume.map(|v| v.min(150));
+        canonicalize(&mut streams);
+        let changed = self.inner.mixer.0.lock().unwrap().replace_local(streams);
+        if changed {
+            self.inner.wake_sender();
         }
-        let mut state = self.inner.mixer.0.lock().unwrap();
-        if state.local.iter().map(|e| &e.stream).eq(&streams) {
+    }
+
+    pub fn set_local_streams_ref(&self, streams: &[Stream]) {
+        let streams = &streams[..streams.len().min(LIMIT)];
+        if streams
+            .iter()
+            .any(|s| s.app.len() > FAST_LABEL_BYTES || s.title.len() > FAST_LABEL_BYTES)
+        {
+            self.set_local_streams(streams.to_vec());
             return;
         }
-        let mut entries = Vec::with_capacity(streams.len());
-        for stream in streams {
-            if entries.iter().any(|e: &Entry| e.stream.id == stream.id) {
-                continue;
-            }
-            let token = match state.local.iter().find(|e| {
-                e.stream.id == stream.id
-                    && e.stream.app == stream.app
-                    && e.stream.volume.is_some() == stream.volume.is_some()
-            }) {
-                Some(entry) => entry.token,
-                None => {
-                    state.token = state.token.wrapping_add(1);
-                    state.incoming.remove(&stream.id);
-                    state.applied.remove(&stream.id);
-                    state.token
-                }
-            };
-            entries.push(Entry { stream, token });
+        let changed = self
+            .inner
+            .mixer
+            .0
+            .lock()
+            .unwrap()
+            .replace_local_ref(streams);
+        if changed {
+            self.inner.wake_sender();
         }
-        state
-            .incoming
-            .retain(|id, _| entries.iter().any(|e| e.stream.id == *id));
-        state
-            .applied
-            .retain(|id, _| entries.iter().any(|e| e.stream.id == *id));
-        state.local = entries;
-        state.revision += 1;
-        state.page = 0;
-        state.due = Some(Instant::now());
-        drop(state);
-        self.inner.wake_sender();
     }
 
     pub fn remote_streams(&self) -> Vec<Stream> {
@@ -160,6 +180,60 @@ impl Session {
 }
 
 impl State {
+    fn replace_local_ref(&mut self, streams: &[Stream]) -> bool {
+        if self.local.len() == streams.len()
+            && self.local.iter().zip(streams).all(|(entry, stream)| {
+                let current = &entry.stream;
+                current.id == stream.id
+                    && current.muted == stream.muted
+                    && current.volume == stream.volume.map(|v| v.min(150))
+                    && bounded_label_eq(&stream.app, &current.app, 40)
+                    && bounded_label_eq(&stream.title, &current.title, 65)
+            })
+        {
+            return false;
+        }
+        // The equality decision and any publication hold this same mixer lock.
+        let mut owned = streams.to_vec();
+        canonicalize(&mut owned);
+        self.replace_local(owned)
+    }
+
+    fn replace_local(&mut self, streams: Vec<Stream>) -> bool {
+        if self.local.iter().map(|e| &e.stream).eq(&streams) {
+            return false;
+        }
+        let mut entries = Vec::with_capacity(streams.len());
+        for stream in streams {
+            if entries.iter().any(|e: &Entry| e.stream.id == stream.id) {
+                continue;
+            }
+            let token = match self.local.iter().find(|e| {
+                e.stream.id == stream.id
+                    && e.stream.app == stream.app
+                    && e.stream.volume.is_some() == stream.volume.is_some()
+            }) {
+                Some(entry) => entry.token,
+                None => {
+                    self.token = self.token.wrapping_add(1);
+                    self.incoming.remove(&stream.id);
+                    self.applied.remove(&stream.id);
+                    self.token
+                }
+            };
+            entries.push(Entry { stream, token });
+        }
+        self.incoming
+            .retain(|id, _| entries.iter().any(|e| e.stream.id == *id));
+        self.applied
+            .retain(|id, _| entries.iter().any(|e| e.stream.id == *id));
+        self.local = entries;
+        self.revision += 1;
+        self.page = 0;
+        self.due = Some(Instant::now());
+        true
+    }
+
     fn fresh(&self, now: Instant) -> bool {
         self.capable
             && self
@@ -407,6 +481,155 @@ mod tests {
         }
     }
 
+    // Count only allocations from the thread running this fixture.
+    struct CountAlloc;
+    std::thread_local! {
+        static ALLOCATIONS: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+    fn count_alloc() {
+        let _ = ALLOCATIONS.try_with(|n| {
+            if let Some(value) = n.get() {
+                n.set(Some(value + 1));
+            }
+        });
+    }
+    unsafe impl std::alloc::GlobalAlloc for CountAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_alloc();
+            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_alloc();
+            unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            count_alloc();
+            unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+        }
+    }
+    #[global_allocator]
+    static ALLOCATOR: CountAlloc = CountAlloc;
+
+    fn count_allocations(f: impl FnOnce() -> bool) -> (bool, usize) {
+        ALLOCATIONS.with(|n| {
+            assert_eq!(n.replace(Some(0)), None);
+            let result = f();
+            (result, n.replace(None).unwrap())
+        })
+    }
+
+    fn replace_owned(state: &mut State, raw: &[Stream]) -> bool {
+        let mut owned = raw.to_vec();
+        canonicalize(&mut owned);
+        state.replace_local(owned)
+    }
+
+    #[test]
+    fn borrowed_labels_match_owned_normalization() {
+        let samples = [
+            String::new(),
+            "A\tB\nC\u{007f}D\u{0085}".into(),
+            format!("{}éx", "a".repeat(39)),
+            format!("{}🦀tail", "a".repeat(63)),
+            format!("{}\t🦀", "a".repeat(36)),
+            format!("{}\u{0000}suffix", "a".repeat(65)),
+            "é🦀\r".repeat(128),
+        ];
+        for raw in &samples {
+            for limit in 0..=66 {
+                let mut normalized = raw.clone();
+                bounded(&mut normalized, limit);
+                assert!(
+                    bounded_label_eq(raw, &normalized, limit),
+                    "{raw:?} at {limit}"
+                );
+                assert!(!bounded_label_eq(raw, &(normalized + "!"), limit));
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_refresh_preserves_replacement_and_rebind() {
+        let old = Mixer::default();
+        let new = Mixer::default();
+        let mut rows: Vec<_> = (0..(LIMIT as u32 + 3)).map(row).collect();
+        rows[0].app = format!("{}\r🦀tail", "a".repeat(37));
+        rows[1].title = format!("{}\u{0000}éother", "b".repeat(64));
+        rows[1].volume = Some(200);
+        old.bind(Some([1; 16]));
+        new.bind(Some([1; 16]));
+        let publish = |raw: &[Stream]| {
+            let mut previous = old.0.lock().unwrap();
+            let mut current = new.0.lock().unwrap();
+            let cap = &raw[..raw.len().min(LIMIT)];
+            assert_eq!(
+                replace_owned(&mut previous, raw),
+                current.replace_local_ref(cap)
+            );
+            assert_eq!(previous.local, current.local);
+            assert_eq!(previous.token, current.token);
+            assert_eq!(previous.revision, current.revision);
+            assert_eq!(previous.page, current.page);
+            assert_eq!(previous.incoming, current.incoming);
+            assert_eq!(previous.applied, current.applied);
+            assert_eq!(previous.due.is_some(), current.due.is_some());
+        };
+        publish(&rows);
+        publish(&rows);
+        rows[0].app = "a".repeat(37);
+        rows[1].title = "b".repeat(64);
+        rows[1].volume = Some(150);
+        rows[LIMIT].muted ^= true;
+        publish(&rows);
+        for mixer in [&old, &new] {
+            let mut state = mixer.0.lock().unwrap();
+            state.page = 3;
+            state.incoming.insert(2, 42);
+            state.applied.insert(2, 55);
+        }
+        publish(&rows);
+        rows[2].muted ^= true;
+        publish(&rows);
+        rows[2].app = "Replacement".into();
+        publish(&rows);
+        assert!(!new.0.lock().unwrap().incoming.contains_key(&2));
+        rows[3].id = rows[2].id;
+        publish(&rows);
+        publish(&rows);
+        rows.swap(0, 1);
+        publish(&rows);
+        for mixer in [&old, &new] {
+            mixer.bind(Some([2; 16]));
+            assert!(mixer.0.lock().unwrap().local.is_empty());
+        }
+        publish(&rows);
+        publish(&[]);
+    }
+
+    #[test]
+    fn borrowed_unchanged_refresh_allocates_nothing() {
+        let rows: Vec<_> = (0..LIMIT as u32).map(row).collect();
+        let mut state = State::default();
+        assert!(replace_owned(&mut state, &rows));
+        let revision = state.revision;
+        let due = state.due;
+        let owned = count_allocations(|| replace_owned(&mut state, &rows));
+        let borrowed = count_allocations(|| state.replace_local_ref(&rows));
+        eprintln!(
+            "unchanged refresh allocation/reallocation calls: owned={} borrowed={}",
+            owned.1, borrowed.1
+        );
+        assert!(!owned.0 && !borrowed.0);
+        assert!(owned.1 >= 1 + 2 * LIMIT);
+        assert_eq!(borrowed.1, 0);
+        assert_eq!(state.revision, revision);
+        assert_eq!(state.due, due);
+    }
+
     #[test]
     fn negotiated_stream_pages_and_volume_cross_a_bound_session() {
         let key = PairingKey::generate().unwrap();
@@ -423,7 +646,16 @@ mod tests {
         })
         .unwrap();
         let rows: Vec<_> = (0..LIMIT as u32).map(row).collect();
-        host.set_local_streams(rows.clone());
+        host.set_local_streams_ref(&rows);
+        host.set_local_streams_ref(&rows);
+        wait(|| peer.remote_streams() == rows);
+        // The oversized input path delegates to the existing owned API.
+        let mut oversized = rows.clone();
+        oversized[0].title = "x".repeat(FAST_LABEL_BYTES + 1);
+        host.set_local_streams_ref(&oversized);
+        canonicalize(&mut oversized);
+        wait(|| peer.remote_streams() == oversized);
+        host.set_local_streams_ref(&rows);
         wait(|| peer.remote_streams() == rows);
         assert!(!peer.set_remote_stream_volume(0, 50));
         assert!(!peer.set_remote_stream_volume(1, 151));
