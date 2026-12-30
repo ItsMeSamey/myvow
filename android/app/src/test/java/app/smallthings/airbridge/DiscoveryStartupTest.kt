@@ -6,17 +6,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiscoveryStartupTest {
-    @Test fun requiresOptInAndUnlockedBootAndAnIdleListener() {
-        fun start(action: String? = Intent.ACTION_BOOT_COMPLETED, enabled: Boolean = true,
-                  phase: ListenerPhase = ListenerPhase.STOPPED, owned: Boolean = false) =
-            DiscoveryStartup.shouldStart(action, enabled, phase, owned)
-        assertTrue(start())
-        assertFalse(start(enabled = false))
-        assertFalse(start(owned = true))
-        assertFalse(start(null))
-        assertFalse(start(Intent.ACTION_LOCKED_BOOT_COMPLETED))
-        assertFalse(start(Intent.ACTION_MY_PACKAGE_REPLACED))
-        for (phase in ListenerPhase.entries - ListenerPhase.STOPPED) assertFalse(start(phase = phase))
+    @Test fun requiresOptInAndUnlockedStartupAndAnIdleListener() {
+        val startup = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)
+        val actions = startup + setOf(null, Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            Intent.ACTION_PACKAGE_REPLACED, Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_USER_UNLOCKED)
+        for (action in actions) for (enabled in listOf(false, true)) {
+            for (phase in ListenerPhase.entries) for (owned in listOf(false, true)) {
+                val actual = DiscoveryStartup.shouldStart(action, enabled, phase, owned)
+                val expected = action in startup && enabled && phase == ListenerPhase.STOPPED && !owned
+                org.junit.Assert.assertEquals("action=$action enabled=$enabled phase=$phase owned=$owned", expected, actual)
+            }
+        }
     }
 
     @Test fun queuedBootRequestDoesNotInheritMicrophoneConsentFromAPairedPeer() {

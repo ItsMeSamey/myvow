@@ -15,10 +15,11 @@ internal object DiscoveryStartup {
     }
 
     fun shouldStart(action: String?, enabled: Boolean, listener: ListenerPhase, owned: Boolean) =
-        action == Intent.ACTION_BOOT_COMPLETED && enabled && listener == ListenerPhase.STOPPED && !owned
+        (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) &&
+            enabled && listener == ListenerPhase.STOPPED && !owned
 }
 
-/** Credential-protected preferences are available after the first unlock. */
+/** Resume opted-in discovery after unlocked boot or our own package update, never audio capture. */
 class DiscoveryBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!DiscoveryStartup.shouldStart(intent.action, DiscoveryStartup.enabled(context),
@@ -27,7 +28,7 @@ class DiscoveryBootReceiver : BroadcastReceiver() {
             context.startForegroundService(Intent(context, BridgeService::class.java).setAction(BridgeService.ACTION_BOOT_LISTEN))
         } catch (failure: RuntimeException) {
             // Respect device background policy. Opening the app will use the normal listener path.
-            Log.w("VowStartup", "Boot discovery unavailable (${failure.javaClass.simpleName}).")
+            Log.w("VowStartup", "Startup discovery unavailable (${failure.javaClass.simpleName}).")
         }
     }
 }
