@@ -430,6 +430,7 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
     private val burstParent by lazy { journalDirectory.parentFile ?: throw IOException("Missing VOW diagnostics parent.") }
     private val burstStore by lazy { ReceiveBurstStore(File(burstParent, "vow-rx-bursts")) }
     private val burstGate = ReceiveBurstGate(automaticTiming)
+    private val listenerHealth = ListenerHealthGate(automaticTiming)
     private val burstQueued = AtomicBoolean()
     private var lastBurstPollNs = Long.MIN_VALUE
     private var lastBurstNativePollNs = Long.MIN_VALUE
@@ -454,19 +455,35 @@ internal class VowDiagnostics(automaticTiming: Boolean = false, directory: () ->
         }
     }
 
-    fun serviceStarted() = enqueue { stamp ->
-        log.openedService()
-        append(stamp, "event=service_started")
+    fun serviceStarted(): Boolean {
+        listenerHealth.reset()
+        return enqueue { stamp ->
+            log.openedService()
+            append(stamp, "event=service_started")
+        }
     }
 
-    fun serviceStopped(gaps: LatencyGapCheckpoint? = null, observed: DiagnosticTime? = null) = enqueue(observed) { stamp ->
-        val baseBytes = append(stamp, "event=service_stopped")
-        log.closedService()
-        appendGaps(stamp, gaps, baseBytes)
+    fun serviceStopped(gaps: LatencyGapCheckpoint? = null, observed: DiagnosticTime? = null): Boolean {
+        listenerHealth.reset()
+        return enqueue(observed) { stamp ->
+            val baseBytes = append(stamp, "event=service_stopped")
+            log.closedService()
+            appendGaps(stamp, gaps, baseBytes)
+        }
     }
 
-    fun listenerHeartbeat(audioActive: Boolean) = enqueue { stamp ->
-        append(stamp, "event=listener_health discovery_ready=true session_active=$audioActive")
+    fun listenerHeartbeat(audioActive: Boolean): Boolean {
+        val ticket = listenerHealth.admit(audioActive)
+        // No periodic idle journal job or sleeping worker recreation.
+        // Preserve the existing deferred owner-retirement retry, if required.
+        if (ticket == null && stopRequested.get() == null) return true
+        val accepted = enqueue { stamp ->
+            if (ticket != null) listenerHealth.record(ticket) {
+                append(stamp, "event=listener_health discovery_ready=true session_active=${ticket.active}")
+            }
+        }
+        if (!accepted && ticket != null) listenerHealth.failed(ticket)
+        return accepted
     }
 
     fun beginSession(): Long = nextAudioSession.incrementAndGet().also { event(DiagnosticEvent.SESSION_OPENING, it) }

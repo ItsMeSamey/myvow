@@ -1638,6 +1638,58 @@ impl Pulse {
         }
     }
 
+    /// The mixer has its own Pulse connection; it does not replace the audio
+    /// engine's device subscriptions.
+    pub(super) fn watch_mixer_inputs(
+        &mut self,
+        mut callback: impl FnMut(Option<DeviceEvent>, u32) + 'static,
+    ) -> io::Result<()> {
+        self.context.set_subscribe_callback(Some(Box::new(move |facility, event, index| {
+            if facility == Some(Facility::SinkInput) {
+                callback(event, index);
+            }
+        })));
+        let accepted = Rc::new(Cell::new(false));
+        let result = Rc::clone(&accepted);
+        let operation = self.context.subscribe(InterestMaskSet::SINK_INPUT, move |ok| {
+            result.set(ok);
+        });
+        self.finish(operation, Instant::now() + OPEN_TIMEOUT, "Watching playback streams")?;
+        if accepted.get() {
+            Ok(())
+        } else {
+            Err(self.error("Could not watch playback streams"))
+        }
+    }
+
+    pub(super) fn watch_mixer_wake(
+        &mut self,
+        fd: i32,
+        mut callback: impl FnMut() + 'static,
+    ) -> io::Result<libpulse_binding::mainloop::events::io::IoEvent<
+        <Mainloop as libpulse_binding::mainloop::api::Mainloop>::MI,
+    >> {
+        use libpulse_binding::mainloop::{api::Mainloop as _, events::io::FlagSet};
+        self.mainloop.new_io_event(
+            fd,
+            FlagSet::INPUT | FlagSet::HANGUP | FlagSet::ERROR,
+            Box::new(move |_, _, _| callback()),
+        ).ok_or_else(|| self.error("Could not watch mixer wake"))
+    }
+
+    pub(super) fn wait_mixer_event(&mut self) -> io::Result<()> {
+        self.mainloop
+            .prepare(None)
+            .and_then(|()| self.mainloop.poll())
+            .and_then(|_| self.mainloop.dispatch())
+            .map_err(|_| self.error("Sound event loop failed"))?;
+        if self.context.get_state() == context::State::Ready {
+            Ok(())
+        } else {
+            Err(self.error("Playback stream monitor disconnected"))
+        }
+    }
+
     pub(super) fn finish<C: ?Sized>(
         &mut self,
         operation: Operation<C>,

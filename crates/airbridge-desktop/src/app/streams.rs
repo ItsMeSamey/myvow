@@ -1,90 +1,216 @@
 //! Per-sink-input mixer. The PulseAudio connection and durable writes stay on
 //! one worker, isolated from the transport, MPRIS and the daemon control loop.
 use super::{read_audio_setting, write_audio_setting};
-use crate::audio::Pulse;
+use crate::{audio::Pulse, wake::Wake};
 use airbridge_core::Stream;
 use libpulse_binding::{
     callbacks::ListResult,
-    context::introspect::SinkInputInfo,
+    context::{introspect::SinkInputInfo, subscribe::Operation as DeviceEvent},
     volume::{ChannelVolumes, Volume},
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
-    io,
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     thread,
     time::{Duration, Instant},
 };
 
-const REFRESH: Duration = Duration::from_millis(450);
+// Test-only instrumentation of actual monitor requests, independent of
+// observer-side introspection in the isolated live fixture.
+#[cfg(test)]
+static INVENTORY_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const RECONNECT: Duration = Duration::from_millis(450);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Mixer {
     edits: SyncSender<(u32, u16)>,
     updates: Receiver<Vec<Stream>>,
+    wake: Wake,
+}
+
+#[derive(Default)]
+struct MixerEvents {
+    dirty: Cell<bool>,
+    retired: RefCell<BTreeSet<u32>>,
+}
+
+impl MixerEvents {
+    fn observe(&self, event: Option<DeviceEvent>, index: u32) {
+        self.dirty.set(true);
+        if event != Some(DeviceEvent::Changed) {
+            self.retired.borrow_mut().insert(index);
+        }
+    }
+
+    fn take(&self, registry: &mut Registry) -> bool {
+        for index in self.retired.take() {
+            registry.active.remove(&index);
+        }
+        self.dirty.replace(false)
+    }
+}
+
+fn drain_wake(wake: &mut UnixStream) -> bool {
+    let mut bytes = [0; 128];
+    loop {
+        match wake.read(&mut bytes) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn publish_inventory(
+    publish: &SyncSender<Vec<Stream>>,
+    current: &[Stream],
+    last: &mut Vec<Stream>,
+) -> bool {
+    if current == last.as_slice() {
+        return true;
+    }
+    match publish.try_send(current.to_vec()) {
+        Ok(()) => {
+            *last = current.to_vec();
+            true
+        }
+        Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn monitor(
+    pulse: &mut Pulse,
+    registry: &mut Registry,
+    requests: &Receiver<(u32, u16)>,
+    publish: &SyncSender<Vec<Stream>>,
+    last: &mut Vec<Stream>,
+    wake: &Rc<RefCell<UnixStream>>,
+    pending: &mut BTreeMap<u32, u16>,
+) -> io::Result<()> {
+    let events = Rc::new(MixerEvents::default());
+    let callback = Rc::clone(&events);
+    let closed = Rc::new(Cell::new(false));
+    let closed_callback = Rc::clone(&closed);
+    let receiver = Rc::clone(wake);
+    let fd = wake.borrow().as_raw_fd();
+    let _wake_event = pulse.watch_mixer_wake(fd, move || {
+        if !drain_wake(&mut receiver.borrow_mut()) {
+            closed_callback.set(true);
+        }
+    })?;
+    pulse.watch_mixer_inputs(move |event, index| callback.observe(event, index))?;
+    // Subscribe before the first snapshot: events during the list are retained.
+    events.dirty.set(true);
+    let mut current = Vec::new();
+    loop {
+        if closed.get() {
+            return Ok(());
+        }
+        for _ in 0..128 {
+            match requests.try_recv() {
+                Ok((id, value)) => { pending.insert(id, value); }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if events.take(registry) || !pending.is_empty() {
+            #[cfg(test)]
+            INVENTORY_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let inputs = list(pulse)?;
+            // An index may have been reused while the asynchronous list was
+            // in flight. Reconcile it before an old UI edit can target it.
+            if !events.retired.borrow().is_empty() {
+                continue;
+            }
+            current = registry.refresh(inputs, pending, |index, channels| {
+                // A retirement during an earlier server operation invalidates
+                // the remainder of this snapshot.
+                if events.retired.borrow().contains(&index) {
+                    return false;
+                }
+                set_volume(pulse, index, channels)
+            });
+            pending.clear();
+            // Never publish a just-retired stream as current while another
+            // asynchronous server volume operation was being dispatched.
+            if !events.retired.borrow().is_empty() {
+                continue;
+            }
+            if !publish_inventory(publish, &current, last) {
+                return Ok(());
+            }
+            continue;
+        }
+        if !publish_inventory(publish, &current, last) {
+            return Ok(());
+        }
+        // No ready-state timer: Pulse events, edits, queue consumption and
+        // reader retirement wake this exact same native event loop.
+        pulse.wait_mixer_event()?;
+    }
 }
 
 impl Mixer {
     pub(super) fn start(directory: Option<PathBuf>) -> io::Result<Self> {
         let (edits, requests) = mpsc::sync_channel(128);
         let (publish, updates) = mpsc::sync_channel(2);
+        let (wake, receiver) = Wake::pair()?;
         thread::Builder::new()
             .name("myvow-mixer".into())
             .spawn(move || {
                 let mut registry = Registry::load(directory);
-                let mut connection = None;
+                let receiver = Rc::new(RefCell::new(receiver));
                 let mut pending = BTreeMap::new();
                 let mut last = Vec::new();
                 loop {
-                    // Coalesce rapid slider edits before asking the server.
-                    for (id, value) in requests.try_iter().take(128) {
-                        pending.insert(id, value);
-                    }
-                    let next = (|| {
-                        if connection.is_none() {
-                            connection = Some(Pulse::connect(&|| false)?);
-                        }
-                        let pulse = connection.as_mut().unwrap();
-                        let inputs = list(pulse)?;
-                        Ok::<_, io::Error>(registry.refresh(inputs, &pending, |index, channels| {
-                            set_volume(pulse, index, channels)
-                        }))
-                    })();
-                    let streams = next.unwrap_or_else(|_| {
-                        connection = None;
-                        registry.active.clear();
-                        Vec::new()
+                    let result = Pulse::connect(&|| false).and_then(|mut pulse| {
+                        monitor(&mut pulse, &mut registry, &requests, &publish,
+                            &mut last, &receiver, &mut pending)
                     });
-                    pending.clear();
-                    if streams != last && publish.try_send(streams.clone()).is_ok() {
-                        last = streams;
+                    if result.is_ok() {
+                        break;
                     }
-                    match requests.recv_timeout(REFRESH) {
-                        Ok((id, value)) => {
-                            pending.insert(id, value);
-                        }
+                    registry.active.clear();
+                    pending.clear();
+                    if !publish_inventory(&publish, &[], &mut last) {
+                        break;
+                    }
+                    // Only an unavailable server has a retry timer.
+                    match requests.recv_timeout(RECONNECT) {
+                        Ok((id, value)) => { pending.insert(id, value); }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })?;
-        Ok(Self { edits, updates })
+        Ok(Self { edits, updates, wake })
     }
 
     pub(super) fn latest(&self) -> Option<Vec<Stream>> {
-        self.updates.try_iter().last()
+        let latest = self.updates.try_iter().last();
+        if latest.is_some() {
+            self.wake.notify();
+        }
+        latest
     }
 
     pub(super) fn set(&self, streams: &[Stream], id: u32, value: u16) -> io::Result<()> {
         if value > 150 || !streams.iter().any(|s| s.id == id && s.volume.is_some()) {
             return Err(io::Error::other("This stream volume is unavailable."));
         }
-        self.edits
-            .try_send((id, value))
-            .map_err(|_| io::Error::other("Mixer busy. Try again."))
+        self.edits.try_send((id, value))
+            .map_err(|_| io::Error::other("Mixer busy. Try again."))?;
+        self.wake.notify();
+        Ok(())
     }
 }
 
@@ -353,6 +479,69 @@ mod tests {
     }
 
     #[test]
+    fn sink_events_coalesce_and_reuse_retires_exact_old_identity() {
+        let events = MixerEvents::default();
+        let mut registry = Registry::default();
+        let empty = BTreeMap::new();
+        assert!(!events.take(&mut registry)); // no ready-state work
+        events.dirty.set(true); // initial subscribed snapshot
+        assert!(events.take(&mut registry));
+        let before = registry.refresh(vec![input(10)], &empty, |_, _| panic!())[0].id;
+        assert!(!events.take(&mut registry));
+        events.observe(Some(DeviceEvent::Changed), 10);
+        events.observe(Some(DeviceEvent::Changed), 10);
+        assert!(events.take(&mut registry));
+        assert!(!events.take(&mut registry));
+        let mut next = input(10);
+        next.title = "New title".into();
+        next.channels.as_mut().unwrap().set(2, Volume(32768));
+        let changed = registry.refresh(vec![next], &empty, |_, _| panic!());
+        assert_eq!(changed[0].id, before);
+        assert_eq!(changed[0].volume, Some(50));
+
+        events.observe(Some(DeviceEvent::Removed), 10);
+        events.observe(Some(DeviceEvent::New), 10);
+        assert!(events.take(&mut registry));
+        assert!(!events.take(&mut registry));
+        // Even the same index, client serial and app identity is a new
+        // stream once the actual subscription reported retirement.
+        let replacement = registry.refresh(
+            vec![input(10)], &BTreeMap::from([(before, 12)]), |_, _| panic!(),
+        );
+        assert_ne!(replacement[0].id, before);
+        assert_eq!(replacement[0].volume, Some(100));
+        events.observe(Some(DeviceEvent::Removed), 10);
+        assert!(events.take(&mut registry));
+        assert!(registry.refresh(vec![], &empty, |_, _| panic!()).is_empty());
+    }
+
+    #[test]
+    fn descriptor_wake_and_queue_backpressure_do_not_require_inventory_polling() {
+        let (sender, mut receiver) = Wake::pair().unwrap();
+        assert!(drain_wake(&mut receiver));
+        for _ in 0..100 { sender.notify(); }
+        assert!(drain_wake(&mut receiver));
+        assert!(drain_wake(&mut receiver));
+        drop(sender);
+        assert!(!drain_wake(&mut receiver));
+
+        let mut registry = Registry::default();
+        let empty = BTreeMap::new();
+        let first = registry.refresh(vec![input(10)], &empty, |_, _| panic!());
+        let second = registry.refresh(vec![input(12)], &empty, |_, _| panic!());
+        let (publish, updates) = mpsc::sync_channel(1);
+        let mut last = vec![];
+        assert!(publish_inventory(&publish, &first, &mut last));
+        assert!(publish_inventory(&publish, &second, &mut last)); // full
+        assert_eq!(last, first);
+        assert_eq!(updates.try_recv().unwrap(), first);
+        assert!(publish_inventory(&publish, &second, &mut last));
+        assert_eq!(updates.try_recv().unwrap(), second);
+        assert!(publish_inventory(&publish, &second, &mut last));
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
     fn simultaneous_inputs_restore_independent_levels_and_balance_after_restart() {
         let path = std::env::temp_dir().join(format!(
             "myvow-streams-{}-{}",
@@ -427,9 +616,79 @@ mod tests {
 }
 
 #[cfg(test)]
+fn require_private_audio_fixture() {
+    use std::path::Path;
+    assert_eq!(std::env::var("MYVOW_PRIVATE_AUDIO_TEST").as_deref(), Ok("1"));
+    let runtime=std::env::var("XDG_RUNTIME_DIR").expect("Private runtime directory required");
+    let pulse=std::env::var("PULSE_SERVER").expect("Private Pulse socket required");
+    let path=pulse.strip_prefix("unix:").expect("Exact unix socket required");
+    assert!(Path::new(path).starts_with(Path::new(&runtime)));
+    assert!(Path::new(&runtime).join("myvow-private-audio-fixture").is_file());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires the isolated private Pulse/pipewire fixture; never use user audio"]
+fn live_mixer_idle_is_event_driven_and_stream_retirement_is_observed() {
+    use std::{process::{Child,Command},sync::atomic::Ordering};
+    require_private_audio_fixture();
+    struct Silent(Child);
+    impl Drop for Silent{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+    let initial=INVENTORY_LISTS.load(Ordering::Relaxed);
+    let mixer=Mixer::start(None).unwrap();
+    let until=Instant::now()+Duration::from_secs(3);
+    while INVENTORY_LISTS.load(Ordering::Relaxed)==initial && Instant::now()<until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(INVENTORY_LISTS.load(Ordering::Relaxed)>initial);
+    // Wait for initial server setup to settle, then exceed three previous
+    // 450ms intervals. No sink input exists on this private server.
+    thread::sleep(Duration::from_millis(250));
+    let before=INVENTORY_LISTS.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(INVENTORY_LISTS.load(Ordering::Relaxed),before);
+
+    let name=format!("myvow-idle-event-{}",std::process::id());
+    let spawn=||Silent(Command::new("pacat")
+        .args(["--raw","--client-name",&name,"--stream-name",&name])
+        .stdin(std::fs::File::open("/dev/zero").unwrap()).spawn().unwrap());
+    let wait_rows=|present:bool| {
+        let deadline=Instant::now()+Duration::from_secs(4);
+        while Instant::now()<deadline {
+            if let Some(rows)=mixer.latest() {
+                if rows.iter().any(|row|row.app==name)==present{return rows;}
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("private sink input event not observed")
+    };
+    let source=spawn();
+    let first=wait_rows(true);
+    let id=first.iter().find(|s|s.app==name).unwrap().id;
+    mixer.set(&first,id,38).unwrap();
+    let mut pulse=Pulse::connect(&||false).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(3);
+    loop {
+        let current=list(&mut pulse).unwrap();
+        if current.iter().find(|row|row.app==name).and_then(|row|row.channels)
+            .is_some_and(|c|(c.max().0*100+32768)/65536==38) {break;}
+        assert!(Instant::now()<deadline,"private volume edit was not delivered");
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(source);
+    wait_rows(false);
+    let replacement=spawn();
+    let second=wait_rows(true);
+    assert_ne!(second.iter().find(|s|s.app==name).unwrap().id,id);
+    drop(replacement);
+    wait_rows(false);
+}
+
+#[cfg(test)]
 #[test]
 #[ignore = "Requires pipewire-pulse, pw-cat and pacat"]
 fn live_silent_pulse_and_native_pipewire_mixer() {
+    require_private_audio_fixture();
     use std::process::{Child, Command};
     struct Silent(Child);
     impl Drop for Silent {
