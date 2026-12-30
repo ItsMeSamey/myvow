@@ -799,7 +799,7 @@ mod tests {
                     let now = start + Duration::from_millis(sequence * 10);
                     let primary = [sequence as u8; WIDTH];
                     let id = FrameIdentity { sequence, slots: 1, format, source: 1 };
-                    let send = |protected, payload: &[u8]| {
+                    let send = |protected: bool, payload: &[u8]| {
                         assert!(!protected);
                         assert_eq!(black_box(payload), &primary);
                         borrowed += usize::from(std::ptr::eq(payload.as_ptr(), primary.as_ptr()));
