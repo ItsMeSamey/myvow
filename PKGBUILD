@@ -1,7 +1,7 @@
 pkgname=itsmesamey.myvow
 pkgver=0.1.0
 epoch=1
-pkgrel=16
+pkgrel=17
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow

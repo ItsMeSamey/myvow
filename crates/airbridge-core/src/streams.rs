@@ -54,6 +54,9 @@ struct State {
     received: Option<Instant>,
     remote_revision: u64,
     pages: Vec<Option<Vec<Entry>>>,
+    // Only set after the currently stored complete page set was validated
+    // and published. Invalid/partial sets must never extend freshness.
+    pages_published: bool,
     pending: BTreeMap<u32, Request>,
     next_request: u64,
     applied: BTreeMap<u32, u64>,
@@ -396,10 +399,22 @@ impl Mixer {
                 if revision != state.remote_revision {
                     state.pages = vec![None; count];
                     state.remote_revision = revision;
+                    state.pages_published = false;
                 }
                 if state.pages.len() != count {
                     return;
                 }
+                // Periodic refreshes use the same revision and byte-level
+                // entry identity. Once this exact page set has been published,
+                // renewal needs no full-list clone or pending-token rescan.
+                // A partial or invalid complete set is not a publication.
+                if state.pages[index].as_ref() == Some(&entries) {
+                    if state.pages_published {
+                        state.received = Some(now);
+                    }
+                    return;
+                }
+                state.pages_published = false;
                 state.pages[index] = Some(entries);
                 if state.pages.iter().any(Option::is_none) {
                     return;
@@ -410,6 +425,8 @@ impl Mixer {
                         return;
                     }
                     list.push(entry.clone());
+                    #[cfg(test)]
+                    tests::count_remote_clone();
                 }
                 state.pending.retain(|id, r| {
                     list.iter()
@@ -417,6 +434,7 @@ impl Mixer {
                 });
                 state.remote = list;
                 state.received = Some(now);
+                state.pages_published = true;
             }
             _ => {}
         }
@@ -455,6 +473,8 @@ fn decode(mut data: &[u8]) -> Option<Vec<Entry>> {
         });
         data = rest;
     }
+    #[cfg(test)]
+    tests::count_remote_decoded(entries.len());
     Some(entries)
 }
 
@@ -486,6 +506,24 @@ pub(crate) mod tests {
     std::thread_local! {
         static ALLOCATIONS: std::cell::Cell<Option<usize>> =
             const { std::cell::Cell::new(None) };
+        static REMOTE_WORK: std::cell::Cell<Option<(usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn count_remote_decoded(rows: usize) {
+        REMOTE_WORK.with(|work| {
+            if let Some((decoded, clones)) = work.get() {
+                work.set(Some((decoded + rows, clones)));
+            }
+        });
+    }
+
+    pub(super) fn count_remote_clone() {
+        REMOTE_WORK.with(|work| {
+            if let Some((decoded, clones)) = work.get() {
+                work.set(Some((decoded, clones + 1)));
+            }
+        });
     }
     fn count_alloc() {
         let _ = ALLOCATIONS.try_with(|n| {
@@ -628,6 +666,132 @@ pub(crate) mod tests {
         assert_eq!(borrowed.1, 0);
         assert_eq!(state.revision, revision);
         assert_eq!(state.due, due);
+    }
+
+    fn inventory_pages(rows: &[Stream], now: Instant) -> Vec<Vec<u8>> {
+        let mut sender = State::default();
+        sender.capable = true;
+        assert!(replace_owned(&mut sender, rows));
+        // replace_local uses the real clock; fix only the test fixture's
+        // first scheduling deadline before generating actual wire pages.
+        sender.due = Some(now);
+        (0..rows.len().div_ceil(PAGE).max(1))
+            .map(|i| {
+                let (kind, data) = sender
+                    .packet(now + Duration::from_millis(5 * i as u64))
+                    .unwrap();
+                assert!(matches!(kind, Kind::StreamPage));
+                data
+            })
+            .collect()
+    }
+
+    fn receive_pages(mixer: &Mixer, epoch: [u8; 16], pages: &[Vec<u8>], now: Instant) {
+        for page in pages {
+            mixer.receive(epoch, Kind::StreamPage, page, now);
+        }
+    }
+
+    #[test]
+    fn unchanged_complete_remote_refresh_does_not_reclone_all_rows() {
+        let rows: Vec<_> = (0..LIMIT as u32).map(row).collect();
+        let now = Instant::now();
+        let epoch = [3; 16];
+        let pages = inventory_pages(&rows, now);
+        assert_eq!(pages.len(), LIMIT / PAGE);
+        let receiver = Mixer::default();
+        receiver.bind(Some(epoch));
+        assert!(receiver.advertise(epoch, now));
+        receive_pages(&receiver, epoch, &pages, now);
+        {
+            let mut state = receiver.0.lock().unwrap();
+            assert_eq!(state.remote.iter().map(|e| &e.stream).collect::<Vec<_>>(),
+                rows.iter().collect::<Vec<_>>());
+            let token = state.remote[1].token;
+            state.pending.insert(1, Request { token, percent: 12, seq: 5, remaining: 2, due: now });
+        }
+        let refreshed = now + REFRESH;
+        REMOTE_WORK.with(|work| assert_eq!(work.replace(Some((0, 0))), None));
+        let (_, allocations) = count_allocations(|| {
+            receive_pages(&receiver, epoch, &pages, refreshed);
+            true
+        });
+        let (decoded, cloned) = REMOTE_WORK.with(|work| work.replace(None).unwrap());
+        eprintln!("unchanged remote refresh: decoded={decoded} full_list_clones={cloned} allocation_calls={allocations}");
+        assert_eq!(decoded, LIMIT);
+        assert_eq!(cloned, 0);
+        // The actual page decoder still owns each page's eight entries;
+        // the budget excludes copying all 128 entries on each of 16 pages.
+        assert!(allocations < 400, "duplicated entire inventory per page: {allocations}");
+        let state = receiver.0.lock().unwrap();
+        assert_eq!(state.received, Some(refreshed));
+        assert_eq!(state.remote.iter().map(|e| &e.stream).collect::<Vec<_>>(),
+            rows.iter().collect::<Vec<_>>());
+        let pending = &state.pending[&1];
+        assert_eq!((pending.percent, pending.seq, pending.remaining, pending.due),
+            (12, 5, 2, now));
+        assert!(state.fresh(refreshed + STALE - Duration::from_millis(1)));
+        assert!(!state.fresh(refreshed + STALE));
+    }
+
+    #[test]
+    fn duplicate_remote_pages_renew_only_an_exact_valid_published_set() {
+        let rows: Vec<_> = (0..(PAGE + 1) as u32).map(row).collect();
+        let now = Instant::now();
+        let epoch = [4; 16];
+        let original = inventory_pages(&rows, now);
+        assert_eq!(original.len(), 2);
+        let receiver = Mixer::default();
+        receiver.bind(Some(epoch));
+        assert!(receiver.advertise(epoch, now));
+        // Reordered partial and repeated partial are not publications.
+        receiver.receive(epoch, Kind::StreamPage, &original[1], now);
+        receiver.receive(epoch, Kind::StreamPage, &original[1], now + REFRESH);
+        assert_eq!(receiver.0.lock().unwrap().received, None);
+        receiver.receive(epoch, Kind::StreamPage, &original[0], now + REFRESH);
+        let published = now + REFRESH;
+        let renewed = published + REFRESH;
+        // Same valid published page renews the same way as the old path.
+        receiver.receive(epoch, Kind::StreamPage, &original[1], renewed);
+        assert_eq!(receiver.0.lock().unwrap().received, Some(renewed));
+        // Same revision changed page: duplicate ID makes the complete set invalid.
+        let mut conflict = original[1].clone();
+        conflict[HEADER..HEADER + 4].copy_from_slice(&0_u32.to_le_bytes());
+        receiver.receive(epoch, Kind::StreamPage, &conflict, renewed + REFRESH);
+        receiver.receive(epoch, Kind::StreamPage, &original[0], renewed + REFRESH);
+        receiver.receive(epoch, Kind::StreamPage, &conflict, renewed + REFRESH);
+        assert_eq!(receiver.0.lock().unwrap().received, Some(renewed));
+        assert!(!receiver.0.lock().unwrap().fresh(renewed + STALE));
+        // Exact changed page repairs the invalid set even at the same revision.
+        let repaired = renewed + STALE;
+        receiver.receive(epoch, Kind::StreamPage, &original[1], repaired);
+        assert_eq!(receiver.0.lock().unwrap().received, Some(repaired));
+        let mut second = original.clone();
+        let revision = u64::from_le_bytes(second[0][..8].try_into().unwrap()) + 1;
+        for page in &mut second {
+            page[..8].copy_from_slice(&revision.to_le_bytes());
+        }
+        // New partial revision cannot renew the older publication's freshness.
+        receiver.receive(epoch, Kind::StreamPage, &second[0], repaired + REFRESH);
+        receiver.receive(epoch, Kind::StreamPage, &second[0], repaired + REFRESH);
+        receiver.receive(epoch, Kind::StreamPage, &original[1], repaired + REFRESH);
+        assert_eq!(receiver.0.lock().unwrap().received, Some(repaired));
+        receiver.receive(epoch, Kind::StreamPage, &second[1], repaired + REFRESH);
+        let newer = repaired + REFRESH;
+        assert_eq!(receiver.0.lock().unwrap().received, Some(newer));
+        // Valid same-revision changed content still publishes (old compatibility).
+        second[0][HEADER + 12 + "Music 🎧".len() + "Window 0".len() + 8] = 99;
+        receiver.receive(epoch, Kind::StreamPage, &second[0], newer + REFRESH);
+        {
+            let state = receiver.0.lock().unwrap();
+            assert_eq!(state.received, Some(newer + REFRESH));
+            assert_eq!(state.remote[1].stream.volume, Some(99));
+        }
+        receiver.bind(Some([5; 16]));
+        assert!(receiver.advertise([5; 16], newer));
+        receiver.receive(epoch, Kind::StreamPage, &second[1], newer);
+        assert_eq!(receiver.0.lock().unwrap().received, None);
+        assert!(receiver.0.lock().unwrap().remote.is_empty());
     }
 
     #[test]
