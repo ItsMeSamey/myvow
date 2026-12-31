@@ -65,6 +65,15 @@ internal class DesiredLink(val device: NearbyDevice, var plan: SessionPlan, val 
         return peer
     }
 
+    /** A missing peer may reappear before this deadline: the native discovery signal
+     * still wakes the current listener immediately. This is only the next timed turn.
+     * A pending offer's own stagger remains authoritative. */
+    fun nextRecoveryCheckAt(now: Long): Long? = when {
+        retryAt > now -> retryAt
+        discoveryRefreshAt > now -> discoveryRefreshAt
+        else -> null
+    }
+
     fun refreshRecoveryDiscovery(now: Long, refresh: () -> Unit) {
         if (now < discoveryRefreshAt) return
         discoveryRefreshAt = now + discoveryRefreshDelay
@@ -509,6 +518,9 @@ internal object BridgeRuntime {
         listener(snapshot)
         if (startingPresentation) mediaPresentationWake.get()?.resetPresentation()
         else if (firstUiObserver) mediaPresentationWake.get()?.wakeVisibleRemoteMedia()
+        // The service can now be sleeping until a hidden recovery deadline.
+        // Restore ordinary foreground cadence without waiting for a peer event.
+        if (firstUiObserver && hasUiObservers && desiredLink != null) discovery?.requestForegroundPoll()
     }
 
     fun remove(listener: (BridgeSnapshot) -> Unit) {

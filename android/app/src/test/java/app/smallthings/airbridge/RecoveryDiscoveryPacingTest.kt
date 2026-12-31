@@ -97,6 +97,29 @@ class RecoveryDiscoveryPacingTest {
     }
 
     @Test
+    fun cacheMissExposesOnlyTheTimedDeadlineAndNeverBlocksEarlierPeerSignal() {
+        val link = link()
+        var refreshes = 0
+        var reads = 0
+        fun missing(now: Long) = link.prepareRecoveryOffer(now, { refreshes++ }, { reads++; emptyList() })
+        assertNull(link.nextRecoveryCheckAt(0L))
+        assertNull(missing(0L))
+        assertEquals(1_000L, link.nextRecoveryCheckAt(0L))
+        assertNull(missing(1_000L))
+        assertEquals(3_000L, link.nextRecoveryCheckAt(1_000L))
+        assertNull(missing(3_000L))
+        assertEquals(7_000L, link.nextRecoveryCheckAt(3_000L))
+        // A real cache-change wake may arrive at any time. Do not promote the
+        // refresh deadline to the offer stagger, or wait until the refresh.
+        assertEquals(saved, link.prepareRecoveryOffer(3_050L, { error("Not a timed refresh") }, { reads++; listOf(saved) }))
+        assertTrue(link.retryAt in 3_550L..3_699L)
+        assertEquals(link.retryAt, link.nextRecoveryCheckAt(3_050L))
+        assertNull(link.prepareRecoveryOffer(3_051L, { error("Stagger") }, { error("Stagger") }))
+        assertEquals(3, refreshes)
+        assertEquals(4, reads)
+    }
+
+    @Test
     fun stableTransportResetsIndependentBrowseBackoff() {
         val link = link()
         var refreshes = 0

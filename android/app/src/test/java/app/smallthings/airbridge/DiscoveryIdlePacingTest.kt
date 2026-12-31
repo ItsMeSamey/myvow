@@ -27,6 +27,24 @@ class DiscoveryIdlePacingTest {
         }
     }
 
+    @Test fun onlyHiddenSettledRecoveryWithAFutureDeadlineMayWait() {
+        for (bits in 0..255) {
+            fun flag(i: Int) = bits and (1 shl i) != 0
+            val eligible = DiscoveryIdlePacing.recoveryEligible(flag(0), flag(1), flag(2), flag(3),
+                flag(4), flag(5), flag(6), flag(7), 8_000L, 100L)
+            // desired + settled, no activity, observer, prompt, offer or audio owner.
+            assertEquals(bits == 132, eligible)
+            assertEquals(if (bits == 132) 7_900L else 350L,
+                DiscoveryIdlePacing.delay(100L, 30_000L, 8_000L, eligible, true))
+            assertEquals(350L, DiscoveryIdlePacing.delay(100L, 30_000L, 8_000L, eligible, false))
+        }
+        for (deadline in listOf(null, 99L, 100L)) {
+            assertEquals(false, DiscoveryIdlePacing.recoveryEligible(false, false, true, false,
+                false, false, false, true, deadline, 100L))
+        }
+        assertEquals(2_000L, DiscoveryIdlePacing.delay(100L, 2_100L, 8_000L, true, true))
+    }
+
     @Test fun actualPolicyCounterOverOneAwakeHour() {
         fun count(idle: Boolean, healthy: Boolean): Int {
             var now = 0L

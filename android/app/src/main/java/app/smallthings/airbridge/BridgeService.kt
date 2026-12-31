@@ -384,9 +384,15 @@ class BridgeService : Service() {
                 desired = BridgeRuntime.desiredLink != null, incoming = BridgeRuntime.incoming != null,
                 consent = BridgeRuntime.consentOfferId != null, recovery = recoveryOffer != null,
                 audioBusy = audioBusy(), settled = settled)
+            val at = SystemClock.elapsedRealtime()
+            val recoveryIdle = DiscoveryIdlePacing.recoveryEligible(
+                uiOwner = BridgeRuntime.listenerOwner != null, uiObserved = BridgeRuntime.hasUiObservers,
+                desired = BridgeRuntime.desiredLink != null, incoming = BridgeRuntime.incoming != null,
+                consent = BridgeRuntime.consentOfferId != null, recovery = recoveryOffer != null,
+                audioBusy = audioBusy(), settled = settled, retryAt = retryAt, now = at)
             val delay = DiscoveryIdlePacing.delay(
-                now = SystemClock.elapsedRealtime(), heartbeatAt = nextListenerHeartbeatMs,
-                retryAt = retryAt, bootIdle = bootIdle, signalHealthy = controller.signalHealthy)
+                now = at, heartbeatAt = nextListenerHeartbeatMs,
+                retryAt = retryAt, deadlineWait = bootIdle || recoveryIdle, signalHealthy = controller.signalHealthy)
             discoverySchedule.replace(delay)
         }
     }
@@ -433,7 +439,7 @@ class BridgeService : Service() {
         try {
             // Resolve the saved public identity through discovery again; never reuse the old address.
             val peer = desired.prepareRecoveryOffer(now, controller::refresh, controller::devices)
-                ?: return desired.retryAt.takeIf { it > now }
+                ?: return desired.nextRecoveryCheckAt(now)
             val mode = if (desired.agreed) RecoveryOfferMode.RESUME_LINK else RecoveryOfferMode.REQUEST_CONSENT
             diagnostics.event(DiagnosticEvent.RECOVERY_OFFER_ATTEMPT, desired.retiredAudioSession)
             val id = if (mode == RecoveryOfferMode.RESUME_LINK) controller.reconnect(peer) else controller.offer(peer)

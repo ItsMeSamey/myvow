@@ -142,6 +142,14 @@ internal class DiscoveryController(context: Context) {
         }
     }
 
+    /** Same owner-scoped wake path as a native discovery change. Posting avoids
+     * reentering an activity's initial observer callback. An old controller or
+     * closed/replaced registration cannot invoke its previous owner. */
+    fun requestForegroundPoll() {
+        val owner = onChanged ?: return
+        main.post { if (isOpen && onChanged === owner) owner(this) }
+    }
+
     fun refresh() = NativeDiscovery.refresh(handle)
 
     fun checkListening() = NativeDiscovery.checkListening(handle)

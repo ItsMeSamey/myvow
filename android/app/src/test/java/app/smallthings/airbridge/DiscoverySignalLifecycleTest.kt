@@ -120,6 +120,49 @@ class DiscoverySignalLifecycleTest {
             assertEquals(!healthy || !busy || observers, DiscoveryIdlePacing.dispatchSignal(healthy, busy, observers))
         }
     }
+    @Test fun hiddenRecoveryDeadlineYieldsToSignalForegroundAndOwnerRetirement() {
+        var next: Long? = null
+        val schedule = DiscoveryPollSchedule(cancelPending = { next = null }, post = {
+            assertNull(next)
+            next = it
+        })
+        val signal = DiscoverySignalOwner<Endpoint> { }
+        val original = Endpoint(9)
+        signal.install(original, {}, {})
+        val link = DesiredLink(NearbyDevice("peer", "Peer"), SessionPlan(null, true), true, true)
+        var foreground = false
+        var peerFound = false
+        var reads = 0
+        fun poll(now: Long) {
+            val peer = link.prepareRecoveryOffer(now, {}, {
+                reads++
+                if (peerFound) listOf(link.device) else emptyList()
+            })
+            val deadline = if (peer == null) link.nextRecoveryCheckAt(now) else null
+            val idle = DiscoveryIdlePacing.recoveryEligible(foreground, foreground, true,
+                false, false, peer != null, false, true, deadline, now)
+            schedule.replace(DiscoveryIdlePacing.delay(now, 30_000L, deadline, idle, signal.healthy))
+        }
+        poll(0L)
+        assertEquals(1_000L, next)
+        // Foreground's owned callback follows the exact same schedule.changed
+        // admission as a genuine signal; no old slow timer survives.
+        foreground = true
+        schedule.changed { poll(10L) }
+        assertEquals(350L, next)
+        foreground = false
+        schedule.changed { poll(20L) }
+        assertEquals(980L, next)
+        peerFound = true
+        assertTrue(signal.dispatch(original, { true }, { true }, { schedule.changed { poll(100L) } }))
+        assertEquals(350L, next)
+        assertEquals(4, reads)
+        signal.close()
+        schedule.cancel()
+        assertNull(next)
+        assertFalse(signal.dispatch(original, { true }, { fail("Retired reader"); false }, { fail("Retired wake") }))
+    }
+
     @Test fun finalQueuedEventsReachPostedObserverBeforeRestartWithoutReservationReplay() {
         val previousObserver = BridgeRuntime.onDiscoveryChanged
         val previousEvents = BridgeRuntime.clearDiscoveryEvents()
