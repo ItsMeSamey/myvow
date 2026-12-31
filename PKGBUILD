@@ -1,7 +1,7 @@
 pkgname=itsmesamey.myvow
 pkgver=0.1.0
 epoch=1
-pkgrel=17
+pkgrel=18
 pkgdesc='Qt audio bridge for Linux and Android'
 arch=(x86_64)
 url=https://github.com/ItsMeSamey/myvow
@@ -48,10 +48,14 @@ build() {
   unset CFLAGS CXXFLAGS RUSTFLAGS
   # opus_packet_has_lbrr requires Opus 1.5 or newer; reject missing build ABI.
   pkg-config --atleast-version=1.5 opus || return 1
-  # Pack relative relocations only in the final executable; do not rebuild
-  # dependencies with new global flags or change the codec/optimization profile.
-  # glibc 2.36+ provides the required GLIBC_ABI_DT_RELR loader contract.
-  cargo rustc --locked --release -p airbridge-desktop --bin myvow -- \
+  # Desktop release only: ThinLTO and one codegen unit can reduce duplicated
+  # generic code across the Rust dependency graph while retaining speed
+  # optimization and real panic recovery. Android's profile is unchanged.
+  # Pack relative relocations only in the final executable; glibc 2.36+
+  # supplies the GLIBC_ABI_DT_RELR loader contract.
+  CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_PANIC=unwind \
+    cargo rustc --locked --release -p airbridge-desktop --bin myvow -- \
       -C link-arg=-Wl,-z,pack-relative-relocs || return 1
   # Do not silently accept bundled/incorrect linkage when building Arch.
   local needed
