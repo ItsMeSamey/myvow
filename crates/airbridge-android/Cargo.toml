@@ -11,4 +11,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 airbridge-core = { path = "../airbridge-core", features = ["audio-latency", "receive-burst-diagnostics"] }
+crc32fast = "1"
 jni = { version = "0.21.1", default-features = false }

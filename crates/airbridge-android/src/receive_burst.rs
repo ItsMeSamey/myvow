@@ -48,7 +48,7 @@ fn archive_with_bounds(
         }
         output.push_str(" complete=1\n");
     }
-    let checksum = crc32(output.as_bytes());
+    let checksum = crc32fast::hash(output.as_bytes());
     writeln!(output, "version=1 event=rx_burst_end {identity} event_count={count} chunk_count={chunks} archive_crc32={checksum} complete=1").ok()?;
     if output.len() > MAX_BYTES || output.lines().any(|line| line.len() >= MAX_LINE) {
         return None;
@@ -149,19 +149,45 @@ fn callback_archive(burst: &ReceiveBurst, identity: &str, parent_crc: u32) -> Op
     for (position, fields) in claims.into_iter().rev() {
         output.insert_str(position, &fields);
     }
-    let checksum = crc32(output.as_bytes());
+    let checksum = crc32fast::hash(output.as_bytes());
     writeln!(output, "{footer}{checksum} complete=1").ok()?;
     (output.len() <= MAX_BYTES && output.lines().all(|line| line.len() < MAX_LINE))
         .then_some(output)
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut checksum = u32::MAX;
-    for &byte in bytes {
-        checksum ^= u32::from(byte);
-        for _ in 0..8 {
-            checksum = (checksum >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(checksum & 1));
-        }
-    }
-    !checksum
+#[test]
+fn archive_checksums_match_zlib_including_newlines() {
+    use airbridge_core::{ReceiveBurstAuthorization, ReceiveBurstScope, RenderEvidence};
+    let burst = ReceiveBurst {
+        authorization: ReceiveBurstAuthorization {
+            process_start_ms: 1,
+            process_start_ns: 2,
+            audio_session: 3,
+            expires_monotonic_ns: 9,
+            scope: ReceiveBurstScope { route: 4, link_generation: 7, authorization_generation: 8 },
+        },
+        route: 4,
+        generation: 5,
+        serial: 6,
+        trigger: std::time::Instant::now(),
+        trigger_index: 0,
+        window_us: 100,
+        words: vec![12, 34],
+        repair: Default::default(),
+        render: Some(RenderEvidence {
+            trigger_us: 0,
+            retained_us: None,
+            rows: vec![],
+            polls: vec![],
+            overwritten: 0,
+            missing: 0,
+            truncated: 0,
+            poll_missing: 0,
+            poll_truncated: 0,
+        }),
+    };
+    let output = archive_with_bounds(&burst, 1, 2, 3, (10, 11)).unwrap();
+    assert!(output.contains("archive_crc32=157282753 complete=1"));
+    assert!(output.contains("parent_crc32=157282753 callback_count=0"));
+    assert!(output.contains("poll_count=0 crc32=2797795760 complete=1"));
 }

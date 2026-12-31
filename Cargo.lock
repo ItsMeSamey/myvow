@@ -23,6 +23,7 @@ name = "airbridge-android"
 version = "0.1.0"
 dependencies = [
  "airbridge-core",
+ "crc32fast",
  "jni",
 ]
 
