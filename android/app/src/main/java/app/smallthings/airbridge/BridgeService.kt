@@ -204,14 +204,17 @@ class BridgeService : Service() {
             return
         }
         publishDiscoveryReady(BridgeSnapshot())
-        main.post(discoveryPoll)
+        discoverySchedule.replace(0)
     }
 
     private fun openBootListener() {
         if (BridgeRuntime.listenerOwner == null || destroyed || listenerStopping) return
         BridgeRuntime.openBootListener = null
         // The UI is now foreground. Only now may normal saved-peer restoration run.
-        if (!listenerRestarting) publishDiscoveryReady(BridgeRuntime.snapshot)
+        if (!listenerRestarting) {
+            publishDiscoveryReady(BridgeRuntime.snapshot)
+            discoverySchedule.takeover()
+        }
     }
 
     private fun publishDiscoveryReady(snapshot: BridgeSnapshot) {
@@ -239,10 +242,9 @@ class BridgeService : Service() {
         controller.open { owner ->
             // An established background link already answers discovery on its regular poll.
             if (discovery === owner && !destroyed && !listenerStopping &&
-                (!audioBusy() || BridgeRuntime.hasUiObservers)
+                DiscoveryIdlePacing.dispatchSignal(owner.signalHealthy, audioBusy(), BridgeRuntime.hasUiObservers)
             ) {
-                main.removeCallbacks(discoveryPoll)
-                pollDiscovery(nearbyChanged = true)
+                discoverySchedule.changed { pollDiscovery(nearbyChanged = true) }
             }
         }
         BridgeRuntime.discovery = controller
@@ -253,17 +255,22 @@ class BridgeService : Service() {
     }
 
     private val discoveryPoll = Runnable { pollDiscovery() }
+    private val discoverySchedule = DiscoveryPollSchedule(
+        cancelPending = { main.removeCallbacks(discoveryPoll) },
+        post = { delay -> main.postDelayed(discoveryPoll, delay) })
+
     private val discoveryRestart = Runnable { restartDiscovery() }
 
     private fun audioBusy() = active || audioStopping || BridgeRuntime.pending != null
 
     private fun pollDiscovery(nearbyChanged: Boolean = false) {
         val controller = discovery ?: return
-        if (destroyed || listenerStopping) return
+        if (destroyed || listenerStopping || discoverySchedule.deliveringFinal(controller)) return
         wakePreferenceEdits()
         val readRetry = selectionReadRetryAt
+        var stopsSettled = false
         if (readRetry == null) {
-            connectionSelection.retryStops()
+            stopsSettled = connectionSelection.retryStops()
             val snapshot = BridgeRuntime.snapshot
             if (publishedSelectionWarning != null && connectionSelection.restoreWarning == null) {
                 if (snapshot.discoveryError == publishedSelectionWarning) publish(snapshot.copy(discoveryError = null))
@@ -343,6 +350,21 @@ class BridgeService : Service() {
             }
             BridgeRuntime.queueDiscoveryEvent(event)
         }
+        if (discovery !== controller || destroyed || listenerStopping) return
+        if (events.isNotEmpty()) {
+            // Empty JNI drains already check health. For a failed nonempty
+            // drain, the UI observer posts its event consumption onto main.
+            // Give that turn the old owner/queue before restart clears them.
+            try {
+                controller.checkListening()
+            } catch (error: Exception) {
+                deferDiscoveryFailure(controller, error)
+                return
+            } catch (error: LinkageError) {
+                deferDiscoveryFailure(controller, error)
+                return
+            }
+        }
         if (!audioBusy() && !BridgeRuntime.needsListener) {
             stopListening()
             return
@@ -354,10 +376,29 @@ class BridgeService : Service() {
         }
         if (nearbyChanged || events.isNotEmpty()) BridgeRuntime.onDiscoveryChanged?.invoke()
         if (!listenerStopping) {
-            val delay = retryAt?.let { (it - SystemClock.elapsedRealtime()).coerceIn(0L, DISCOVERY_POLL_MS) }
-                ?: DISCOVERY_POLL_MS
-            main.postDelayed(discoveryPoll, delay)
+            val settled = stopsSettled && selectionReadRetryAt == null &&
+                !preferenceWork.isRetiring() && !preferenceEdits.hasUnfinished() &&
+                !hasRetainedPreferences.get() && !retainedPreferenceWake.get()
+            val bootIdle = DiscoveryIdlePacing.eligible(
+                bootOwner = BridgeRuntime.openBootListener != null, uiOwner = BridgeRuntime.listenerOwner != null,
+                desired = BridgeRuntime.desiredLink != null, incoming = BridgeRuntime.incoming != null,
+                consent = BridgeRuntime.consentOfferId != null, recovery = recoveryOffer != null,
+                audioBusy = audioBusy(), settled = settled)
+            val delay = DiscoveryIdlePacing.delay(
+                now = SystemClock.elapsedRealtime(), heartbeatAt = nextListenerHeartbeatMs,
+                retryAt = retryAt, bootIdle = bootIdle, signalHealthy = controller.signalHealthy)
+            discoverySchedule.replace(delay)
         }
+    }
+
+    private fun deferDiscoveryFailure(controller: DiscoveryController, error: Throwable) {
+        discoverySchedule.deferFailure(
+            owner = controller,
+            isCurrent = { discovery === controller && !destroyed && !listenerStopping },
+            notifyObserver = { BridgeRuntime.onDiscoveryChanged?.invoke() },
+            postAfterObserver = { finish -> main.post { finish() } },
+            cleanup = { discoveryPollFailed(error) },
+        )
     }
 
     private fun rejectOffer(controller: DiscoveryController, id: String, busy: Boolean) {
@@ -501,7 +542,7 @@ class BridgeService : Service() {
         }
         listenerRestarting = false
         publishDiscoveryReady(BridgeRuntime.snapshot)
-        main.post(discoveryPoll)
+        discoverySchedule.replace(0)
     }
 
     private fun refreshOfferNotification() {
@@ -2545,8 +2586,7 @@ class BridgeService : Service() {
                     if (next === desired && !next.initiated) next.retryLater(SystemClock.elapsedRealtime())
                     refreshNotification("Reconnecting to ${next.device.name}", foregroundType)
                     publish(BridgeSnapshot())
-                    main.removeCallbacks(discoveryPoll)
-                    main.post(discoveryPoll)
+                    discoverySchedule.replace(0)
                 } else {
                     endDesiredLink()
                 }
@@ -2572,7 +2612,7 @@ class BridgeService : Service() {
     }
 
     private fun closeDiscovery(restarting: Boolean = false) {
-        main.removeCallbacks(discoveryPoll)
+        discoverySchedule.cancel()
         main.removeCallbacks(discoveryRestart)
         recoveryOffer = null
         BridgeRuntime.incoming = null
@@ -2836,7 +2876,6 @@ class BridgeService : Service() {
         private const val TAG = "BridgeService"
         private const val AUDIO_DIAGNOSTICS_TAG = "VOWAudio"
         private const val LISTENER_HEARTBEAT_MS = 30_000L
-        private const val DISCOVERY_POLL_MS = 350L
         private const val DISCOVERY_RESTART_MS = 2_000L
         private const val STATS_READ_RETRY_MS = 100L
         private const val CAPTURE_REPLACEMENT_COOLDOWN_MS = 2_000L

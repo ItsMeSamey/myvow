@@ -6,7 +6,9 @@ internal object NativeDiscovery {
     }
 
     @JvmStatic external fun start(name: String, port: Int, preferHost: Boolean, pairingDirectory: String): Long
-    @JvmStatic external fun setChangeListener(handle: Long, listener: Runnable)
+    /** Synchronously duplicates a writer retained by its ParcelFileDescriptor owner. */
+    @JvmStatic external fun setChangeSocket(handle: Long, writer: Int)
+    @JvmStatic external fun checkListening(handle: Long)
     @JvmStatic external fun refresh(handle: Long)
     /** Persistent public device identity; never contains pairing key material. */
     @JvmStatic external fun localId(handle: Long): String

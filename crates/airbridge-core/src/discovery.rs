@@ -386,6 +386,8 @@ fn spawn_discovery(
                             });
                         }
                         eprintln!("Discovery worker stopped: {error}");
+                        // A listener with no pending handshake must observe terminal worker failure too.
+                        shared.changes.mark();
                         shared.changes.deliver();
                     }
                 }
@@ -582,6 +584,29 @@ impl Discovery {
         self.shared.changes.signal()
     }
 
+    /// A separate, level-triggered consumer wake socket. The consumer owns and
+    /// registers its reader first; it never drains the worker eventfd.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn set_change_socket(&self, writer: std::os::unix::net::UnixStream) -> io::Result<()> {
+        writer.set_nonblocking(true)?;
+        let writer = Mutex::new(Some(writer));
+        self.set_change_listener(move || {
+            let mut writer = writer.lock().unwrap();
+            if let Some(socket) = writer.as_ref() {
+                if signal_consumer(socket).is_err() {
+                    // A failed send must not leave a healthy-looking idle consumer.
+                    // Closing our sole writer wakes the reader with EOF/HUP.
+                    writer.take();
+                }
+            }
+        })
+    }
+
+    /// Separate from draining events so a final failed offer still reaches its owner.
+    pub fn check_status(&self) -> io::Result<()> {
+        self.shared.check_listening()
+    }
+
     /// Schedule a fresh browse on the current discovery service.
     pub fn refresh(&self) -> io::Result<()> {
         self.shared.check_listening()?;
@@ -745,6 +770,19 @@ impl Discovery {
 
     pub fn poll(&self) -> Vec<Event> {
         self.shared.events.lock().unwrap().drain(..).collect()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn signal_consumer(socket: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    use rustix::{io::Errno, net::{send, SendFlags}};
+    loop {
+        match send(socket, &[1], SendFlags::NOSIGNAL) {
+            Ok(1) | Err(Errno::AGAIN) => return Ok(()), // already readable
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(io::Error::other("Discovery consumer short write")),
+        }
     }
 }
 
@@ -1310,6 +1348,131 @@ mod tests {
         assert_eq!(combined.to_string(), "primary startup error; mDNS startup cleanup unconfirmed: waiting for shutdown acknowledgement: timed out");
         let rejected = Err(io::Error::other(format!("requesting shutdown: {}", mdns_sd::Error::Again)));
         assert_eq!(startup_cleanup_error(primary(), rejected).to_string(), "primary startup error; mDNS startup cleanup unconfirmed: requesting shutdown: try again");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn consumer_socket_fixture(discovery: &Discovery) -> std::os::unix::net::UnixStream {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        discovery.set_change_socket(writer).unwrap();
+        reader
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_consumer_socket_delivers_event_queued_before_registration() {
+        use std::io::Read;
+        use rustix::event::{poll, PollFd, PollFlags};
+        let discovery = start_readiness_fixture("Consumer registration");
+        discovery.shared.event(Event::Incoming(Offer {
+            id: "pre-registration".into(),
+            device: Device { id: "peer".into(), name: "Peer".into(), kind: DeviceKind::Unknown },
+            remembered: false, recovering: false,
+        }));
+        let mut reader = consumer_socket_fixture(&discovery);
+        assert!(poll(&mut [PollFd::new(&reader, PollFlags::IN)], 1000).unwrap() > 0);
+        assert!(reader.read(&mut [0u8;64]).unwrap() > 0);
+        assert!(matches!(&discovery.poll()[..], [Event::Incoming(offer)] if offer.id == "pre-registration"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_consumer_socket_saturates_without_losing_readiness_and_peer_close_is_safe() {
+        use std::io::Read;
+        let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        writer.set_nonblocking(true).unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&writer, 4096).unwrap();
+        for _ in 0..4096 { signal_consumer(&writer).unwrap(); }
+        let mut bytes = [0u8; 1024];
+        let mut drained = 0;
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(n) if n > 0 => drained += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                result => panic!("unexpected read: {result:?}"),
+            }
+        }
+        assert!(drained > 0 && drained < 4096);
+        signal_consumer(&writer).unwrap();
+        assert_eq!(reader.read(&mut bytes).unwrap(), 1);
+        drop(reader);
+        assert!(signal_consumer(&writer).is_err()); // MSG_NOSIGNAL, process survives
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_consumer_socket_idle_readiness_failure_wakes_after_quiescence() {
+        use std::io::Read;
+        use rustix::event::{poll, PollFd, PollFlags};
+        let discovery = start_readiness_fixture("Consumer readiness failure");
+        let prior = discovery.shared.changes.stats.waits.load(Ordering::Acquire);
+        let mut reader = consumer_socket_fixture(&discovery);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut bytes = [0; 64];
+        // Require an actual post-registration worker wait, an empty dirty flag
+        // and a quiescent consumer socket, not just a fixed sleep.
+        loop {
+            assert!(Instant::now() < deadline);
+            match reader.read(&mut bytes) {
+                Ok(n) if n > 0 => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
+                result => panic!("unexpected read: {result:?}"),
+            }
+            if discovery.shared.changes.stats.waits.load(Ordering::Acquire) > prior &&
+                !discovery.shared.changes.dirty.load(Ordering::Acquire) &&
+                poll(&mut [PollFd::new(&reader, PollFlags::IN)], 100).unwrap() == 0 {
+                break;
+            }
+            let _ = poll(&mut [PollFd::new(&reader, PollFlags::IN)], 10).unwrap();
+        }
+        assert!(discovery.shared.pending.lock().unwrap().is_none());
+        discovery.shared.changes.wake.as_ref().unwrap().record_failure(
+            &io::Error::other("idle discovery consumer fixture failure"));
+        discovery.shared.changes.signal().unwrap();
+        assert!(poll(&mut [PollFd::new(&reader, PollFlags::IN)], 1000).unwrap() > 0);
+        assert!(reader.read(&mut bytes).unwrap() > 0);
+        assert_eq!(discovery.check_status().unwrap_err().to_string(), "idle discovery consumer fixture failure");
+        assert!(discovery.poll().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn discovery_consumer_socket_observes_real_idle_daemon_death_without_pending_offer() {
+        use std::io::Read;
+        use rustix::event::{poll, PollFd, PollFlags};
+        let discovery = start_readiness_fixture("Consumer idle daemon termination");
+        let mut reader = consumer_socket_fixture(&discovery);
+        assert!(discovery.shared.pending.lock().unwrap().is_none());
+        assert_eq!(discovery.daemon.shutdown().unwrap().recv_timeout(Duration::from_secs(1)).unwrap(), DaemonStatus::Shutdown);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut wakes = 0;
+        loop {
+            assert!(Instant::now() < deadline);
+            assert!(poll(&mut [PollFd::new(&reader, PollFlags::IN)], 1000).unwrap() > 0);
+            let mut bytes = [0; 64];
+            if let Ok(n) = reader.read(&mut bytes) { wakes += n; }
+            if let Err(error) = discovery.check_status() {
+                assert!(error.to_string().contains("daemon has shut down"));
+                break;
+            }
+        }
+        assert!(wakes > 0);
+        assert!(discovery.poll().is_empty());
+        drop(discovery);
+        // The writer is owned by the callback; closing the discovery closes it.
+        let eof_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            assert!(Instant::now() < eof_deadline);
+            match reader.read(&mut [0u8;64]) {
+                Ok(0) => break,
+                Ok(_) => {},
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(poll(&mut [PollFd::new(&reader, PollFlags::IN)], 100).unwrap() > 0);
+                },
+                result => panic!("unexpected read: {result:?}"),
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

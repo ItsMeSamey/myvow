@@ -5,9 +5,21 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.MessageQueue
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
+
+// Bionic sys/socket.h MSG_DONTWAIT; not exposed by the public OsConstants API.
+// Unlike fcntlInt (API 30), recvfrom is API 21 and this flag is per call.
+internal inline fun receiveDiscoveryWake(
+    fd: java.io.FileDescriptor,
+    bytes: ByteArray,
+    receive: (java.io.FileDescriptor, ByteArray, Int, Int, Int, java.net.InetSocketAddress?) -> Int,
+): Int = receive(fd, bytes, 0, bytes.size, 0x40, null)
 
 /** All operations are serialized on the main thread. The native worker handles network I/O. */
 internal class DiscoveryController(context: Context) {
@@ -29,14 +41,67 @@ internal class DiscoveryController(context: Context) {
     var savedOutgoingExchange: SavedOutgoingExchange? = null
 
     private val main = Handler(Looper.getMainLooper())
-    private val changeQueued = AtomicBoolean()
     private var onChanged: ((DiscoveryController) -> Unit)? = null
-    private val deliverChange = Runnable {
-        changeQueued.set(false)
-        if (isOpen) onChanged?.invoke(this)
+    private val wakeBytes = ByteArray(64)
+    private val signal = DiscoverySignalOwner<ParcelFileDescriptor>(::retireSignal)
+    val signalHealthy: Boolean get() = signal.healthy
+
+    private fun installSignal() {
+        // Android owns both actual endpoints before registration, avoiding
+        // any raw native fd transfer or ParcelFileDescriptor.adoptFd leak.
+        val (reader, writer) = ParcelFileDescriptor.createSocketPair()
+        try {
+            signal.install(reader, register = {
+                val fd = reader.fileDescriptor
+                main.looper.queue.addOnFileDescriptorEventListener(
+                    fd, MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT,
+                ) { _, events ->
+                    val keep = signal.dispatch(reader, { isOpen }, drain = {
+                        val ready = events and MessageQueue.OnFileDescriptorEventListener.EVENT_ERROR == 0 &&
+                            drainSignal(reader)
+                        if (!ready) Log.w("VOWDiscovery", "Discovery wake socket closed; using periodic discovery updates.")
+                        ready
+                    }, changed = { onChanged?.invoke(this) })
+                    if (keep) MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT else 0
+                }
+            }, connect = {
+                NativeDiscovery.setChangeSocket(handle, writer.fd)
+            })
+        } finally {
+            // Native owns a CLOEXEC duplicate only after a successful connect.
+            try { writer.close() } catch (_: IOException) { /* ownership ended */ }
+        }
     }
-    private val nativeChange = Runnable {
-        if (changeQueued.compareAndSet(false, true)) main.post(deliverChange)
+
+    private fun drainSignal(owner: ParcelFileDescriptor): Boolean {
+        // Bound the work for a hostile/busy wake stream. A remaining byte stays
+        // level-triggered on the looper and is handled on its next turn.
+        repeat(4) {
+            while (true) {
+                try {
+                    if (receiveDiscoveryWake(owner.fileDescriptor, wakeBytes, Os::recvfrom) == 0) return false
+                    break
+                } catch (error: ErrnoException) {
+                    if (error.errno == OsConstants.EINTR) continue
+                    return error.errno == OsConstants.EAGAIN
+                } catch (_: IOException) {
+                    return false
+                } catch (_: RuntimeException) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun retireSignal(owned: ParcelFileDescriptor) {
+        try {
+            main.looper.queue.removeOnFileDescriptorEventListener(owned.fileDescriptor)
+        } catch (error: RuntimeException) {
+            Log.w("VOWDiscovery", "Could not detach a failed discovery wake socket.", error)
+        } finally {
+            try { owned.close() } catch (_: IOException) { /* descriptor ownership has ended */ }
+        }
     }
 
     private val applicationContext = context.applicationContext
@@ -64,10 +129,12 @@ internal class DiscoveryController(context: Context) {
             if (!isOpen) throw IOException("Could not start discovery.")
             this.onChanged = onChanged
             try {
-                NativeDiscovery.setChangeListener(handle, nativeChange)
+                installSignal()
             } catch (error: Exception) {
+                signal.close()
                 Log.w("VOWDiscovery", "Using periodic discovery updates.", error)
             } catch (error: LinkageError) {
+                signal.close()
                 Log.w("VOWDiscovery", "Using periodic discovery updates.", error)
             }
         } finally {
@@ -76,6 +143,8 @@ internal class DiscoveryController(context: Context) {
     }
 
     fun refresh() = NativeDiscovery.refresh(handle)
+
+    fun checkListening() = NativeDiscovery.checkListening(handle)
 
     fun localId(): String = NativeDiscovery.localId(handle)
 
@@ -115,12 +184,14 @@ internal class DiscoveryController(context: Context) {
         // A stopped activity can keep this controller until the next foreground scan.
         onChanged = null
         try {
-            if (isOpen) NativeDiscovery.stop(handle)
+            signal.close()
         } finally {
-            handle = 0
-            main.removeCallbacks(deliverChange)
-            changeQueued.set(false)
-            releaseLock()
+            try {
+                if (isOpen) NativeDiscovery.stop(handle)
+            } finally {
+                handle = 0
+                releaseLock()
+            }
         }
     }
 

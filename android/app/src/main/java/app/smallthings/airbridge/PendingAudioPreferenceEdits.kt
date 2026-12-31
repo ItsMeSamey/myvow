@@ -139,6 +139,9 @@ internal class PendingAudioPreferenceEdits(private val maximumKeys: Int = 64) {
     }
 
     @Synchronized
+    fun hasUnfinished(): Boolean = latest.isNotEmpty() || queued.isNotEmpty() || activeWake != null
+
+    @Synchronized
     fun schedulePending(): Wake? = schedulePendingLocked()
 
     /** Drain on the same serial worker during teardown without posting another turn. */

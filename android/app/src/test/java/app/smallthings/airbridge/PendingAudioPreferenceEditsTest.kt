@@ -17,6 +17,23 @@ class PendingAudioPreferenceEditsTest {
         peer: String = "peer", field: AudioPreferenceField = quality, value: Int = 80,
     ) = requireNotNull(submit(peer, "local", field, value, owner))
 
+    @Test fun unfinishedIncludesQueuedRunningAndFailedPostUntilRetired() {
+        val queue = PendingAudioPreferenceEdits()
+        assertFalse(queue.hasUnfinished())
+        val submitted = queue.add()
+        val wake = requireNotNull(submitted.wake)
+        assertTrue(queue.hasUnfinished())
+        assertTrue(queue.postFailed(wake))
+        assertTrue(queue.hasUnfinished())
+        val replacement = requireNotNull(queue.schedulePending())
+        assertSame(submitted.edit, queue.takeForWorker(replacement))
+        assertTrue(queue.hasUnfinished())
+        assertTrue(queue.finish(submitted.edit))
+        assertTrue(queue.hasUnfinished()) // worker turn still owns completion
+        assertNull(queue.finishWorkerTurn(replacement))
+        assertFalse(queue.hasUnfinished())
+    }
+
     @Test fun repeatedGesturesCoalesceWithoutPostingAnotherTurn() {
         val queue = PendingAudioPreferenceEdits()
         val first = queue.add(value = 40)

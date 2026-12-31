@@ -65,19 +65,19 @@ impl WakeFd {
     }
 
     /// Wait until UDP, an actor signal, an mDNS event, or the existing punch deadline.
-    fn wait(&self, udp: &UdpSocket, deadline: Instant) -> io::Result<bool> {
+    fn wait(&self, udp: &UdpSocket, deadline: Option<Instant>) -> io::Result<bool> {
         loop {
             if let Some(error) = self.failure() {
                 return Err(io::Error::other(error.to_owned()));
             }
             // Round up, so an early timeout never creates a sub-millisecond spin.
-            let timeout = i32::try_from(
+            let timeout = deadline.map_or(-1, |deadline| i32::try_from(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_nanos()
                     .div_ceil(1_000_000),
             )
-            .unwrap_or(i32::MAX);
+            .unwrap_or(i32::MAX));
             let mut fds = [
                 PollFd::new(udp, PollFlags::IN),
                 PollFd::new(&self.fd, PollFlags::IN),
@@ -140,7 +140,7 @@ pub(super) fn run(
     let mut cx = Context::from_waker(&waker);
     let mut receiver = Some(receiver);
     let mut receive = receiver.as_ref().map(|rx| rx.clone().into_recv_async());
-    let mut next_punch = Instant::now();
+    let mut next_punch = None;
     let mut udp_ready = false;
 
     while shared.listening.load(Ordering::Acquire) {
@@ -230,15 +230,35 @@ pub(super) fn run(
         if !shared.listening.load(Ordering::Acquire) {
             break;
         }
-        if Instant::now() >= next_punch {
-            shared.punch_discovered();
-            next_punch = Instant::now() + PUNCH_INTERVAL;
+        // mDNS resolution already punches changed endpoints immediately.
+        // With no discovered peers there is no destination, so the existing
+        // eventfd/mDNS/UDP readiness is the only wake source required.
+        let has_peers = !shared.peers.lock().unwrap().is_empty();
+        if !has_peers {
+            next_punch = None;
+        } else {
+            let now = Instant::now();
+            match next_punch {
+                None => next_punch = Some(now + PUNCH_INTERVAL),
+                Some(deadline) if now >= deadline => {
+                    #[cfg(test)]
+                    shared.changes.stats.punches.fetch_add(1, Ordering::Relaxed);
+                    shared.punch_discovered();
+                    next_punch = Some(Instant::now() + PUNCH_INTERVAL);
+                }
+                Some(_) => {}
+            }
         }
         if service_ready {
             continue;
         }
         #[cfg(test)]
-        shared.changes.stats.waits.fetch_add(1, Ordering::Relaxed);
+        {
+            shared.changes.stats.waits.fetch_add(1, Ordering::Relaxed);
+            if next_punch.is_none() {
+                shared.changes.stats.unbounded_waits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         udp_ready = wake.wait(&shared.control, next_punch)?;
     }
     Ok(())
@@ -249,6 +269,8 @@ pub(super) fn run(
 pub(super) struct WorkerStats {
     pub(super) waits: std::sync::atomic::AtomicUsize,
     pub(super) cpu_ns: std::sync::atomic::AtomicU64,
+    pub(super) punches: std::sync::atomic::AtomicUsize,
+    pub(super) unbounded_waits: std::sync::atomic::AtomicUsize,
     pub(super) paused_for_fixture: std::sync::atomic::AtomicBool,
     pub(super) search_stopped: std::sync::atomic::AtomicUsize,
     pub(super) rebrowse_attempts: std::sync::atomic::AtomicUsize,
@@ -280,18 +302,76 @@ mod tests {
         assert_eq!(poll(&mut fd, 1000).unwrap(), 1);
         assert!(fd[0].revents().contains(PollFlags::ERR));
         assert!(wake
-            .wait(&udp, Instant::now() + Duration::from_secs(1))
+            .wait(&udp, Some(Instant::now() + Duration::from_secs(1)))
             .unwrap());
         assert!(udp.take_error().unwrap().is_none());
-        assert!(!wake.wait(&udp, Instant::now()).unwrap());
+        assert!(!wake.wait(&udp, Some(Instant::now())).unwrap());
         let target = UdpSocket::bind(address).unwrap();
         target.send_to(b"valid", udp.local_addr().unwrap()).unwrap();
         assert!(wake
-            .wait(&udp, Instant::now() + Duration::from_secs(1))
+            .wait(&udp, Some(Instant::now() + Duration::from_secs(1)))
             .unwrap());
         let mut bytes = [0; 16];
         assert_eq!(udp.recv(&mut bytes).unwrap(), 5);
         assert_eq!(&bytes[..5], b"valid");
+    }
+
+    #[test]
+    fn no_peer_worker_has_no_punch_deadline_and_rearms_for_first_peer_only() {
+        use super::super::{Discovery, DiscoveryConfig, Peer, Packet, Kind, MAX_PACKET};
+        use std::thread;
+
+        let discovery = Discovery::start(DiscoveryConfig {
+            name: "No peer readiness fixture".into(), audio_port: 49760, prefer_host: false,
+        }).unwrap();
+        discovery.pause_browse_for_fixture().unwrap();
+        let shared = &discovery.shared;
+        let stats = &shared.changes.stats;
+        let until = |ready: &mut dyn FnMut() -> bool| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(Instant::now() < end, "worker readiness deadline");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert!(shared.peers.lock().unwrap().is_empty());
+        until(&mut || stats.unbounded_waits.load(Ordering::Relaxed) > 0);
+        let before = stats.punches.load(Ordering::Relaxed);
+        assert_eq!(before, 0);
+        // Longer than the old periodic deadline with no discovered destinations.
+        thread::sleep(PUNCH_INTERVAL + Duration::from_millis(150));
+        assert_eq!(stats.punches.load(Ordering::Relaxed), before);
+        assert!(shared.peers.lock().unwrap().is_empty());
+
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        peer.set_read_timeout(Some(PUNCH_INTERVAL + Duration::from_secs(1))).unwrap();
+        let public = [91u8; 32];
+        let id = super::super::hex(&public);
+        let mut device = shared.device.clone();
+        device.id = id.clone();
+        shared.peers.lock().unwrap().insert(id.clone(), Peer {
+            instance: id.clone(), device, public, addresses: vec![peer.local_addr().unwrap()],
+            supports_recovery: false,
+        });
+        // Synthetic owned map transition uses the same actor eventfd as the
+        // mDNS service handler. Existing real mDNS/offer tests stay mandatory.
+        shared.changes.mark();
+        shared.changes.signal().unwrap();
+        let mut bytes = [0u8; MAX_PACKET+1];
+        let (len, _) = peer.recv_from(&mut bytes).unwrap();
+        assert_eq!(Packet::decode(&bytes[..len]).unwrap().kind, Kind::Punch);
+        assert_eq!(stats.punches.load(Ordering::Relaxed), before+1);
+
+        let idle = stats.unbounded_waits.load(Ordering::Relaxed);
+        shared.peers.lock().unwrap().remove(&id).unwrap();
+        shared.changes.mark();
+        shared.changes.signal().unwrap();
+        until(&mut || stats.unbounded_waits.load(Ordering::Relaxed) > idle);
+        let retired = stats.punches.load(Ordering::Relaxed);
+        peer.set_read_timeout(Some(PUNCH_INTERVAL + Duration::from_millis(150))).unwrap();
+        assert!(matches!(peer.recv_from(&mut bytes).unwrap_err().kind(), io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut));
+        assert_eq!(stats.punches.load(Ordering::Relaxed), retired);
+        drop(discovery);
     }
 
     #[test]
@@ -300,7 +380,7 @@ mod tests {
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         wake.record_failure(&io::Error::other("synthetic descriptor failure"));
         let error = wake
-            .wait(&udp, Instant::now() + Duration::from_secs(2))
+            .wait(&udp, Some(Instant::now() + Duration::from_secs(2)))
             .unwrap_err();
         assert_eq!(error.to_string(), "synthetic descriptor failure");
     }

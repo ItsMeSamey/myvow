@@ -175,27 +175,38 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_localId(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_setChangeListener(
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_setChangeSocket(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    listener: JObject<'_>,
+    writer: jint,
 ) {
-    jni_call(env, (), |env| {
-        let vm = env.get_java_vm()?;
-        let listener = env.new_global_ref(listener)?;
+    use std::os::fd::BorrowedFd;
+    use std::os::unix::net::UnixStream;
+    jni_call(env, (), |_| {
+        if writer < 0 {
+            return Err(BridgeError::Input("Invalid discovery wake writer"));
+        }
+        // Kotlin retains its ParcelFileDescriptor for the complete synchronous
+        // call. Duplicate with CLOEXEC; Rust owns only the duplicate, never the
+        // caller's fd. No raw fd transfer or Java-adoption failure can leak it.
+        let owned = unsafe { BorrowedFd::borrow_raw(writer) }
+            .try_clone_to_owned().map_err(discovery_error)?;
         with_discovery(handle, |discovery| {
-            discovery
-                .set_change_listener(move || {
-                    if let Ok(mut env) = vm.attach_current_thread_as_daemon() {
-                        if env.call_method(&listener, "run", "()V", &[]).is_err() {
-                            // The periodic poll still drains queued work after a failed wakeup.
-                            let _ = env.exception_clear();
-                        }
-                    }
-                })
-                .map_err(discovery_error)
+            discovery.set_change_socket(UnixStream::from(owned)).map_err(discovery_error)
         })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_checkListening(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    jni_call(env, (), |_| {
+        with_discovery(handle, |discovery| discovery.check_status().map_err(|error|
+            BridgeError::Io(format!("Discovery worker stopped: {error}"))))
     })
 }
 
@@ -375,11 +386,15 @@ pub extern "system" fn Java_app_smallthings_airbridge_NativeDiscovery_poll(
 ) -> jobjectArray {
     jni_call(env, ptr::null_mut(), |env| {
         let mut registry = registry();
-        let events = registry
-            .active
-            .get(&handle)
-            .ok_or(BridgeError::Input("Discovery handle is not active"))?
-            .poll();
+        let discovery = registry.active.get(&handle)
+            .ok_or(BridgeError::Input("Discovery handle is not active"))?;
+        let events = discovery.poll();
+        if events.is_empty() {
+            // Empty is only healthy while the producer is still alive. Reuse
+            // this existing JNI turn; do not add a second idle JNI query.
+            discovery.check_status().map_err(|error|
+                BridgeError::Io(format!("Discovery worker stopped: {error}")))?;
+        }
         let now = Instant::now();
         registry
             .reservations
