@@ -7,6 +7,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaPositionClockTest {
+    @Test fun visibleTimelineWakesAtActualPixelOrSecondRatherThanVsync() {
+        val clock = MediaPositionClock()
+        clock.observe(MediaPositionSample("Track", 1L, 180_000L, 10_000L, true), 0L)
+        val pixel: (Long) -> Int = { (it * 1080L / 180_000L).toInt() }
+        assertEquals(167L, clock.delayUntilNextVisualChange(0L, 10_000L, pixelAt = pixel))
+        // Same visible bar, different width after relayout: the deadline must be recomputed.
+        assertEquals(334L, clock.delayUntilNextVisualChange(0L, 10_000L) {
+            (it * 540L / 180_000L).toInt()
+        })
+        // The elapsed label changes before the next pixel, when the bar is very narrow.
+        assertEquals(100L, clock.delayUntilNextVisualChange(900L, 10_900L) { 0 })
+        assertNull(clock.delayUntilNextVisualChange(900L, 10_900L, includeSeconds = false) { 0 })
+    }
+
+    @Test fun shortTracksRemainSmoothWithoutSubFrameCallbacks() {
+        val clock = MediaPositionClock()
+        clock.observe(MediaPositionSample("Short", 1L, 1_000L, 0L, true), 0L)
+        assertEquals(16L, clock.delayUntilNextVisualChange(0L, 0L) { it.toInt() })
+        assertNull(clock.delayUntilNextVisualChange(1_000L, 1_000L) { it.toInt() })
+    }
+
+    @Test fun pausedAndExpiredForecastsDoNotScheduleVisibleTimelineWork() {
+        val clock = MediaPositionClock()
+        clock.observe(MediaPositionSample("Track", 1L, 180_000L, 10_000L, false), 0L)
+        assertNull(clock.delayUntilNextVisualChange(0L, 10_000L) { it.toInt() })
+        clock.observe(MediaPositionSample("Track", 1L, 180_000L, 10_000L, true), 1_000L)
+        val expired = clock.positionAt(4_000L)!!
+        assertNull(clock.delayUntilNextVisualChange(4_000L, expired) { it.toInt() })
+    }
+
     private val duration = 34 * 60_000L
 
     private fun sample(position: Long?, playing: Boolean = true, title: String = "Test track", token: Long? = 7L) =

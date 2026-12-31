@@ -1,24 +1,30 @@
 package app.smallthings.airbridge
 
 import android.app.Application
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.SystemClock
 import android.view.View
+import android.widget.FrameLayout
 import java.io.File
 import java.nio.file.Path
 import java.time.Duration
 import kotlin.system.exitProcess
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.JUnitCore
 import org.junit.runner.Request
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Robolectric
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -81,6 +87,156 @@ class MetricGraphRenderFixture {
         assertTrue("Send and Error continue to the right", afterRestore.any(::blue) && afterRestore.any(::green))
     }
 
+    @Test fun graphFrameOwnershipFollowsLayoutVisibilityAndLatestObservation() {
+        val owner = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            val root = FrameLayout(owner.get()).apply { clipChildren = true }
+            val plot = ConnectionMetricGraph(owner.get(), Color.RED, Color.BLUE, Color.GREEN, Color.GRAY)
+            root.addView(plot, FrameLayout.LayoutParams(WIDTH, HEIGHT))
+            owner.get().setContentView(root)
+            root.measure(View.MeasureSpec.makeMeasureSpec(WIDTH, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(HEIGHT, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, WIDTH, HEIGHT)
+            assertTrue(plot.isAttachedToWindow)
+            assertTrue(plot.getLocalVisibleRect(Rect()))
+
+            // A direct reference to the actual private callback, not a simulated scheduling proxy.
+            val frame = ConnectionMetricGraph::class.java.getDeclaredField("redraw").apply {
+                isAccessible = true
+            }.get(plot) as Runnable
+            val handler = checkNotNull(plot.handler)
+            val viewShadow = shadowOf(plot)
+            val at = SystemClock.elapsedRealtime()
+            val initial = listOf(ConnectionMetricSample(at - 1000, errorRate = 5f),
+                ConnectionMetricSample(at, errorRate = 10f))
+            plot.bind(initial, receive = false, send = false, paused = false)
+            val firstRaster = raster(plot)
+            assertTrue("Visible live graph has an owned callback", handler.hasCallbacks(frame))
+
+            viewShadow.clearWasInvalidated()
+            plot.bind(initial, receive = false, send = false, paused = false)
+            assertFalse("Same history does not invalidate", viewShadow.wasInvalidated())
+            assertTrue(handler.hasCallbacks(frame))
+
+            val changed = initial + ConnectionMetricSample(at + 100, errorRate = 20f)
+            viewShadow.clearWasInvalidated()
+            plot.bind(changed, receive = false, send = false, paused = false)
+            assertTrue("New observations invalidate the visible graph", viewShadow.wasInvalidated())
+            val changedRaster = raster(plot)
+            assertFalse(pixels(firstRaster, 0, WIDTH).contentEquals(pixels(changedRaster, 0, WIDTH)))
+
+            // Parent relayout without a ScrollView or aggregate visibility change.
+            plot.layout(0, HEIGHT + 8, WIDTH, HEIGHT * 2 + 8)
+            root.viewTreeObserver.dispatchOnGlobalLayout()
+            assertFalse(plot.getLocalVisibleRect(Rect()))
+            assertFalse("Clipped graph cancels the callback", handler.hasCallbacks(frame))
+            val latest = changed + ConnectionMetricSample(at + 200, errorRate = 40f)
+            viewShadow.clearWasInvalidated()
+            plot.bind(latest, receive = false, send = false, paused = false)
+            assertFalse("Hidden observations don't invalidate", viewShadow.wasInvalidated())
+            assertFalse(handler.hasCallbacks(frame))
+            val dirty = ConnectionMetricGraph::class.java.getDeclaredField("tracesDirty").apply {
+                isAccessible = true
+            }
+            assertTrue("Latest paths remain deferred while hidden", dirty.getBoolean(plot))
+
+            plot.layout(0, 0, WIDTH, HEIGHT)
+            root.viewTreeObserver.dispatchOnGlobalLayout()
+            assertTrue(plot.getLocalVisibleRect(Rect()))
+            val resumedRaster = raster(plot)
+            assertFalse("Reentry renders the latest observation",
+                pixels(changedRaster, 0, WIDTH).contentEquals(pixels(resumedRaster, 0, WIDTH)))
+            assertFalse(dirty.getBoolean(plot))
+            assertTrue(handler.hasCallbacks(frame))
+
+            plot.bind(latest, receive = false, send = false, paused = true)
+            raster(plot)
+            assertFalse("Paused graph has no callback", handler.hasCallbacks(frame))
+            plot.bind(latest, receive = false, send = false, paused = false)
+            raster(plot)
+            assertTrue(handler.hasCallbacks(frame))
+            root.removeView(plot)
+            assertFalse("Detached graph cancels the callback", handler.hasCallbacks(frame))
+            listOf(firstRaster, changedRaster, resumedRaster).forEach { it.recycle() }
+        } finally {
+            owner.pause().stop().destroy()
+        }
+    }
+
+    @Test fun undrawnTrimsPreserveCrossingDashAndRouteGapOnReentry() {
+        val owner = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        try {
+            val root = FrameLayout(owner.get()).apply { clipChildren = true }
+            owner.get().setContentView(root)
+            fun layoutRoot() {
+                root.measure(View.MeasureSpec.makeMeasureSpec(WIDTH, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(HEIGHT, View.MeasureSpec.EXACTLY))
+                root.layout(0, 0, WIDTH, HEIGHT)
+            }
+            val route = Any()
+            val other = Any()
+            val origin = SystemClock.elapsedRealtime() + 1000L
+            fun reading(offset: Long, lower: Long, upper: Long, selected: Any): ConnectionMetricSample {
+                val at = origin + offset
+                val ns = at * 1_000_000L
+                val sample = requireNotNull(AudioLatencyReading.fromNative(longArrayOf(1, 1, 1,
+                    at, ns, ns, lower * 1_000_000L, upper * 1_000_000L, ns + 1_500_000_000L),
+                    LatencyDirection.SEND))
+                return ConnectionMetricSample(at, null, sample, sendRoute = selected)
+            }
+            val a = reading(0L, 30, 44, route)
+            val b = reading(400L, 52, 70, route)
+            val c = reading(900L, 28, 50, route)
+            val e = ConnectionMetricSample(origin + 31_100L)
+            val crops = mutableMapOf<Boolean, IntArray>()
+            for (hidden in listOf(false, true)) for (routeGap in listOf(false, true)) {
+                val d = reading(1300L, 64, 94, if (routeGap) other else route)
+                val first = listOf(a, b)
+                val middle = listOf(a, b, c, d)
+                val trimmed = listOf(d, e)
+                val reference = graph(owner.get())
+                val plot = graph(owner.get())
+                root.addView(plot, FrameLayout.LayoutParams(WIDTH, HEIGHT))
+                layoutRoot()
+                assertTrue(plot.isAttachedToWindow && plot.getLocalVisibleRect(Rect()))
+                reference.bind(first, receive = false, send = true, paused = false)
+                plot.bind(first, receive = false, send = true, paused = false)
+                raster(plot).recycle() // Establish only [a,b] knots in the real attached plot.
+                if (hidden) {
+                    plot.layout(0, HEIGHT + 8, WIDTH, HEIGHT * 2 + 8)
+                    root.viewTreeObserver.dispatchOnGlobalLayout()
+                    assertFalse(plot.getLocalVisibleRect(Rect()))
+                }
+                // Detached reference retains each observation, while the attached plot
+                // receives two binds without a draw (whether clipped or still visible).
+                reference.bind(middle, receive = false, send = true, paused = false)
+                plot.bind(middle, receive = false, send = true, paused = false)
+                reference.bind(trimmed, receive = false, send = true, paused = false)
+                plot.bind(trimmed, receive = false, send = true, paused = false)
+                if (hidden) {
+                    plot.layout(0, 0, WIDTH, HEIGHT)
+                    root.viewTreeObserver.dispatchOnGlobalLayout()
+                    assertTrue(plot.getLocalVisibleRect(Rect()))
+                }
+                val expected = raster(reference)
+                val actual = raster(plot)
+                val expectedCrop = pixels(expected, 0, LEFT_CROP)
+                val actualCrop = pixels(actual, 0, LEFT_CROP)
+                assertArrayEquals("Undrawn trim crossing/dash, hidden=$hidden routeGap=$routeGap",
+                    expectedCrop, actualCrop)
+                assertArrayEquals("Whole plot remains equivalent, hidden=$hidden routeGap=$routeGap",
+                    pixels(expected, 0, WIDTH), pixels(actual, 0, WIDTH))
+                if (!hidden) crops[routeGap] = expectedCrop
+                expected.recycle(); actual.recycle()
+                root.removeView(plot)
+            }
+            assertFalse("Fixture distinguishes actual crossing from an intervening route gap",
+                requireNotNull(crops[false]).contentEquals(requireNotNull(crops[true])))
+        } finally {
+            owner.pause().stop().destroy()
+        }
+    }
+
     private fun graph(context: Context) = ConnectionMetricGraph(
         context, Color.rgb(204, 17, 17), Color.rgb(0, 85, 192), Color.rgb(8, 116, 47), Color.GRAY,
     ).apply {
@@ -124,7 +280,7 @@ class MetricGraphRenderFixture {
 }
 
 fun main(args: Array<String>) {
-    require(args.size == 2)
+    require(args.size in 2..3)
     fun from(name: String, origin: String): Class<*> {
         val type = Class.forName("app.smallthings.airbridge.$name", false, ClassLoader.getSystemClassLoader())
         val jar = Path.of(type.protectionDomain.codeSource.location.toURI()).toRealPath()
@@ -135,9 +291,10 @@ fun main(args: Array<String>) {
         from(name, args[0])
     }
     val test = from("MetricGraphRenderFixture", args[1])
-    val result = JUnitCore().run(Request.method(test, "trimmingAQuietRouteChangePreservesDashedClipAndWithdrawnGap"))
+    val method = args.getOrElse(2) { "trimmingAQuietRouteChangePreservesDashedClipAndWithdrawnGap" }
+    val result = JUnitCore().run(Request.method(test, method))
     for (failure in result.failures) System.err.println(failure.trace)
-    println("MetricGraphRenderFixture.trimmingAQuietRouteChangePreservesDashedClipAndWithdrawnGap " +
+    println("MetricGraphRenderFixture.$method " +
         "tests=${result.runCount} failures=${result.failureCount} ignored=${result.ignoreCount}")
     exitProcess(if (result.wasSuccessful() && result.runCount == 1 && result.ignoreCount == 0) 0 else 1)
 }

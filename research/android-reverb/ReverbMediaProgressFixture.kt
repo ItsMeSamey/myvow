@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.ContextThemeWrapper
 import android.view.View
+import android.widget.SeekBar
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -19,6 +20,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import smallthingz.ui.reverb.ReverbEnvironment
@@ -74,6 +76,48 @@ class ReverbMediaProgressFixture {
             result.coverage.zip(phases).all { (actual, target) -> abs(actual - target) <= .12f } &&
                 result.coverage.zipWithNext().all { (a, b) -> a < b }
         })
+    }
+
+    @Test fun samePixelNativeProgressKeepsExactValueAndReadOnlyIdenticalMarkerDoesNotInvalidate() {
+        val context = ContextThemeWrapper(RuntimeEnvironment.getApplication(), smallthingz.ui.R.style.ReverbHostTheme)
+        val palette = ReverbEnvironment(context, false).forSettings().palette
+        val seek = VowMediaSeekBar(context, palette)
+        val passive = VowMediaProgress(context, palette)
+        fun layout(view: View, height: Int) {
+            view.measure(View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+            view.layout(0, 0, 200, height)
+        }
+        layout(seek, 48)
+        layout(passive, 6)
+        val width = seek.width - seek.paddingLeft - seek.paddingRight
+        seek.max = width * 10
+        val values = mutableListOf<Int>()
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                assertFalse(fromUser)
+                values += value
+            }
+        })
+        val samePixel = (width / 2) * 10
+        for (subpixel in listOf(2, 5, 8)) {
+            val expected = samePixel + subpixel
+            seek.progress = expected
+            assertEquals(expected, seek.progress)
+            assertEquals(width / 2, seek.visualProgressPixel(expected))
+        }
+        assertEquals(listOf(samePixel + 2, samePixel + 5, samePixel + 8), values)
+
+        // These two positive values share the true leading one-dp paint geometry.
+        passive.bind(.001f)
+        val passiveShadow = shadowOf(passive)
+        passiveShadow.clearWasInvalidated()
+        passive.bind(.002f)
+        assertFalse(passiveShadow.wasInvalidated())
+        passive.bind(.01f)
+        assertTrue(passiveShadow.wasInvalidated())
     }
 
     private fun sampleTrack(

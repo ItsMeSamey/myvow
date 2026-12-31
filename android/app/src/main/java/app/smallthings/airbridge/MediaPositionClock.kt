@@ -133,17 +133,36 @@ internal class MediaPositionClock {
 
     // Without a duration there is no bar to draw. Wake only when the integer time label
     // changes, using the same bounded, monotone forecast that renders the next label.
-    fun delayUntilNextSecond(nowMs: Long, position: Long): Long? {
+    fun delayUntilNextSecond(nowMs: Long, position: Long): Long? =
+        delayUntilChange(nowMs, minimumDelay = 1L) { it / 1_000 > position / 1_000 }
+
+    // Wake at a changed physical pixel or visible integer time label, not display refresh.
+    fun delayUntilNextVisualChange(
+        nowMs: Long,
+        position: Long,
+        includeSeconds: Boolean = true,
+        pixelAt: (Long) -> Int,
+    ): Long? {
+        if (!isAdvancing(nowMs, position)) return null
+        val pixel = pixelAt(position)
         val second = position / 1_000
+        // Short tracks may cross many pixels per frame. Avoid scheduling sub-frame work.
+        return delayUntilChange(nowMs, minimumDelay = 16L) { next ->
+            (includeSeconds && next / 1_000 != second) || pixelAt(next) != pixel
+        }
+    }
+
+    private fun delayUntilChange(nowMs: Long, minimumDelay: Long, changed: (Long) -> Boolean): Long? {
         var low = 1L
         var high = forecastBudgetMs - (nowMs - receivedAtMs)
-        fun reachedNextSecond(delay: Long) = (positionAt(nowMs + delay) ?: position) / 1_000 > second
-        if (high < low || !reachedNextSecond(high)) return null
+        val remaining = high
+        fun reached(delay: Long) = positionAt(nowMs + delay)?.let(changed) == true
+        if (high < low || !reached(high)) return null
         while (low < high) {
             val mid = low + (high - low) / 2
-            if (reachedNextSecond(mid)) high = mid else low = mid + 1
+            if (reached(mid)) high = mid else low = mid + 1
         }
-        return low
+        return low.coerceAtLeast(minimumDelay).coerceAtMost(remaining)
     }
 
     private companion object {
