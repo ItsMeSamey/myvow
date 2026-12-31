@@ -11,6 +11,26 @@ const MAX_DECODE_EDGE: u32 = 8192;
 const MAX_DECODE_PIXELS: u64 = 16_000_000;
 const JPEG_QUALITIES: [u8; 4] = [82, 65, 45, 30];
 
+fn rgb_thumbnail(rgb: &RgbImage, edge: u32) -> Option<DynamicImage> {
+    use fast_image_resize::{
+        images::{TypedImage, TypedImageRef},
+        pixels::U8x3,
+        FilterType, ResizeAlg, ResizeOptions, Resizer,
+    };
+    let (w, h) = rgb.dimensions();
+    let scale = f64::from(edge) / f64::from(w.max(h));
+    let scaled = |n| ((f64::from(n) * scale).round() as u32).max(1);
+    let (width, height) = (scaled(w), scaled(h));
+    let input = TypedImageRef::<U8x3>::from_buffer(w, h, rgb.as_raw()).ok()?;
+    let mut out = RgbImage::new(width, height);
+    let mut dest = TypedImage::<U8x3>::from_buffer(width, height, out.as_mut()).ok()?;
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Box));
+    Resizer::new()
+        .resize_typed(&input, &mut dest, &options)
+        .ok()?;
+    Some(DynamicImage::ImageRgb8(out))
+}
+
 pub(super) fn normalize(input: &[u8]) -> Option<Vec<u8>> {
     let format = if input.starts_with(b"\xff\xd8\xff") {
         ImageFormat::Jpeg
@@ -35,22 +55,29 @@ pub(super) fn normalize(input: &[u8]) -> Option<Vec<u8>> {
     let source = DynamicImage::from_decoder(decoder).ok()?;
     let edge = MAX_MEDIA_ARTWORK_EDGE as u32;
     let mut thumbnail = if width > edge || height > edge {
-        source.thumbnail(edge, edge)
+        source
+            .as_rgb8()
+            .and_then(|rgb| rgb_thumbnail(rgb, edge))
+            .unwrap_or_else(|| source.thumbnail(edge, edge))
     } else {
         source
     };
     thumbnail.apply_orientation(orientation);
 
-    let rgba = thumbnail.into_rgba8();
-    let rgb = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let [red, green, blue, alpha] = rgba.get_pixel(x, y).0;
-        let alpha = u16::from(alpha);
-        Rgb([red, green, blue].map(|channel| {
-            // Match the native thumbnail path's opaque background.
-            ((u16::from(channel) * alpha + 32 * (255 - alpha) + 127) / 255) as u8
-        }))
-    });
-
+    let rgb = match thumbnail {
+        DynamicImage::ImageRgb8(rgb) => rgb,
+        other => {
+            let rgba = other.into_rgba8();
+            RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+                let [red, green, blue, alpha] = rgba.get_pixel(x, y).0;
+                let alpha = u16::from(alpha);
+                Rgb([red, green, blue].map(|channel| {
+                    // Match the native thumbnail path's opaque background.
+                    ((u16::from(channel) * alpha + 32 * (255 - alpha) + 127) / 255) as u8
+                }))
+            })
+        }
+    };
     let mut output = BoundedJpeg(Vec::new());
     for quality in JPEG_QUALITIES {
         if JpegEncoder::new_with_quality(&mut output, quality)
@@ -83,6 +110,25 @@ impl Write for BoundedJpeg {
 mod tests {
     use super::*;
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+
+    #[test]
+    fn rgb_resize_keeps_thin_images_visible_and_channels_in_order() {
+        for (w, h, expected) in [
+            (8192, 1, (192, 1)),
+            (1, 8192, (1, 192)),
+            (701, 333, (192, 91)),
+            (375, 375, (192, 192)),
+        ] {
+            let src = RgbImage::from_pixel(w, h, Rgb([13, 97, 230]));
+            let out = rgb_thumbnail(&src, 192).unwrap().into_rgb8();
+            assert_eq!(out.dimensions(), expected);
+            assert!(out.pixels().all(|p| p
+                .0
+                .iter()
+                .zip([13, 97, 230])
+                .all(|(&x, y)| x.abs_diff(y) <= 1)));
+        }
+    }
 
     #[test]
     fn raster_fallback_normalizes_rgb_and_transparent_png() {
