@@ -2914,7 +2914,12 @@ impl Shared {
     fn send_feedback(&self, to: SocketAddr, binding: u64, metrics: [u8; 4]) {
         if self.playback_owner.retained() {
             if self.audio_evidence.link_generation.load(Ordering::Acquire) == binding {
-                self.send_link_control(to, Kind::AudioFeedback, &metrics);
+                // Retained output may still report loss/quality, but cannot
+                // issue new timing evidence. A bare four-byte metrics record
+                // is not a valid Kind14 payload and Wire::seal rejects it.
+                let mut buffer = [0; feedback_wire::SAMPLE_BYTES];
+                let body = feedback_wire::Timing::Unavailable.encode(metrics, &mut buffer);
+                self.send_link_control(to, Kind::AudioFeedback, body);
             }
             return;
         }

@@ -398,3 +398,68 @@ fn reset_and_feedback_offer_observe_one_coherent_output_scope() {
 #[cfg(all(feature = "sender-stage-diagnostics", not(target_os = "android")))]
 #[path = "sender_stage_tests.rs"]
 mod sender_stage_tests;
+
+#[test]
+fn retained_feedback_metrics_reach_the_authenticated_peer_in_the_current_wire_schema() {
+    use std::thread;
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let key = PairingKey::generate().unwrap();
+    let source = Session::start(Config { bind, mode: Mode::Host, key: key.clone() }).unwrap();
+    let sink = Session::start(Config { bind, mode: Mode::Join(source.local_addr()), key: key.clone() }).unwrap();
+    let wait = |predicate: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !predicate() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(predicate());
+    };
+    wait(&|| source.has_authenticated_peer() && sink.has_authenticated_peer());
+    sink.enable_same_socket_continuation();
+    let owner = sink.prepare_playback_owner().unwrap();
+    owner.activate();
+    let shared = &sink.inner;
+    shared.playback_owner.retain(playback_owner::NativeOriginal {
+        owner: shared.playback_owner.active().unwrap(),
+        route: shared.playout.recovery_epoch(),
+        received: EvidenceTime::capture(),
+    }, shared.start);
+    assert!(sink.is_receive_only());
+    let binding = shared.audio_evidence.link_generation.load(Ordering::Acquire);
+    assert_ne!(binding, 0);
+    let metrics = [123, 0, 234, 0];
+    let before = source.inner.audio_feedback.load(Ordering::Relaxed);
+    assert_ne!(before as u16, 123);
+
+    // Actual wire validator is exercised independently. The previous retained
+    // four-byte payload cannot even be authenticated on the sender side.
+    let tx = Wire::new(&key, false).unwrap();
+    let rx = Wire::new(&key, true).unwrap();
+    let mut packet = [0; wire::MAX_WIRE_FRAME];
+    assert!(tx.seal(Kind::AudioFeedback, &metrics, &mut packet).is_none());
+    let mut body = [0; SAMPLE_BYTES];
+    let payload = Timing::Unavailable.encode(metrics, &mut body);
+    assert_eq!(payload.len(), feedback_wire::SHORT_BYTES);
+    let mut sealed = tx.seal(Kind::AudioFeedback, payload, &mut packet).unwrap().to_vec();
+    let opened = rx.open(&mut sealed).unwrap();
+    assert_eq!(opened.kind, Kind::AudioFeedback);
+    assert_eq!(&opened.payload[..METRIC_BYTES], &metrics);
+    assert_eq!(Timing::decode(opened.payload), Some(Timing::Unavailable));
+
+    // Real retained branch -> encrypted UDP -> remote authenticated receive
+    // mailbox. No artificial direct update at the receiving endpoint.
+    shared.send_feedback(source.local_addr(), binding, metrics);
+    wait(&|| {
+        let seen = source.inner.audio_feedback.load(Ordering::Relaxed);
+        seen != before && seen as u16 == 123
+    });
+    assert!(source.latest_peer_presentation_latency().is_none());
+    assert!(sink.is_receive_only());
+    // Invalid generation remains excluded; a subsequent valid update succeeds.
+    let received = source.inner.audio_feedback.load(Ordering::Relaxed);
+    shared.send_feedback(source.local_addr(), binding.wrapping_add(1), [124, 0, 234, 0]);
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(source.inner.audio_feedback.load(Ordering::Relaxed), received);
+    shared.send_feedback(source.local_addr(), binding, [125, 0, 234, 0]);
+    wait(&|| source.inner.audio_feedback.load(Ordering::Relaxed) as u16 == 125);
+    assert!(source.latest_peer_presentation_latency().is_none());
+}

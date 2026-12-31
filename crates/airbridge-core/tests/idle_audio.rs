@@ -21,6 +21,9 @@ struct WireTraffic {
     bytes: u64,
     media_bytes: u64,
     combined_clock_replies: usize,
+    // Encrypted Kind14 sample has 4 metric + 1 disposition + 8 generation
+    // + 32 receipt bytes, with the same 48-byte authenticated envelope.
+    presentation_samples: usize,
     by_kind: BTreeMap<u8, (u64, u64)>,
 }
 
@@ -114,6 +117,9 @@ impl Pair {
             let ping_extension = kind == 6 && length > PLAIN_PING_BYTES;
             if kind == 7 && length == PLAIN_PING_BYTES + 24 {
                 self.traffic.combined_clock_replies += 1;
+            }
+            if kind == 14 && length == 48 + 4 + 1 + 8 + 32 && from == self.sink.local_addr() {
+                self.traffic.presentation_samples += 1;
             }
             if ping_extension {
                 // The extended heartbeat may also carry an eight-byte clock timestamp.
@@ -303,8 +309,22 @@ fn exact_silence_uses_little_bandwidth_with_a_live_session() {
         }
         pair.traffic = WireTraffic::default();
         let start = Instant::now();
+        #[cfg(feature = "audio-latency")]
+        let mut observed = std::collections::BTreeSet::new();
+        #[cfg(feature = "audio-latency")]
+        let initial = pair.source.latest_peer_presentation_snapshot().observation;
         for _ in 0..180 {
             pair.slot(&[0; SAMPLES]);
+            #[cfg(feature = "audio-latency")]
+            if timestamp_capture {
+                let snapshot = pair.source.latest_peer_presentation_snapshot();
+                if let Some(reading) = snapshot.observation {
+                    assert!(reading.reading.bounds.lower_ns <= reading.reading.bounds.upper_ns);
+                    if initial.is_none_or(|before| before.event.id != reading.event.id) {
+                        observed.insert((snapshot.scope.epoch, reading.event.id, reading.event.source_time));
+                    }
+                }
+            }
         }
         let elapsed = start.elapsed().as_secs_f64();
         let bps = pair.traffic.bytes as f64 * 8.0 / elapsed;
@@ -328,13 +348,13 @@ fn exact_silence_uses_little_bandwidth_with_a_live_session() {
         // for IPv4 or 80,800 bit/s for IPv6, before tagging and control traffic.
         #[cfg(feature = "audio-latency")]
         if timestamp_capture {
-            assert!(
-                pair.traffic
-                    .by_kind
-                    .get(&20)
-                    .is_some_and(|(packets, _)| *packets >= 2),
-                "no repeated remote presentation feedback"
-            );
+            // Kind20 was retired when authenticated timing receipts moved into
+            // Kind14. Require both the real wire sample shape and repeated new
+            // timing observations actually authenticated by the sending peer.
+            assert!(pair.traffic.presentation_samples >= 2,
+                "no repeated presentation sample datagrams: {:?}", pair.traffic.by_kind);
+            assert!(observed.len() >= 2,
+                "sender did not qualify two new remote presentation events: {observed:?}");
         }
         rates.push(bps);
     }
@@ -551,8 +571,19 @@ fn negotiated_opus_silence_and_low_level_return_cross_real_udp() {
 
 #[test]
 fn receiver_changes_only_remote_sender_over_authenticated_session() {
+    use airbridge_core::{OpusSignal, SendCodecPreference};
+    // The unset runtime policy intentionally prefers Auto; revision zero's
+    // serialized value remains Music. Explicitly saved Music is different.
+    exercise_remote_sender(None);
+    exercise_remote_sender(Some(SendCodecPreference {
+        opus_signal: OpusSignal::Music,
+        ..Default::default()
+    }));
+}
+
+fn exercise_remote_sender(initial: Option<airbridge_core::SendCodecPreference>) {
     use airbridge_core::{
-        AudioPreferenceSnapshot, AudioPreferences, SendCodec, SendCodecPreference,
+        AudioPreferenceSnapshot, AudioPreferences, OpusSignal, SendCodec, SendCodecPreference,
     };
 
     fn persist(session: &Session, snapshot: AudioPreferenceSnapshot) {
@@ -565,12 +596,18 @@ fn receiver_changes_only_remote_sender_over_authenticated_session() {
     let mut pair = Pair::new("127.0.0.1:0".parse().unwrap());
     let source_id = "11".repeat(32);
     let sink_id = "22".repeat(32);
+    let expected = initial.unwrap_or_else(SendCodecPreference::preferred_default);
+    let initial_profiles = initial.map_or_else(AudioPreferences::default, |profile| {
+        AudioPreferences::default().edited_codec_profile(0, profile, 0).unwrap()
+            .edited_codec_profile(1, profile, 1).unwrap()
+    });
+    assert_eq!(expected.opus_signal, if initial.is_some() { OpusSignal::Music } else { OpusSignal::Auto });
     for (session, local, remote) in [
         (&pair.source, &source_id, &sink_id),
         (&pair.sink, &sink_id, &source_id),
     ] {
         session
-            .configure_audio_preferences(local, remote, AudioPreferences::default(), true)
+            .configure_audio_preferences(local, remote, initial_profiles, true)
             .unwrap();
     }
     let start = Instant::now();
@@ -582,9 +619,12 @@ fn receiver_changes_only_remote_sender_over_authenticated_session() {
         pair.pump();
         thread::sleep(Duration::from_millis(1));
     }
+    assert_eq!(pair.source.send_codec_preference(), expected);
+    assert_eq!(pair.sink.send_codec_preference(), expected);
     let target = SendCodecPreference {
         codec: SendCodec::Opus,
         opus_bitrate_kbps: 96,
+        opus_signal: OpusSignal::Music,
         ..Default::default()
     };
     persist(
@@ -605,7 +645,7 @@ fn receiver_changes_only_remote_sender_over_authenticated_session() {
     };
     assert_eq!(
         pair.source.send_codec_preference(),
-        SendCodecPreference::default()
+        expected
     );
     persist(&pair.source, source_pending);
     assert_eq!(pair.source.send_codec_preference(), target);
@@ -619,6 +659,6 @@ fn receiver_changes_only_remote_sender_over_authenticated_session() {
     }
     assert_eq!(
         pair.sink.send_codec_preference(),
-        SendCodecPreference::default()
+        expected
     );
 }

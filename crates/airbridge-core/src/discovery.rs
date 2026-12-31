@@ -1377,6 +1377,52 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
+    fn discovery_consumer_socket_wakes_timed_recovery_on_real_peer_join_and_goodbye() {
+        use std::io::Read;
+        use rustix::event::{poll, PollFd, PollFlags};
+        // Run with the same isolated private network/mDNS fixture as the existing
+        // actual readiness tests. Never refresh the consumer's browse explicitly.
+        let discovery = start_readiness_fixture("Deadline consumer");
+        let mut reader = consumer_socket_fixture(&discovery);
+        let mut bytes = [0u8; 64];
+        // Drain preexisting registration wakes before introducing our fresh peer.
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(n) if n > 0 => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                result => panic!("unexpected initial consumer read: {result:?}"),
+            }
+        }
+        let peer = start_readiness_fixture("Deadline peer");
+        let id = peer.local_id().to_owned();
+        let mut observe = |present| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "peer change did not wake the consumer: {present}");
+                assert!(poll(&mut [PollFd::new(&reader, PollFlags::IN)],
+                    i32::try_from(remaining.as_millis().max(1)).unwrap()).unwrap() > 0,
+                    "peer change did not wake the consumer: {present}");
+                match reader.read(&mut bytes) {
+                    Ok(n) if n > 0 => {
+                        // Inspect the actual cache only after a consumer wake.
+                        if discovery.devices().iter().any(|device| device.id == id) == present {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
+                    result => panic!("unexpected consumer read: {result:?}"),
+                }
+            }
+        };
+        observe(true);
+        drop(peer);
+        observe(false);
+        assert_eq!(discovery.shared.changes.stats.replacements.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
     fn discovery_consumer_socket_saturates_without_losing_readiness_and_peer_close_is_safe() {
         use std::io::Read;
         let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
