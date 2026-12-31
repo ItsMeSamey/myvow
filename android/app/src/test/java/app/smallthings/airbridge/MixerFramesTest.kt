@@ -101,4 +101,71 @@ class MixerFramesTest {
         assertEquals(8, count)
     }
 
+    @Test fun unchangedInventoryEncodesOnceButReassertsEveryNativePoll() {
+        val rows = List(128) { PeerStream(it.toLong(), "Music 🎧", "Track $it", it, false) }
+        val expected = MixerFrames.encode(rows)
+        var encodes = 0
+        var sends = 0
+        val cache = MixerInventoryReuse { encodes++; MixerFrames.encode(it) }
+        val epoch = Any()
+        val owner = Any()
+        repeat(16) {
+            cache.withEncoded(epoch, owner, rows.toList()) { bytes ->
+                sends++
+                assertArrayEquals(expected, bytes)
+            }
+        }
+        assertEquals(1, encodes)
+        assertEquals(16, sends)
+        println("ACTUAL_MIXER_INVENTORY_ENCODING_COUNTS baseline=16 candidate=$encodes sends=$sends rows=128")
+    }
+
+    @Test fun inventoryKeysChangesAndBoundedTailAreExact() {
+        var encodes = 0
+        val cache = MixerInventoryReuse { encodes++; MixerFrames.encode(it) }
+        val epoch = Any()
+        val owner = Any()
+        val rows = MutableList(129) { PeerStream(it.toLong(), "App", "Track $it", 0, false) }
+        fun send(e: Any = epoch, o: Any? = owner) = cache.withEncoded(e, o, rows) {
+            assertArrayEquals(MixerFrames.encode(rows), it)
+        }
+        send()
+        rows[128] = rows[128].copy(title = "ignored", volume = 151)
+        send()
+        assertEquals(1, encodes)
+        rows[0] = rows[0].copy(muted = true)
+        send()
+        assertEquals(2, encodes)
+        send(Any())
+        send()
+        send(o = null)
+        send()
+        assertEquals(6, encodes)
+    }
+
+    @Test fun inventoryEncodeAndNativeFailureRetireCacheAndEmptyStillSends() {
+        var encodes = 0
+        val cache = MixerInventoryReuse { encodes++; MixerFrames.encode(it) }
+        val epoch = Any()
+        val row = PeerStream(1, "App", "Track", 5, false)
+        val valid = listOf(row)
+        cache.withEncoded(epoch, null, valid) {}
+        assertTrue(runCatching {
+            cache.withEncoded(epoch, null, listOf(row.copy(volume = 151))) {}
+        }.isFailure)
+        cache.withEncoded(epoch, null, valid) {}
+        assertEquals(3, encodes)
+        assertTrue(runCatching {
+            cache.withEncoded(epoch, null, valid) { throw IllegalStateException("synthetic JNI failure") }
+        }.isFailure)
+        cache.withEncoded(epoch, null, valid) {}
+        assertEquals(4, encodes)
+        var emptySends = 0
+        repeat(3) { cache.withEncoded(epoch, null, emptyList()) { assertTrue(it.isEmpty()); emptySends++ } }
+        assertEquals(3, emptySends)
+        assertEquals(5, encodes)
+        cache.clear()
+        cache.withEncoded(epoch, null, emptyList()) { assertTrue(it.isEmpty()) }
+        assertEquals(6, encodes)
+    }
 }

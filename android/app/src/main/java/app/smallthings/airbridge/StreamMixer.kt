@@ -100,6 +100,49 @@ internal class MixerReplyReuse(private val decoder: (ByteArray) -> MixerReply = 
     }
 }
 
+/** Worker-owned exact inventory encoding; JNI still reasserts every poll, including empty
+ * inventories and a native mixer epoch reset. The consumer is synchronous and read-only. */
+internal class MixerInventoryReuse(private val encoder: (List<PeerStream>) -> ByteArray = MixerFrames::encode) {
+    private var epoch: Any? = null
+    private var owner: java.lang.ref.WeakReference<Any>? = null
+    private var rows: List<PeerStream>? = null
+    private var encoded: ByteArray? = null
+
+    fun clear() {
+        epoch = null
+        owner = null
+        rows = null
+        encoded = null
+    }
+
+    fun <T> withEncoded(currentEpoch: Any, currentOwner: Any?, currentRows: List<PeerStream>,
+                        consume: (ByteArray) -> T): T {
+        val sameOwner = if (currentOwner == null) owner == null else owner?.get() === currentOwner
+        if (epoch !== currentEpoch || !sameOwner) {
+            clear()
+            epoch = currentEpoch
+            owner = currentOwner?.let { java.lang.ref.WeakReference(it) }
+        }
+        val bounded = if (currentRows.size <= 128) currentRows else currentRows.subList(0, 128)
+        try {
+            if (rows != bounded || encoded == null) {
+                rows = null
+                encoded = null
+                val snapshot = bounded.toList()
+                encoded = encoder(snapshot)
+                rows = snapshot
+            }
+            return consume(checkNotNull(encoded))
+        } catch (failure: Exception) {
+            clear()
+            throw failure
+        } catch (failure: LinkageError) {
+            clear()
+            throw failure
+        }
+    }
+}
+
 /** Owned by one native handle. Platform mixer calls cannot block link health checks. */
 internal class StreamMixer(
     private val handle: Long,
@@ -113,6 +156,7 @@ internal class StreamMixer(
     @Volatile private var connected = false
     @Volatile private var connectionIdentity = Any()
     private val replyReuse = MixerReplyReuse()
+    private val inventoryReuse = MixerInventoryReuse()
     private data class LocalCapture(val owner: CaptureOwner<PlaybackMix>?, val rows: List<PeerStream>)
     private var inventory = StreamInventory()
     private var inventoryOwner: CaptureOwner<PlaybackMix>? = null
@@ -124,6 +168,7 @@ internal class StreamMixer(
         connected = value
         worker.post {
             replyReuse.clear()
+            inventoryReuse.clear()
             worker.removeCallbacks(refresh)
             if (connected) refresh.run() else publish(StreamInventory())
         }
@@ -159,13 +204,16 @@ internal class StreamMixer(
             try {
                 val identity = connectionIdentity
                 val own = local()
-                val bytes = NativeBridge.syncMixer(handle, MixerFrames.encode(own.rows))
+                val bytes = inventoryReuse.withEncoded(identity, own.owner, own.rows) { encoded ->
+                    NativeBridge.syncMixer(handle, encoded)
+                }
                 val reply = if (identity === connectionIdentity) {
                     replyReuse.decode(identity, own.owner, bytes)
                 } else {
                     // Existing command/owner behavior is unchanged; only reuse
                     // is retired if transport changed during this invocation.
                     replyReuse.clear()
+                    inventoryReuse.clear()
                     MixerFrames.decode(bytes)
                 }
                 for ((id, value) in reply.changes) {
@@ -179,9 +227,11 @@ internal class StreamMixer(
                 if (current()) publish(StreamInventory(reply.streams, next.rows), next.owner)
             } catch (_: Exception) {
                 replyReuse.clear()
+                inventoryReuse.clear()
                 publish(StreamInventory())
             } catch (_: LinkageError) {
                 replyReuse.clear()
+                inventoryReuse.clear()
                 publish(StreamInventory())
                 return
             }
