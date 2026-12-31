@@ -1,5 +1,5 @@
 [Unit]
-Description=myvow desktop window at login
+Description=MyVow desktop window at login
 After=myvow.service
 Wants=myvow.service
 StartLimitIntervalSec=120

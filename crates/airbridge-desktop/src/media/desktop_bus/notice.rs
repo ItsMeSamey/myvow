@@ -233,7 +233,7 @@ impl Display {
                 c.body.clone()
             };
             let args = (
-                "VOW",
+                "MyVow",
                 self.id,
                 "audio-headphones",
                 c.title.as_str(),

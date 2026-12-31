@@ -73,6 +73,8 @@ class Window : public QWidget {
   O data, link, prefs, profile;
   QString id, active;
   QListWidget peers;
+  PeerRoster peerRoster;
+  DevicePopupContext inputPopupContext, outputPopupContext;
   QWidget settings, request;
   QTabBar tabs;
   QStackedWidget pages;
@@ -116,7 +118,7 @@ class Window : public QWidget {
   QLabel *prompt = label();
   QPushButton *yes = button("dialog-ok", "Accept"),
               *no = button("dialog-cancel", "Decline");
-  QTimer poll;
+  VisibleStatusPoll poll{*this, [this] { bridge.poll(); }};
   QElapsedTimer warning;
   void action(QString name, O fields) { bridge.send(O{{name, fields}}); }
   void edit(QString name, O fields) {
@@ -129,16 +131,23 @@ class Window : public QWidget {
     else
       edit("SetSavedPeerAudio", {{"edit", O{{field, enabled}}}});
   }
-  void respond(bool accept) {
+  O joinAction() const {
+    if (id.isEmpty()) return {};
+    if (id == active)
+      return {{"Disconnect", O{{"link_id", link.value("id")}}}};
+    return {{"Connect", O{{"peer_id", id}}}};
+  }
+  O respondAction(bool accept) const {
     J c = data.value("capture_request");
     if (c.isObject())
-      action("RespondCapture", {{"session_id", c["session_id"]},
-                                {"request_id", c["request_id"]},
-                                {"allow", accept},
-                                {"with_headphones", phones.isChecked()}});
-    else
-      action("Respond", {{"offer_id", data.value("pending")["id"]},
-                         {"decision", accept ? "Accept" : no->text()}});
+      return {{"RespondCapture", O{{"session_id", c["session_id"]},
+                                  {"request_id", c["request_id"]},
+                                  {"allow", accept},
+                                  {"with_headphones", phones.isChecked()}}}};
+    const J pending = data.value("pending");
+    if (!pending.isObject()) return {};
+    return {{"Respond", O{{"offer_id", pending["id"]},
+                           {"decision", accept ? "Accept" : no->text()}}}};
   }
   int bitrateModelCodec = -1;
   BitratePopupContext bitratePopupContext;
@@ -202,22 +211,6 @@ class Window : public QWidget {
         qMax(0, codecIds.indexOf(profile.value("codec").toString())));
     codecOptions();
   }
-  void devices(QComboBox *box, QString key, J selected) {
-    if (box->view()->isVisible())
-      return;
-    auto list = data.value("devices")[key].toArray();
-    if (box->property("list").toJsonArray() != list || !box->count()) {
-      box->setProperty("list", list);
-      box->clear();
-      box->addItem("Automatic", "");
-      for (J d : list)
-        box->addItem((d["kind"] == "Monitor" ? "Desktop · " : "") +
-                         d["label"].toString(),
-                     d["name"].toString());
-    }
-    box->setCurrentIndex(qMax(0, box->findData(selected.toString())));
-    box->setToolTip(box->currentText());
-  }
   void render() {
     J live = data.value("live"), pending = data.value("pending"),
       capture = data.value("capture_request");
@@ -242,26 +235,7 @@ class Window : public QWidget {
       names[active] = link.value("peer")["name"].toString();
     if (!names.contains(id) || (!active.isEmpty() && active != previous))
       id = active.isEmpty() ? names.keys().value(0) : active;
-    QSignalBlocker block(peers);
-    int row = 0;
-    for (auto key : names.keys()) {
-      auto item = peers.item(row++);
-      if (!item)
-        item = new QListWidgetItem(&peers);
-      item->setData(Qt::UserRole, key);
-      item->setText(names[key]);
-      QString icon = key == active        ? "network-connect"
-                     : near.contains(key) ? "phone"
-                                          : "network-offline";
-      if (item->data(Qt::UserRole + 1) != icon) {
-        item->setIcon(QIcon::fromTheme(icon));
-        item->setData(Qt::UserRole + 1, icon);
-      }
-      if (key == id)
-        peers.setCurrentItem(item);
-    }
-    while (peers.count() > row)
-      delete peers.takeItem(row);
+    peerRoster.sync(peers, names, near, active, id);
     bool connected = !id.isEmpty() && active == id;
     title->setText(id.isEmpty() ? "Looking for devices…" : names.value(id));
     title->setToolTip(title->text());
@@ -328,9 +302,11 @@ class Window : public QWidget {
     receive.setChecked(dir == "Receive" || dir == "Duplex");
     phones.setChecked(data.value("headphones").toBool());
     phones.setVisible(connected && dir == "Duplex");
-    devices(input, "captures",
-            audio[dir == "Duplex" ? "duplex_capture" : "capture"]);
-    devices(output, "outputs", data.value("output"));
+    syncDeviceOptions(*input, data.value("devices")["captures"].toArray(),
+                      audio[dir == "Duplex" ? "duplex_capture" : "capture"],
+                      {id, id == active, receive.isChecked()}, inputPopupContext);
+    syncDeviceOptions(*output, data.value("devices")["outputs"].toArray(),
+                      data.value("output"), {}, outputPopupContext);
     input->setEnabled(send.isChecked());
     output->setEnabled(receive.isChecked());
 
@@ -372,7 +348,7 @@ class Window : public QWidget {
 public:
   Window() {
     setObjectName("vowWindow");
-    setWindowTitle("myvow");
+    setWindowTitle("MyVow");
     setMinimumSize(710, 490);
     resize(options->initialSize().boundedTo(
         screen()->availableGeometry().size() * 0.94));
@@ -537,12 +513,8 @@ public:
       bridge.send("RefreshPeers");
       bridge.send("RefreshAudio");
     });
-    connect(join, &QPushButton::clicked, this, [this] {
-      if (id == active)
-        action("Disconnect", {{"link_id", link.value("id")}});
-      else
-        edit("Connect", {});
-    });
+    auto dispatchAction = [this](O command) { bridge.send(command); };
+    bindStableAction(*join, this, [this] { return joinAction(); }, dispatchAction);
     connect(forget, &QPushButton::clicked, this, [this] {
       auto menu = new QMenu(this);
       menu->setAttribute(Qt::WA_DeleteOnClose);
@@ -551,8 +523,8 @@ public:
       });
       menu->popup(forget->mapToGlobal(forget->rect().bottomLeft()));
     });
-    connect(yes, &QPushButton::clicked, this, [this] { respond(true); });
-    connect(no, &QPushButton::clicked, this, [this] { respond(false); });
+    bindStableAction(*yes, this, [this] { return respondAction(true); }, dispatchAction);
+    bindStableAction(*no, this, [this] { return respondAction(false); }, dispatchAction);
     connect(&send, &QCheckBox::clicked, this,
             [this](bool on) { route("Send", on); });
     connect(&receive, &QCheckBox::clicked, this,
@@ -597,10 +569,7 @@ public:
       notice->setText(e);
       notice->setToolTip(e);
     };
-    connect(&poll, &QTimer::timeout, this, [this] { bridge.poll(); });
-    poll.start(400);
     render();
-    bridge.poll();
   }
 };
 static int runGui(int argc, char **argv) {
@@ -616,6 +585,7 @@ static int runGui(int argc, char **argv) {
   QApplication app(argc, argv);
   smallthingz::DesktopUi theme(app, vowThemeOptions());
   app.setApplicationVersion("0.1.0");
+  app.setApplicationDisplayName("MyVow");
   app.setDesktopFileName("myvow");
   QProcess::startDetached("systemctl", {"--user", "start", "myvow.service"});
   Window window;

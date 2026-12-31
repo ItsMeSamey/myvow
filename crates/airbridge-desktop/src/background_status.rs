@@ -53,10 +53,10 @@ impl Activity {
     }
     fn title(self) -> &'static str {
         match self {
-            Self::Idle => "VOW",
-            Self::Capture => "VOW — Audio capture active",
-            Self::Playback => "VOW — Audio playback active",
-            Self::Duplex => "VOW — Capture and playback active",
+            Self::Idle => "MyVow",
+            Self::Capture => "MyVow — Audio capture active",
+            Self::Playback => "MyVow — Audio playback active",
+            Self::Duplex => "MyVow — Capture and playback active",
         }
     }
 }
@@ -343,15 +343,15 @@ mod tests {
         assert_eq!(Activity::from_routes(false, false), Activity::Idle);
         assert_eq!(
             Activity::from_routes(true, false).title(),
-            "VOW — Audio capture active"
+            "MyVow — Audio capture active"
         );
         assert_eq!(
             Activity::from_routes(false, true).title(),
-            "VOW — Audio playback active"
+            "MyVow — Audio playback active"
         );
         assert_eq!(
             Activity::from_routes(true, true).title(),
-            "VOW — Capture and playback active"
+            "MyVow — Capture and playback active"
         );
         let mut presenter = Presenter::default();
         presenter.update(Activity::Idle);

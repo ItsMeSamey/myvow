@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("{APP_NAME}  [--login]  --daemon  --devices  --smoke  --artwork-license  --dbus-license  --lc3-license  --opus-license");
+            println!("MyVow  [--login]  --daemon  --devices  --smoke  --artwork-license  --dbus-license  --lc3-license  --opus-license");
             Ok(())
         }
         [arg, ..]

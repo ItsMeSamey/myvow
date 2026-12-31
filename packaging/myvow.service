@@ -1,5 +1,5 @@
 [Unit]
-Description=myvow audio bridge
+Description=MyVow audio bridge
 After=pipewire-pulse.service pulseaudio.service
 
 [Service]

@@ -57,7 +57,7 @@ impl State {
         }
     }
     fn identity(&self) -> String {
-        format!("{} (VOW)", self.name)
+        format!("{} (MyVow)", self.name)
     }
     fn control(&self) -> bool {
         self.can_play || self.can_pause || self.can_next || self.can_previous || self.absolute_seek

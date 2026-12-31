@@ -161,7 +161,7 @@ class DesktopNotice(unittest.TestCase):
         self.send(p)
         self.wait(lambda: len(self.requests) == 1)
         app, replaces, icon, title, body, actions, hints, timeout = self.requests[0]
-        self.assertEqual((app, replaces, title, body), ("VOW", 0, "Track", "Artist · Radio · Phone"))
+        self.assertEqual((app, replaces, title, body), ("MyVow", 0, "Track", "Artist · Radio · Phone"))
         self.assertEqual((hints["urgency"], hints["suppress-sound"], timeout), (b"\x00", True, -1))
         self.assertNotIn("image-path", hints)
         self.send(dict(p, position_ms=21000))
