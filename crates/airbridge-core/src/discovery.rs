@@ -1511,6 +1511,72 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
+    #[ignore = "requires isolated private mDNS namespace, never production LAN"]
+    fn discovery_idle_health_checks_keep_native_browse_backoff_and_peer_lifecycle() {
+        fn count(d: &Discovery) -> i64 {
+            d.daemon.get_metrics().unwrap()
+                .recv_timeout(Duration::from_secs(1)).unwrap()
+                .get("browse").copied().unwrap_or(0)
+        }
+        fn wait(mut ready: impl FnMut() -> bool, budget: Duration) {
+            let deadline = Instant::now() + budget;
+            while !ready() {
+                assert!(Instant::now() < deadline, "private fixture deadline");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let stable = start_readiness_fixture("Idle health");
+        let resetting = start_readiness_fixture("Idle repeated browse");
+        wait(|| count(&stable) >= 1 && count(&resetting) >= 1, Duration::from_secs(3));
+        let stable_before = count(&stable);
+        let reset_before = count(&resetting);
+        let origin = Instant::now();
+        let cycles = 8;
+        for cycle in 1..=cycles {
+            let prior = count(&resetting);
+            resetting.refresh().unwrap();
+            // Require actual receiver replacement and an actual native browse
+            // query for each baseline turn, not a timing assumption.
+            wait(|| resetting.shared.changes.stats.replacements.load(Ordering::Relaxed) >= cycle
+                && count(&resetting) > prior, Duration::from_secs(2));
+            stable.check_status().unwrap();
+        }
+        let stable_delta = count(&stable) - stable_before;
+        let reset_delta = count(&resetting) - reset_before;
+        assert_eq!(stable.shared.changes.stats.replacements.load(Ordering::Relaxed), 0);
+        assert_eq!(resetting.shared.changes.stats.replacements.load(Ordering::Relaxed), cycles);
+        assert!(reset_delta >= cycles as i64);
+        assert!(stable_delta < reset_delta,
+            "native browse counter stable={stable_delta}, reset={reset_delta}");
+        println!("actual native browse delta: stable={stable_delta}, reset={reset_delta}, elapsed={:?}", origin.elapsed());
+
+        // A real new local peer must still be discovered, without any
+        // replacement browse. Its goodbye must expire the exact peer.
+        let peer = start_readiness_fixture("Idle newly advertised");
+        let id = peer.local_id().to_owned();
+        wait(|| stable.devices().iter().any(|p| p.id == id)
+            && resetting.devices().iter().any(|p| p.id == id), Duration::from_secs(12));
+        assert_eq!(stable.shared.changes.stats.replacements.load(Ordering::Relaxed), 0);
+        drop(peer);
+        wait(|| !stable.devices().iter().any(|p| p.id == id)
+            && !resetting.devices().iter().any(|p| p.id == id), Duration::from_secs(12));
+
+        // Actual subscription loss is handled by the existing readiness
+        // worker, independent of either periodic health check or explicit browse.
+        let before = stable.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed);
+        stable.daemon.stop_browse(SERVICE).unwrap();
+        wait(|| stable.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed) > before,
+            Duration::from_secs(2));
+        stable.check_status().unwrap();
+        let next = start_readiness_fixture("Idle after reconnect");
+        let next_id = next.local_id().to_owned();
+        wait(|| stable.devices().iter().any(|p| p.id == next_id), Duration::from_secs(12));
+        assert_eq!(stable.shared.changes.stats.rebrowse_attempts.load(Ordering::Relaxed), before + 1);
+        assert_eq!(stable.shared.changes.stats.replacements.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
     fn discovery_readiness_unowned_subscription_stop_rebrowses_once() {
         let discovery = start_readiness_fixture("Unowned browse stop");
         // Deliberately remove the actual subscription without recording a local

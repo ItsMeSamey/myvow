@@ -10,11 +10,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-        Arc,
-    },
+    sync::mpsc::{self, SyncSender, TrySendError},
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +21,7 @@ use crate::{
     app::{DaemonCommand, DaemonSnapshot, Engine},
     background_status::Presenter as BackgroundStatus,
     virtual_audio::VirtualOutput,
-    wake::Wake,
+    wake::{ShutdownWake, Wake},
 };
 
 const FRAME_TAG: [u8; 4] = *b"VOWA";
@@ -51,43 +47,48 @@ enum Response {
 }
 
 pub fn run_daemon() -> io::Result<()> {
-    let stopping = Arc::new(AtomicBool::new(false));
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        signal_hook::flag::register(signal, Arc::clone(&stopping))?;
-    }
+    let shutdown = ShutdownWake::new(&[libc::SIGINT, libc::SIGTERM])?;
 
     let socket = Listener::bind(&runtime_directory()?)?;
     let status_replies = start_status_writer();
-    let virtual_output = VirtualOutput::start();
     let (route_wake, mut route_input) = Wake::pair()?;
+    let virtual_output = VirtualOutput::start_with_wake(Some(route_wake.clone()));
     let mut engine = Engine::new(route_wake);
     let mut background = BackgroundStatus::default();
     let result = (|| {
         let mut next_tick = Instant::now();
-        while !stopping.load(Ordering::Acquire) {
+        let mut initial = true;
+        while !shutdown.stopping() {
             let now = Instant::now();
-            if now >= next_tick {
+            if initial || engine.idle_tick_deadline(now).unwrap_or(Some(next_tick))
+                .is_some_and(|deadline| now >= deadline)
+            {
+                initial = false;
                 engine.set_virtual_output(virtual_output.status());
                 engine.tick();
                 next_tick = now + ENGINE_INTERVAL;
             }
             background.update(engine.background_activity());
-            let (connection_ready, route_ready, media_ready) = wait_for_work(
+            let now = Instant::now();
+            let timeout = engine.idle_tick_deadline(now).unwrap_or(Some(next_tick))
+                .map(|deadline| deadline.saturating_duration_since(now));
+            let (stopped, connection_ready, route_ready, media_ready) = wait_for_work_with_stop(
                 &socket.listener,
                 &mut route_input,
                 engine.media_command_socket(),
-                next_tick.saturating_duration_since(Instant::now()),
+                Some(shutdown.input.as_raw_fd()),
+                timeout,
             )?;
-            if stopping.load(Ordering::Acquire) {
+            if stopped || shutdown.stopping() {
                 break;
             }
             if route_ready {
-                engine.handle_control_wake();
+                dispatch_route_wake(&mut engine, &mut next_tick, || virtual_output.status());
             }
             if connection_ready {
                 match socket.listener.accept() {
                     Ok((stream, _)) => {
-                        if !stopping.load(Ordering::Acquire) {
+                        if !shutdown.stopping() {
                             let _ = serve(stream, &mut engine, &status_replies);
                         }
                     }
@@ -108,6 +109,22 @@ pub fn run_daemon() -> io::Result<()> {
         eprintln!("VOW media cleanup did not finish before shutdown.");
     }
     result
+}
+
+fn dispatch_route_wake(
+    engine: &mut Engine,
+    next_tick: &mut Instant,
+    virtual_status: impl FnOnce() -> crate::virtual_audio::VirtualOutputStatus,
+) {
+    let now = Instant::now();
+    if engine.idle_tick_deadline(now).is_some() {
+        // Status clients ready in the same poll must see the new
+        // authoritative idle inventory/virtual/discovery state.
+        engine.refresh_idle_state(virtual_status());
+        *next_tick = now + ENGINE_INTERVAL;
+    } else {
+        engine.handle_control_wake();
+    }
 }
 
 struct StatusReply {
@@ -165,23 +182,38 @@ fn serve(
     write_frame(&mut connection, &response, RESPONSE_LIMIT)
 }
 
+#[cfg(test)]
 pub(crate) fn wait_for_work(
     listener: &UnixListener,
     route_input: &mut UnixStream,
     media: Option<BorrowedFd<'_>>,
     duration: Duration,
 ) -> io::Result<(bool, bool, bool)> {
+    wait_for_work_with_stop(listener, route_input, media, None, Some(duration))
+        .map(|(_, connection, route, media)| (connection, route, media))
+}
+
+fn wait_for_work_with_stop(
+    listener: &UnixListener,
+    route_input: &mut UnixStream,
+    media: Option<BorrowedFd<'_>>,
+    shutdown: Option<std::os::fd::RawFd>,
+    timeout: Option<Duration>,
+) -> io::Result<(bool, bool, bool, bool)> {
     let mut descriptors = [
         listener.as_raw_fd(),
         route_input.as_raw_fd(),
         media.map_or(-1, |fd| fd.as_raw_fd()),
+        shutdown.unwrap_or(-1),
     ]
     .map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     });
-    let milliseconds = i32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+    let milliseconds = timeout.map_or(-1, |duration|
+        i32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+    );
     // All descriptors remain borrowed across the poll. A missing media helper uses fd -1.
     if unsafe {
         libc::poll(
@@ -193,9 +225,12 @@ pub(crate) fn wait_for_work(
     {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok((false, false, false));
+            return Ok((false, false, false, false));
         }
         return Err(error);
+    }
+    if descriptors[3].revents != 0 {
+        return Ok((true, false, false, false));
     }
     if descriptors[..2]
         .iter()
@@ -218,7 +253,7 @@ pub(crate) fn wait_for_work(
         }
     }
     // A closed media helper is optional. Its reader handles EOF and retires the descriptor.
-    Ok((connection_ready, route_ready, descriptors[2].revents != 0))
+    Ok((false, connection_ready, route_ready, descriptors[2].revents != 0))
 }
 
 struct Listener {
@@ -426,9 +461,77 @@ fn encode_frame(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Cursor, sync::atomic::AtomicUsize};
+    use std::{io::Cursor, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
     static DIRECTORY_ID: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn simultaneous_idle_inventory_and_status_use_new_serialized_snapshot() {
+        use crate::virtual_audio::VirtualOutputStatus;
+        let directory = TestDirectory::new();
+        let socket = Listener::bind(&directory.0).unwrap();
+        let (wake, mut input) = Wake::pair().unwrap();
+        let (mut engine, mut publish) = Engine::idle_inventory_fixture(wake);
+        let (send, replies) = mpsc::sync_channel(1);
+        let row = airbridge_core::Stream {
+            id: 61, app: "Synthetic".into(), title: "Fixture".into(), volume: Some(19), muted: false,
+        };
+        let mut next_tick = Instant::now();
+        for (rows, status) in [
+            (vec![row], VirtualOutputStatus::Unavailable("fixture".into())),
+            (vec![], VirtualOutputStatus::Starting),
+        ] {
+            assert_eq!(engine.idle_tick_deadline(Instant::now()), Some(None));
+            publish(rows.clone());
+            let mut client = UnixStream::connect(&socket.path).unwrap();
+            write_frame(&mut client, &Request::Status, REQUEST_LIMIT).unwrap();
+            assert_eq!(wait_for_work_with_stop(&socket.listener, &mut input, None,
+                None, None).unwrap(), (false, true, true, false));
+            // Same helper and order as the real daemon loop; a stale cached
+            // status reply cannot race ahead of a coalesced worker wake.
+            dispatch_route_wake(&mut engine, &mut next_tick, || status.clone());
+            let (server, _) = socket.listener.accept().unwrap();
+            serve(server, &mut engine, &send).unwrap();
+            let mut reply = replies.try_recv().unwrap();
+            reply.connection.write_all(&reply.frame).unwrap();
+            let Response::State(snapshot) = read_frame::<Response>(&mut client, RESPONSE_LIMIT).unwrap()
+                else { panic!("missing status snapshot"); };
+            assert_eq!(snapshot.local_streams, rows);
+            assert_eq!(snapshot.virtual_output, status);
+        }
+    }
+
+    #[test]
+    fn indefinite_idle_poll_wakes_for_worker_and_shutdown_from_other_thread() {
+        let directory = TestDirectory::new();
+        let server = Listener::bind(&directory.0).unwrap();
+        let (wake, mut input) = Wake::pair().unwrap();
+        let shutdown = ShutdownWake::new(&[libc::SIGUSR2]).unwrap();
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            wake.notify();
+            wake
+        });
+        assert_eq!(wait_for_work_with_stop(&server.listener, &mut input, None,
+            Some(shutdown.input.as_raw_fd()), None).unwrap(), (false, false, true, false));
+        let wake = notifier.join().unwrap();
+        // A later signal delivered on another worker must wake the indefinite
+        // poll, even when no listener/media/route descriptor is ready.
+        let signal = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(40));
+            signal_hook::low_level::raise(libc::SIGUSR2).unwrap();
+        });
+        assert_eq!(wait_for_work_with_stop(&server.listener, &mut input, None,
+            Some(shutdown.input.as_raw_fd()), None).unwrap(), (true, false, false, false));
+        signal.join().unwrap();
+        assert!(shutdown.stopping());
+        // Stop stays authoritative and wins over simultaneous IPC/route work.
+        wake.notify();
+        let _client = UnixStream::connect(&server.path).unwrap();
+        assert_eq!(wait_for_work_with_stop(&server.listener, &mut input, None,
+            Some(shutdown.input.as_raw_fd()), None).unwrap(), (true, false, false, false));
+    }
+
 
     #[test]
     fn route_notifications_wake_alongside_clients_and_leave_an_idle_poll_quiet() {

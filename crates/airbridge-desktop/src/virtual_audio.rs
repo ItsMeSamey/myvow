@@ -18,7 +18,7 @@ use libpulse_binding::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::audio::Pulse;
+use crate::{audio::Pulse, wake::Wake};
 
 pub(super) const SINK_NAME: &str = "vow";
 pub(super) const MONITOR_NAME: &str = "vow.monitor";
@@ -51,13 +51,20 @@ pub struct VirtualOutput {
 struct State {
     stop: AtomicBool,
     status: Mutex<VirtualOutputStatus>,
+    wake: Option<Wake>,
 }
 
 impl VirtualOutput {
+    #[cfg(test)]
     pub fn start() -> Self {
+        Self::start_with_wake(None)
+    }
+
+    pub(crate) fn start_with_wake(wake: Option<Wake>) -> Self {
         let state = Arc::new(State {
             stop: AtomicBool::new(false),
             status: Mutex::new(VirtualOutputStatus::Starting),
+            wake,
         });
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
@@ -105,7 +112,7 @@ impl State {
     }
 
     fn maintain(&self, pulse: &mut Pulse, module: u32) {
-        *self.status.lock().unwrap() = VirtualOutputStatus::Ready;
+        self.set_status(VirtualOutputStatus::Ready);
         while !self.stop.load(Relaxed) {
             thread::park_timeout(CHECK_INTERVAL);
             if self.stop.load(Relaxed) {
@@ -122,9 +129,20 @@ impl State {
     }
 
     fn unavailable(&self, error: impl std::fmt::Display) {
-        *self.status.lock().unwrap() = VirtualOutputStatus::Unavailable(format!(
+        self.set_status(VirtualOutputStatus::Unavailable(format!(
             "VOW system output is unavailable. Choose another capture source or check PulseAudio: {error}"
-        ));
+        )));
+    }
+
+    fn set_status(&self, status: VirtualOutputStatus) {
+        {
+            let mut current = self.status.lock().unwrap();
+            if *current == status {
+                return;
+            }
+            *current = status;
+        }
+        if let Some(wake) = &self.wake { wake.notify(); }
     }
 }
 
@@ -381,6 +399,30 @@ fn release(pulse: &mut Pulse, module: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn virtual_status_wakes_only_on_actual_state_transition() {
+        use std::io::Read;
+        let (wake, mut input) = crate::wake::Wake::pair().unwrap();
+        let state = State {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(VirtualOutputStatus::Starting),
+            wake: Some(wake),
+        };
+        let quiet = |r: &mut std::os::unix::net::UnixStream| {
+            assert_eq!(r.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        };
+        state.set_status(VirtualOutputStatus::Starting);
+        quiet(&mut input);
+        state.set_status(VirtualOutputStatus::Ready);
+        assert_eq!(input.read(&mut [0; 1]).unwrap(), 1);
+        state.set_status(VirtualOutputStatus::Ready);
+        quiet(&mut input);
+        state.unavailable("synthetic");
+        assert_eq!(input.read(&mut [0; 1]).unwrap(), 1);
+        state.unavailable("synthetic");
+        quiet(&mut input);
+    }
+
     use super::*;
 
     #[test]

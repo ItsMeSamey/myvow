@@ -76,6 +76,27 @@ fn next_peer_owner() -> io::Result<u64> {
 }
 
 impl PeerPreferences {
+    pub(super) fn idle_poll_required(&self) -> bool {
+        self.store.status() == StoreStatus::Pending
+            || self.native_save.is_some()
+            || self.storage_gate.is_some()
+            || self.maintenance_retry_ready().is_some()
+    }
+
+    fn maintenance_retry_ready(&self) -> Option<(u64, u8)> {
+        let (generation, remaining) = self.maintenance_retry?;
+        if self.load_error.is_some() || remaining == 0
+            || self.store.status() != StoreStatus::Failed
+            || generation != self.store.desired_generation()
+        {
+            return None;
+        }
+        self.store.desired().iter().all(|(id, desired)| {
+            self.store.persisted().get(id)
+                .map_or(*desired == AudioPreferences::default(), |saved| saved == desired)
+        }).then_some((generation, remaining))
+    }
+
     #[cfg(test)]
     pub(super) fn set_test_local_id(&mut self, local_id: &str) {
         self.local_id = Some(local_id.to_owned());
@@ -423,32 +444,9 @@ impl Engine {
     }
 
     fn retry_preference_maintenance(&mut self) -> bool {
-        let Some((generation, remaining)) = self.preferences.maintenance_retry else {
+        let Some((generation, remaining)) = self.preferences.maintenance_retry_ready() else {
             return false;
         };
-        if remaining == 0
-            || self.preferences.store.status() != StoreStatus::Failed
-            || generation != self.preferences.store.desired_generation()
-        {
-            return false;
-        }
-        let only_maintenance = self
-            .preferences
-            .store
-            .desired()
-            .iter()
-            .all(|(id, desired)| {
-                self.preferences
-                    .store
-                    .persisted()
-                    .get(id)
-                    .map_or(*desired == AudioPreferences::default(), |saved| {
-                        saved == desired
-                    })
-            });
-        if !only_maintenance {
-            return false;
-        }
         // Bound retries across existing daemon turns; never retry on a worker
         // callback, spin a failing save, or attribute cleanup to another peer.
         self.preferences.maintenance_retry = Some((generation, remaining - 1));

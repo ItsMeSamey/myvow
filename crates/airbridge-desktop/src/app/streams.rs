@@ -73,6 +73,7 @@ fn publish_inventory(
     publish: &SyncSender<Vec<Stream>>,
     current: &[Stream],
     last: &mut Vec<Stream>,
+    notify: Option<&Wake>,
 ) -> bool {
     if current == last.as_slice() {
         return true;
@@ -80,6 +81,7 @@ fn publish_inventory(
     match publish.try_send(current.to_vec()) {
         Ok(()) => {
             *last = current.to_vec();
+            if let Some(wake) = notify { wake.notify(); }
             true
         }
         Err(TrySendError::Full(_)) => true,
@@ -95,6 +97,7 @@ fn monitor(
     last: &mut Vec<Stream>,
     wake: &Rc<RefCell<UnixStream>>,
     pending: &mut BTreeMap<u32, u16>,
+    notify: Option<&Wake>,
 ) -> io::Result<()> {
     let events = Rc::new(MixerEvents::default());
     let callback = Rc::clone(&events);
@@ -145,12 +148,12 @@ fn monitor(
             if !events.retired.borrow().is_empty() {
                 continue;
             }
-            if !publish_inventory(publish, &current, last) {
+            if !publish_inventory(publish, &current, last, notify) {
                 return Ok(());
             }
             continue;
         }
-        if !publish_inventory(publish, &current, last) {
+        if !publish_inventory(publish, &current, last, notify) {
             return Ok(());
         }
         // No ready-state timer: Pulse events, edits, queue consumption and
@@ -160,7 +163,7 @@ fn monitor(
 }
 
 impl Mixer {
-    pub(super) fn start(directory: Option<PathBuf>) -> io::Result<Self> {
+    pub(super) fn start(directory: Option<PathBuf>, notify: Option<Wake>) -> io::Result<Self> {
         let (edits, requests) = mpsc::sync_channel(128);
         let (publish, updates) = mpsc::sync_channel(2);
         let (wake, receiver) = Wake::pair()?;
@@ -174,14 +177,14 @@ impl Mixer {
                 loop {
                     let result = Pulse::connect(&|| false).and_then(|mut pulse| {
                         monitor(&mut pulse, &mut registry, &requests, &publish,
-                            &mut last, &receiver, &mut pending)
+                            &mut last, &receiver, &mut pending, notify.as_ref())
                     });
                     if result.is_ok() {
                         break;
                     }
                     registry.active.clear();
                     pending.clear();
-                    if !publish_inventory(&publish, &[], &mut last) {
+                    if !publish_inventory(&publish, &[], &mut last, notify.as_ref()) {
                         break;
                     }
                     // Only an unavailable server has a retry timer.
@@ -193,6 +196,19 @@ impl Mixer {
                 }
             })?;
         Ok(Self { edits, updates, wake })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_inventory(notify: Wake) -> (Self, impl FnMut(Vec<Stream>)) {
+        let (edits, _requests) = mpsc::sync_channel(128);
+        let (publish, updates) = mpsc::sync_channel(2);
+        let (wake, receiver) = Wake::pair().unwrap();
+        let mut last = Vec::new();
+        (Self { edits, updates, wake }, move |rows| {
+            // Hold the receiver for the same lifetime as the synthetic publisher.
+            let _ = &receiver;
+            assert!(publish_inventory(&publish, &rows, &mut last, Some(&notify)));
+        })
     }
 
     pub(super) fn latest(&self) -> Option<Vec<Stream>> {
@@ -531,14 +547,23 @@ mod tests {
         let second = registry.refresh(vec![input(12)], &empty, |_, _| panic!());
         let (publish, updates) = mpsc::sync_channel(1);
         let mut last = vec![];
-        assert!(publish_inventory(&publish, &first, &mut last));
-        assert!(publish_inventory(&publish, &second, &mut last)); // full
+        let (notify, mut notice) = Wake::pair().unwrap();
+        let mut byte = [0; 1];
+        let quiet = |r: &mut UnixStream| {
+            assert_eq!(r.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        };
+        assert!(publish_inventory(&publish, &first, &mut last, Some(&notify)));
+        assert_eq!(notice.read(&mut byte).unwrap(), 1);
+        assert!(publish_inventory(&publish, &second, &mut last, Some(&notify))); // full
+        quiet(&mut notice);
         assert_eq!(last, first);
         assert_eq!(updates.try_recv().unwrap(), first);
-        assert!(publish_inventory(&publish, &second, &mut last));
+        assert!(publish_inventory(&publish, &second, &mut last, Some(&notify)));
         assert_eq!(updates.try_recv().unwrap(), second);
-        assert!(publish_inventory(&publish, &second, &mut last));
+        assert_eq!(notice.read(&mut byte).unwrap(), 1);
+        assert!(publish_inventory(&publish, &second, &mut last, Some(&notify)));
         assert!(updates.try_recv().is_err());
+        quiet(&mut notice);
     }
 
     #[test]
@@ -635,7 +660,7 @@ fn live_mixer_idle_is_event_driven_and_stream_retirement_is_observed() {
     struct Silent(Child);
     impl Drop for Silent{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
     let initial=INVENTORY_LISTS.load(Ordering::Relaxed);
-    let mixer=Mixer::start(None).unwrap();
+    let mixer=Mixer::start(None, None).unwrap();
     let until=Instant::now()+Duration::from_secs(3);
     while INVENTORY_LISTS.load(Ordering::Relaxed)==initial && Instant::now()<until {
         thread::sleep(Duration::from_millis(10));
@@ -712,7 +737,7 @@ fn live_silent_pulse_and_native_pipewire_mixer() {
     let _native_source = Silent(Command::new("pw-cat").args(["-p","--raw","-P",
         &format!("{{ application.name = \"{wire}\" media.name = \"{wire}\" window.title = \"{title}\" }}"),"-"])
         .stdin(silence()).spawn().unwrap());
-    let mixer = Mixer::start(None).unwrap();
+    let mixer = Mixer::start(None, None).unwrap();
     let mut connection = Pulse::connect(&|| false).unwrap();
     let end = Instant::now() + Duration::from_secs(6);
     let mut edited = false;

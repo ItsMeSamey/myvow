@@ -975,6 +975,7 @@ pub struct Engine {
     control_wake: Option<crate::wake::Wake>,
     state: DaemonSnapshot,
     discovery: Option<Discovery>,
+    discovery_wake_ready: bool,
     next_discovery_refresh: Option<Instant>,
     nearby_refresh_until: Option<Instant>,
     live: Option<AudioLink>,
@@ -1003,7 +1004,7 @@ impl Engine {
         let mut engine = pairing_directory()
             .map(Self::with_audio_preferences)
             .unwrap_or_default();
-        engine.mixer = streams::Mixer::start(engine.pairing_directory.clone()).ok();
+        engine.mixer = streams::Mixer::start(engine.pairing_directory.clone(), Some(control_wake.clone())).ok();
         engine.control_wake = Some(control_wake);
         engine.refresh_discovery(Instant::now());
         engine.refresh_audio(false);
@@ -1829,6 +1830,45 @@ impl Engine {
         Ok(())
     }
 
+    /// None means retain the established 80 ms active/unknown cadence.
+    /// Some(None) means no timer is needed; Some(Some(t)) is the earliest
+    /// actual maintenance deadline. Worker changes independently wake the loop.
+    pub(crate) fn idle_tick_deadline(&self, now: Instant) -> Option<Option<Instant>> {
+        if self.control_wake.is_none()
+            || (self.discovery.is_some() && !self.discovery_wake_ready)
+            || self.live.is_some() || self.desired.is_some()
+            || self.state.pending.is_some() || self.state.capture_request.is_some()
+            || self.scan.is_some() || self.scan_again || self.scan_manual
+            || self.nearby_refresh_until.is_some_and(|until| now < until)
+            || self.pending_active_peer_write.is_some()
+            || self.active_peer_restore_retry.is_some()
+            || self.preferences.idle_poll_required()
+        {
+            return None;
+        }
+        Some([
+            self.next_discovery_refresh,
+            self.last_audio_scan.map(|last| last + AUDIO_REFRESH_INTERVAL),
+            self.peer_notice_until,
+        ].into_iter().flatten().min())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_inventory_fixture(wake: crate::wake::Wake)
+        -> (Self, impl FnMut(Vec<airbridge_core::Stream>))
+    {
+        let (mixer, publish) = streams::Mixer::test_inventory(wake.clone());
+        let mut engine = Self::default();
+        engine.mixer = Some(mixer);
+        engine.control_wake = Some(wake);
+        (engine, publish)
+    }
+
+    pub(crate) fn refresh_idle_state(&mut self, virtual_output: VirtualOutputStatus) {
+        self.set_virtual_output(virtual_output);
+        self.tick();
+    }
+
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         self.retry_active_peer_write(now);
@@ -1841,7 +1881,7 @@ impl Engine {
         let mut changed = self
             .next_discovery_refresh
             .is_some_and(|deadline| now >= deadline)
-            && self.refresh_discovery(now);
+            && self.maintain_discovery(now);
         changed |= notice_expired || retried_restore;
         let audio_refresh_interval = if self.live.is_some()
             && self.state.direction.capture()
@@ -2432,17 +2472,17 @@ impl Engine {
         }
     }
 
-    fn watch_discovery(&self, discovery: &Discovery) {
+    fn watch_discovery(&self, discovery: &Discovery) -> bool {
         let Some(wake) = self.control_wake.clone() else {
-            return;
+            return false;
         };
         let changed = Arc::clone(&self.discovery_changed);
         // Registered once per instance. The periodic tick also drains discovery.
-        let _ = discovery.set_change_listener(move || {
+        discovery.set_change_listener(move || {
             if !changed.swap(true, Ordering::AcqRel) {
                 wake.notify();
             }
-        });
+        }).is_ok()
     }
 
     fn start_discovery(&mut self) {
@@ -2465,7 +2505,7 @@ impl Engine {
             )
         }) {
             Ok(discovery) => {
-                self.watch_discovery(&discovery);
+                self.discovery_wake_ready = self.watch_discovery(&discovery);
                 self.state.known_peers = discovery.known_devices();
                 let local_id = discovery.local_id().to_owned();
                 self.discovery = Some(discovery);
@@ -2483,6 +2523,29 @@ impl Engine {
                     Some(format!("Could not start LAN discovery. {error}"));
             }
         }
+    }
+
+    fn maintain_discovery(&mut self, now: Instant) -> bool {
+        // A live healthy mDNS subscription already performs exponential PTR
+        // retransmission, cache expiry/refresh, interface-address changes and
+        // unsolicited service announcements. Calling browse() every 30s
+        // replaces that subscription and resets its transmission backoff.
+        // Preserve explicit refresh, startup, active/recovering/outstanding
+        // offers and retry of an actual discovery error.
+        if self.discovery.is_none()
+            || self.state.discovery_error.is_some()
+            || self.live.is_some()
+            || self.desired.is_some()
+            || self.state.pending.is_some()
+        {
+            return self.refresh_discovery(now);
+        }
+        self.next_discovery_refresh = Some(now + DISCOVERY_REFRESH_INTERVAL);
+        let error = self.discovery.as_ref().unwrap().check_status().err()
+            .map(|error| format!("LAN discovery is unavailable. {error}"));
+        let changed = self.state.discovery_error != error;
+        self.state.discovery_error = error;
+        changed
     }
 
     fn refresh_discovery(&mut self, now: Instant) -> bool {
@@ -3235,6 +3298,125 @@ fn machine_kind() -> PeerKind {
 mod tests {
     use super::*;
     include!("app/local_route_wake_tests.rs");
+
+    #[test]
+    #[ignore = "requires isolated private mDNS namespace, never production LAN"]
+    fn idle_discovery_maintenance_preserves_subscription_but_manual_pending_and_recovery_browse() {
+        let discovery = Discovery::start(DiscoveryConfig {
+            name: "MyVow idle maintenance fixture".into(),
+            audio_port: DEFAULT_AUDIO_PORT,
+            prefer_host: false,
+        }).unwrap();
+        let mut engine = Engine::default();
+        engine.discovery = Some(discovery);
+        let start = Instant::now();
+        // The initial refresh indicator is a real startup scan, not a recurring
+        // animation caused by checking the health of a continuing subscription.
+        engine.nearby_refresh_until = Some(start + NEARBY_SCAN_WINDOW);
+        for cycle in 1..=4 {
+            let now = start + DISCOVERY_REFRESH_INTERVAL * cycle;
+            assert!(!engine.maintain_discovery(now));
+            assert_eq!(engine.next_discovery_refresh, Some(now + DISCOVERY_REFRESH_INTERVAL));
+            assert_eq!(engine.nearby_refresh_until, Some(start + NEARBY_SCAN_WINDOW));
+            assert!(engine.state.discovery_error.is_none());
+        }
+        let manual = start + DISCOVERY_REFRESH_INTERVAL * 5;
+        engine.refresh_discovery(manual);
+        assert_eq!(engine.nearby_refresh_until, Some(manual + NEARBY_SCAN_WINDOW));
+        let peer = Peer { id: "fixture".into(), name: "Fixture".into(), kind: PeerKind::Unknown };
+        engine.state.pending = Some(Pending {
+            id: "offer".into(), device: peer.clone(), direction: OfferDirection::Incoming,
+        });
+        let pending = manual + DISCOVERY_REFRESH_INTERVAL;
+        engine.maintain_discovery(pending);
+        assert_eq!(engine.nearby_refresh_until, Some(pending + NEARBY_SCAN_WINDOW));
+        engine.state.pending = None;
+        let mut desired = ConnectionIntent::new("offer".into(), peer, true, false);
+        desired.retry_at = Some(pending + Duration::from_secs(1));
+        engine.desired = Some(desired);
+        let recovery = pending + DISCOVERY_REFRESH_INTERVAL;
+        engine.maintain_discovery(recovery);
+        assert_eq!(engine.nearby_refresh_until, Some(recovery + NEARBY_SCAN_WINDOW));
+        engine.desired = None;
+        // A prior real refresh error still receives the established retry path.
+        engine.state.discovery_error = Some("synthetic prior refresh error".into());
+        let retry = recovery + DISCOVERY_REFRESH_INTERVAL;
+        assert!(engine.maintain_discovery(retry));
+        assert!(engine.state.discovery_error.is_none());
+        assert_eq!(engine.nearby_refresh_until, Some(retry + NEARBY_SCAN_WINDOW));
+    }
+
+
+    #[test]
+    fn idle_schedule_uses_only_real_deadlines_and_retains_pending_cadence() {
+        let (wake, _input) = crate::wake::Wake::pair().unwrap();
+        let now = Instant::now();
+        let mut engine = Engine::default();
+        assert_eq!(engine.idle_tick_deadline(now), None); // unknown wake availability
+        engine.control_wake = Some(wake);
+        assert_eq!(engine.idle_tick_deadline(now), Some(None));
+        engine.last_audio_scan = Some(now);
+        engine.next_discovery_refresh = Some(now + Duration::from_secs(30));
+        engine.peer_notice_until = Some(now + Duration::from_secs(2));
+        assert_eq!(engine.idle_tick_deadline(now), Some(engine.peer_notice_until));
+        engine.peer_notice_until = Some(now - Duration::from_millis(1));
+        assert_eq!(engine.idle_tick_deadline(now), Some(engine.peer_notice_until));
+        // Real tick expires notices and leaves the next device deadline.
+        engine.tick();
+        assert_eq!(engine.peer_notice_until, None);
+        assert_eq!(engine.idle_tick_deadline(now), Some(Some(now + AUDIO_REFRESH_INTERVAL)));
+        engine.nearby_refresh_until = Some(now + NEARBY_SCAN_WINDOW);
+        assert_eq!(engine.idle_tick_deadline(now), None);
+        assert_eq!(engine.idle_tick_deadline(now + NEARBY_SCAN_WINDOW),
+            Some(Some(now + AUDIO_REFRESH_INTERVAL)));
+        engine.scan_manual = true;
+        assert_eq!(engine.idle_tick_deadline(now + NEARBY_SCAN_WINDOW), None);
+        engine.scan_manual = false;
+        engine.nearby_refresh_until = None;
+        let peer = Peer { id: "fixture".into(), name: "Fixture".into(), kind: PeerKind::Unknown };
+        engine.state.pending = Some(Pending {
+            id: "offer".into(), device: peer.clone(), direction: OfferDirection::Incoming,
+        });
+        assert_eq!(engine.idle_tick_deadline(now), None);
+        engine.state.pending = None;
+        let mut desired = ConnectionIntent::new("offer".into(), peer, true, false);
+        desired.retry_at = Some(now + Duration::from_secs(1));
+        desired.route_requests[0] = Some(PeerRouteRequest {
+            enabled: true, deadline: now + Duration::from_secs(2),
+            progress: PeerRouteProgress::Queued,
+        });
+        engine.desired = Some(desired);
+        assert_eq!(engine.idle_tick_deadline(now), None);
+        engine.desired = None;
+        engine.active_peer_restore_retry = Some(now + Duration::from_secs(3));
+        assert_eq!(engine.idle_tick_deadline(now), None);
+    }
+
+    #[test]
+    fn idle_inventory_wake_refreshes_authoritative_snapshot_without_waiting_for_timer() {
+        let (wake, mut input) = crate::wake::Wake::pair().unwrap();
+        let mut engine = Engine::default();
+        let (mixer, mut publish) = streams::Mixer::test_inventory(wake.clone());
+        engine.mixer = Some(mixer);
+        engine.control_wake = Some(wake);
+        assert_eq!(engine.idle_tick_deadline(Instant::now()), Some(None));
+        let row = airbridge_core::Stream {
+            id: 42, app: "Fixture".into(), title: "Synthetic".into(), volume: Some(81), muted: false,
+        };
+        publish(vec![row.clone()]);
+        assert_eq!(input.read(&mut [0; 1]).unwrap(), 1);
+        assert!(engine.snapshot().local_streams.is_empty());
+        engine.refresh_idle_state(VirtualOutputStatus::Unavailable("fixture".into()));
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.local_streams, vec![row]);
+        assert_eq!(snapshot.virtual_output, VirtualOutputStatus::Unavailable("fixture".into()));
+        assert_eq!(engine.idle_tick_deadline(Instant::now()), Some(None));
+        publish(vec![]);
+        assert_eq!(input.read(&mut [0; 1]).unwrap(), 1);
+        engine.refresh_idle_state(VirtualOutputStatus::Unavailable("fixture".into()));
+        assert!(engine.snapshot().local_streams.is_empty());
+    }
+
     include!("app/route_ack_tests.rs");
     const TEST_PREFERENCE_LOCAL_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -5187,7 +5369,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            engine.watch_discovery(&discovery);
+            engine.discovery_wake_ready = engine.watch_discovery(&discovery);
             engine.discovery = Some(discovery);
             (engine, input)
         };
