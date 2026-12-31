@@ -203,15 +203,7 @@ impl BufferedReader {
         #[cfg(test)]
         let custody = (trace_nominal && watching_playback_source(queue, None))
             .then(|| (std::cell::Cell::new(None), std::cell::RefCell::new(Vec::new())));
-        let sample = |at: isize, c: usize, support: usize| {
-            if at < 0 && contiguous {
-                #[cfg(test)]
-                crate::tests::primary_return_blackout::observed_playback_operand(
-                    queue, start.wrapping_sub(at.unsigned_abs() * CHANNELS).wrapping_add(c), false, true,
-                );
-                return previous[(HALF as isize + at) as usize][c];
-            }
-            let at = at.clamp(0, support as isize - 1) as usize;
+        let current = |at: usize, c: usize| {
             let cursor = start.wrapping_add(at * CHANNELS + c);
             #[cfg(test)]
             if let Some((replaced, inputs)) = &custody {
@@ -223,6 +215,17 @@ impl BufferedReader {
             }
             source_sample(cursor)
         };
+        let sample = |at: isize, c: usize, support: usize| {
+            if at < 0 && contiguous {
+                #[cfg(test)]
+                crate::tests::primary_return_blackout::observed_playback_operand(
+                    queue, start.wrapping_sub(at.unsigned_abs() * CHANNELS).wrapping_add(c), false, true,
+                );
+                return previous[(HALF as isize + at) as usize][c];
+            }
+            let at = at.clamp(0, support as isize - 1) as usize;
+            current(at, c)
+        };
         let filtered = |center: isize, offset: u64, c: usize, support: usize| {
             let row = ((offset * PHASES as u64 + u64::from(RESAMPLE_UNIT / 2))
                 / u64::from(RESAMPLE_UNIT)) as usize;
@@ -232,11 +235,14 @@ impl BufferedReader {
             if row == PHASES {
                 return i64::from(sample(center + 1, c, support));
             }
+            // Only edge windows need history or per-tap clamping to the visible frames.
+            let interior = center >= HALF as isize - 1 && center + (HALF as isize) < support as isize;
             let mut acc = 0i64;
             let mut low = i16::MAX;
             let mut high = i16::MIN;
             for (i, &weight) in self.kernel[row].iter().enumerate() {
-                let x = sample(center + i as isize + 1 - HALF as isize, c, support);
+                let at = center + i as isize + 1 - HALF as isize;
+                let x = if interior { current(at as usize, c) } else { sample(at, c, support) };
                 low = low.min(x);
                 high = high.max(x);
                 acc += i64::from(x) * i64::from(weight);
