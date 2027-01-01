@@ -33,6 +33,35 @@ struct Entry {
     token: u32,
 }
 
+// Canonical entry header, shared by serialization and byte-exact duplicate
+// comparison. Stored entries have already passed normalization/strict decode.
+fn entry_wire_metadata(entry: &Entry) -> [u8; 12] {
+    let s = &entry.stream;
+    let mut meta = [0; 12];
+    meta[..4].copy_from_slice(&s.id.to_le_bytes());
+    meta[4..8].copy_from_slice(&entry.token.to_le_bytes());
+    meta[8..].copy_from_slice(&[
+        s.volume.map_or(255, |v| v as u8),
+        s.muted as u8,
+        s.app.len() as u8,
+        s.title.len() as u8,
+    ]);
+    meta
+}
+
+fn page_matches_entries(mut data: &[u8], entries: &[Entry]) -> bool {
+    for entry in entries {
+        let Some((meta, rest)) = data.split_at_checked(12) else { return false; };
+        if meta != entry_wire_metadata(entry).as_slice() { return false; }
+        let s = &entry.stream;
+        let Some((app, rest)) = rest.split_at_checked(s.app.len()) else { return false; };
+        let Some((title, rest)) = rest.split_at_checked(s.title.len()) else { return false; };
+        if app != s.app.as_bytes() || title != s.title.as_bytes() { return false; }
+        data = rest;
+    }
+    data.is_empty()
+}
+
 struct Request {
     token: u32,
     percent: u16,
@@ -288,14 +317,7 @@ impl State {
         buf.push(pages as u8);
         for entry in self.local.iter().skip(self.page * PAGE).take(PAGE) {
             let s = &entry.stream;
-            buf.extend(s.id.to_le_bytes());
-            buf.extend(entry.token.to_le_bytes());
-            buf.extend([
-                s.volume.map_or(255, |v| v as u8),
-                s.muted as u8,
-                s.app.len() as u8,
-                s.title.len() as u8,
-            ]);
+            buf.extend(entry_wire_metadata(entry));
             buf.extend(s.app.as_bytes());
             buf.extend(s.title.as_bytes());
         }
@@ -405,6 +427,20 @@ impl Mixer {
                     || count > LIMIT / PAGE
                     || index >= count
                 {
+                    return;
+                }
+                // A byte-identical page is already strictly validated for
+                // this exact revision/count/index. Avoid allocating labels
+                // to compare it with the retained publication. Changed,
+                // malformed, or newer pages still take the original parser.
+                if revision == state.remote_revision
+                    && state.pages.len() == count
+                    && state.pages[index].as_ref()
+                        .is_some_and(|entries| page_matches_entries(&data[HEADER..], entries))
+                {
+                    if state.pages_published {
+                        state.received = Some(now);
+                    }
                     return;
                 }
                 let Some(entries) = decode(&data[HEADER..]) else {
@@ -735,11 +771,10 @@ pub(crate) mod tests {
         });
         let (decoded, cloned) = REMOTE_WORK.with(|work| work.replace(None).unwrap());
         eprintln!("unchanged remote refresh: decoded={decoded} full_list_clones={cloned} allocation_calls={allocations}");
-        assert_eq!(decoded, LIMIT);
+        // Exact retained refresh does not allocate or parse owned rows.
+        assert_eq!(decoded, 0);
         assert_eq!(cloned, 0);
-        // The actual page decoder still owns each page's eight entries;
-        // the budget excludes copying all 128 entries on each of 16 pages.
-        assert!(allocations < 400, "duplicated entire inventory per page: {allocations}");
+        assert_eq!(allocations, 0);
         let state = receiver.0.lock().unwrap();
         assert_eq!(state.received, Some(refreshed));
         assert_eq!(state.remote.iter().map(|e| &e.stream).collect::<Vec<_>>(),
@@ -978,3 +1013,6 @@ pub(crate) mod tests {
         assert!(mixer.0.lock().unwrap().incoming.is_empty());
     }
 }
+
+#[cfg(test)]
+mod repeat_page_tests;
