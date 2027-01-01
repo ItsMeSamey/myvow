@@ -18,6 +18,8 @@ val nativeOutput = layout.buildDirectory.dir(
     else "generated/airbridge/$requestedAbi/jniLibs",
 )
 
+apply(from = "../release-signing.gradle")
+
 android {
     namespace = "app.smallthings.airbridge"
     compileSdk = 37
@@ -26,7 +28,7 @@ android {
     providers.environmentVariable("ANDROID_NDK_HOME").orNull?.let { ndkPath = it }
 
     defaultConfig {
-        applicationId = "app.smallthings.airbridge"
+        applicationId = "app.itsmesamey.myvow"
         minSdk = 29
         targetSdk = 35
         versionCode = 23

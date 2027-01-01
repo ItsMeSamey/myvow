@@ -1,0 +1,20 @@
+// Release material stays on the signing host. CI without it builds unsigned.
+def signingHome = new File(System.getProperty('user.home'), '.gradle')
+def signingEnv = new File(signingHome, 'release.env')
+if (signingEnv.isFile()) {
+    def keys = new Properties()
+    signingEnv.withReader('UTF-8') { keys.load(it) }
+    def storePath = keys.getProperty('RELEASE_STORE_FILE') ?: 'release.key'
+    def store = new File(storePath)
+    if (storePath.startsWith('~/')) store = new File(signingHome.parentFile, storePath.substring(2))
+    else if (!store.isAbsolute()) store = new File(signingHome, storePath)
+    if (!store.isFile() || !['RELEASE_STORE_PASSWORD', 'RELEASE_KEY_ALIAS', 'RELEASE_KEY_PASSWORD'].every { keys[it] })
+        throw new GradleException('Check the signing store and ~/.gradle/release.env')
+    android.signingConfigs.create('distribution') {
+        storeFile store
+        storePassword keys.RELEASE_STORE_PASSWORD
+        keyAlias keys.RELEASE_KEY_ALIAS
+        keyPassword keys.RELEASE_KEY_PASSWORD
+    }
+    android.buildTypes.release.signingConfig = android.signingConfigs.distribution
+}

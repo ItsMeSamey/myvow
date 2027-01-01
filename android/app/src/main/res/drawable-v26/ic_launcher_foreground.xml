@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- User artwork SHA-256: 0c048ae716e97f97a93a7999782a4bed64aaf5488b366f3a80b07220362530cc; 108-unit adaptive foreground. Shared brand plate supplies the exact grain and #0E0E0E base; Android supplies the final mask. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="1.098484848" android:scaleY="1.098484848" android:translateX="-6.1969696704" android:translateY="-4.604166640799993409090912">
+        <group android:scaleX="0.64" android:scaleY="0.64" android:translateX="23.28" android:translateY="23.28">
+            <path android:pathData="M8 77Q10 70 20 66V55C20 50 9 45 9 34C9 22 18 13 30 13C41 13 49 21 49 33L54 42Q55 44 52 45L48 46L48 49L39 52L47 57L46 61Q45 65 40 65L33 64V68Q43 71 46 79H8ZM36 32Q41 31 44 35L36 36Z" android:fillColor="#FFFFFFFF" android:fillType="evenOdd" />
+            <path android:pathData="M55 48Q59 53 55 58L50 53Z" android:fillColor="@color/suite_launcher_accent" android:fillType="evenOdd" />
+            <path android:pathData="M61 41Q72 53 61 65L57 61Q64 53 57 45Z" android:fillColor="@color/suite_launcher_accent" android:fillType="evenOdd" />
+            <path android:pathData="M69 33Q88 53 69 73L64 68Q78 53 64 38Z" android:fillColor="@color/suite_launcher_accent" android:fillType="evenOdd" />
+            <path android:pathData="M77 25Q104 53 77 81L72 76Q94 53 72 30Z" android:fillColor="@color/suite_launcher_accent" android:fillType="evenOdd" />
+        </group>
+    </group>
+</vector>

@@ -24,19 +24,19 @@ The setup command checks out the pinned `SmallThingz/kotlin-ui` commit in `.depe
 
 The native task builds `crates/airbridge-android` for `arm64-v8a` and `x86_64`. It places `libairbridge_android.so` under `app/build/generated/airbridge/jniLibs/<ABI>/`. If those two files are built separately, package them using `./gradlew :app:assembleDebug -x :app:buildRustAndroid`. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-For a non-debuggable release candidate, run `./gradlew :app:testDebugUnitTest :app:assembleRelease`. Release builds shrink and optimize code and resources. The unsigned APK is `app/build/outputs/apk/release/app-release-unsigned.apk`. It carries both supported ABIs by default. For a smaller APK targeting a specific device, run `./gradlew :app:assembleRelease -PvowAndroidAbi=arm64-v8a` or use `x86_64` for an x86-64 device or emulator. Each command writes to the same output path, so copy the APK before building another ABI.
+For a non-debuggable release candidate, run `./gradlew :app:testDebugUnitTest :app:assembleRelease`. Release builds shrink and optimize code and resources. The Android package is `app.itsmesamey.myvow`. With `~/.gradle/release.env`, Gradle signs `app/build/outputs/apk/release/app-release.apk` using `RELEASE_STORE_FILE` (default `~/.gradle/release.key`). Without that file the APK is unsigned. It carries both supported ABIs by default. For a smaller APK targeting a specific device, run `./gradlew :app:assembleRelease -PvowAndroidAbi=arm64-v8a` or use `x86_64` for an x86-64 device or emulator. Each command writes to the same output path, so copy the APK before building another ABI.
 
-Run the JNI check on the optimized APK before signing.
+Run the JNI check on the optimized APK.
 
 ```sh
 python3 ../tools/android-host/verify-native-stats-dex.py \
-  app/build/outputs/apk/release/app-release-unsigned.apk \
+  app/build/outputs/apk/release/app-release.apk \
   --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump"
 ```
 
 A nonzero exit blocks release. The check reads the exact Kotlin constructor descriptor from the Rust JNI call and verifies it, the receive-only field and getter, and the native stats method in the final DEX.
 
-Sign the APK through the authorized signing workflow and verify its certificate before installing. An in-place Android update must use the certificate expected by the installed application. Confirm a migration path for saved settings and pairings before changing that certificate.
+Verify the signed APK certificate before installing. An in-place Android update must use the certificate expected by the installed application. Confirm a migration path for saved settings and pairings before changing that certificate.
 
 ## Capture and playback
 
