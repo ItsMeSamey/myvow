@@ -344,15 +344,19 @@ impl SampleRing {
                     i64::from(self.sample_at(start, frame * RECOVERY_STRIDE, channel))
                 })
             });
+        // The reference channel energies are identical for every candidate lag.
+        let reference_energy = std::array::from_fn(|c| {
+            1 + reference.iter().map(|frame| frame[c] * frame[c]).sum::<i64>()
+        });
         let score = |skip: usize| {
             let mut errors = [0; CHANNELS];
-            let mut energy = [1; CHANNELS];
+            let mut energy = reference_energy;
             for (index, frame) in reference.iter().enumerate() {
                 for (channel, &a) in frame.iter().enumerate() {
                     let b =
                         i64::from(self.sample_at(start, index * RECOVERY_STRIDE + skip, channel));
                     errors[channel] += (a - b) * (a - b);
-                    energy[channel] += a * a + b * b;
+                    energy[channel] += b * b;
                 }
             }
             let (unsafe_match, total) = waveform_mismatch(errors, energy);
