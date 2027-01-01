@@ -404,14 +404,10 @@ impl Mixer {
         let mut positioned = true;
         let mut count = 0;
         for pair in out.chunks_exact_mut(CHANNELS) {
-            if frame >= ready_until
-                || !self
-                    .inputs
-                    .values()
-                    .any(|i| !i.suspended && i.first() == Some(frame))
-            {
+            if frame >= ready_until {
                 break;
             }
+            let mut contributed = false;
             let mut sum = [0i64; CHANNELS];
             let elapsed_ns = frame_duration((count / CHANNELS) as u64);
             for input in self
@@ -419,6 +415,7 @@ impl Mixer {
                 .values_mut()
                 .filter(|i| !i.suspended && i.first() == Some(frame))
             {
+                contributed = true;
                 let fragment = input.fragments.front_mut().unwrap();
                 positioned &= fragment.positioned;
                 timing.include(fragment, frame, elapsed_ns);
@@ -429,6 +426,9 @@ impl Mixer {
                 for (dst, sample) in sum.iter_mut().zip(input.pcm.pop_front().unwrap()) {
                     *dst += i64::from(sample);
                 }
+            }
+            if !contributed {
+                break;
             }
             if let Some(gain) = self.output_gain {
                 // Retain mix headroom until the selected output's gain is applied.
@@ -682,6 +682,16 @@ mod tests {
         assert_eq!(out, [0, 6]);
         assert_eq!(mixer.drain(at(11), &mut out), (2, stamp(at(10))));
         assert_eq!(out, [16, 3]);
+    }
+
+    #[test]
+    fn silent_contributor_counts_but_a_gap_leaves_output_untouched() {
+        let mut mixer = Mixer::default();
+        mixer.add(1);
+        mixer.push(1, &[0, 0], stamp(at(8)), at(9));
+        let mut out = [11; 4];
+        assert_eq!(mixer.drain(at(500), &mut out), (2, stamp(at(8))));
+        assert_eq!(out, [0, 0, 11, 11]);
     }
 
     #[test]
