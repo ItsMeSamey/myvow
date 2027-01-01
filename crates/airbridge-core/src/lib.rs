@@ -41,6 +41,7 @@ mod playback_preroll;
 #[cfg(all(test, feature = "audio-latency"))]
 mod peer_feedback_tests;
 mod playout;
+mod wide_callback;
 mod quality;
 #[cfg(any(unix, test))]
 mod ready_audio;
@@ -1817,6 +1818,10 @@ impl Session {
         // The entry ticket precedes diagnostics and DSP. A cue cannot backdate
         // itself after the callback spends time rendering its ordinary prefix.
         let s = &self.inner;
+        let requested = samples.len() / CHANNELS;
+        let wide_callback = if rendering && requested > codec::FRAME_SAMPLES / CHANNELS {
+            s.playout.wide_callback_clock.capture(s.start)
+        } else { None };
         let device_generation = s.playout.device_generation();
         let binding = s.audio_evidence.link_generation.load(Ordering::Acquire);
         let route = s.playout.recovery_epoch();
@@ -1930,6 +1935,17 @@ impl Session {
         if rendering && !s.stopped.load(Ordering::Acquire) {
             s.playout
                 .finish_device_buffer(samples, &delivered, device_generation);
+            if let Some(at) = wide_callback {
+                if delivered.samples / CHANNELS == requested
+                    && s.playout.device_generation() == device_generation
+                    && s.playout.playing_route() == Some(route)
+                {
+                    let confirmed = s.playout.stable_callback() == Some((device_generation, requested));
+                    s.playout.wide_callback_clock.publish(at, route, device_generation, requested, confirmed);
+                } else {
+                    s.playout.wide_callback_clock.clear();
+                }
+            }
         } else {
             s.invalidate_standby();
             s.playout.stop_device_buffer();

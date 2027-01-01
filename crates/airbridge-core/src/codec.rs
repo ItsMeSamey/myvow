@@ -2568,10 +2568,8 @@ impl Playback {
                     (prior.next == sequence
                         && Some(prior.route) == capacity.playing_route
                         && prior.supply_callback == capacity.stable_callback
-                        && self.effective_target_extra() == self.applied_extra
-                        && !prior.grew_output
-                        && frames > 0 && frames <= FRAME_SAMPLES / CHANNELS)
-                        .then_some(frames)
+                        && frames > 0)
+                        .then_some((frames, prior.grew_output))
                 });
                 let native_head = callback.filter(|_| {
                     capacity.staging_advance == 0
@@ -2586,7 +2584,8 @@ impl Playback {
                                 && b.received <= deadline
                         })
                 });
-                let restore_supply = native_head.is_some_and(|frames| {
+                let restore_supply = native_head.filter(|&(frames, grew)| frames <= FRAME_SAMPLES / CHANNELS
+                    && !grew && self.effective_target_extra() == self.applied_extra).is_some_and(|(frames, _)| {
                     let shortage = crate::playout::missing_callback_frames(
                         capacity.route_frames, frames,
                     );
@@ -2600,7 +2599,53 @@ impl Playback {
                             crate::lc3::valid_original(channels, b.parts().primary()))
                     })
                 });
-                let stage_original = preserve_expiring || restore_supply;
+                // A wider physical request can need the next already received
+                // authentic source before its nominal decode deadline. Use only
+                // two confirmed same-device/route full callback entries and the
+                // ordinary 10 ms source block; don't grow the target or replay
+                // a missing/repaired source. The original cadence remains fixed.
+                let wide_ready = native_head.filter(|&(frames, _)| frames > FRAME_SAMPLES / CHANNELS
+                    && frames <= crate::playout::BUFFER_SAMPLES / CHANNELS)
+                    .is_some_and(|(frames, grew)| {
+                        let target = self.effective_target_extra();
+                        let settled = target == self.applied_extra && !grew;
+                        // A real late native predecessor may have earned ordinary
+                        // reserve whose same-route six-frame slew is underway.
+                        // Never count a new target, floor or provisional recovery.
+                        let ordinary_growth = grew
+                            && self.target_extra != 0
+                            && self.applied_extra != 0
+                            && self.applied_extra < target
+                            && target == self.protected_targets(self.target_extra, 0)
+                            && self.measured_hold.target == 0
+                            && self.floor_frames() == 0
+                            && !self.floor_participated
+                            && self.schedule.paid_pressure.is_none();
+                        if !settled && !ordinary_growth { return false; }
+                        let block_frames = FRAME_SAMPLES / CHANNELS;
+                        let supplied = capacity.route_frames.saturating_add(block_frames);
+                        // Capacity admits even the full existing ordinary slew;
+                        // prove callback supply without counting any expansion.
+                        let existing_slew = if ordinary_growth { SLEW_FRAMES } else { 0 };
+                        let required = block_frames + existing_slew;
+                        crate::playout::missing_callback_frames(capacity.route_frames, frames) != 0
+                            && supplied >= crate::playout::maximum_source_frames(frames)
+                            && capacity.writable_frames >= required
+                            && capacity.route_frames.saturating_add(required) <= room
+                            && remaining <= FRAME_TIME
+                            && self.last_original_end == Some(sequence)
+                            && self.open_source.is_none() && self.pair_standby.is_none()
+                            && self.parked_cue().is_none() && self.schedule.protection.is_none()
+                            && self.schedule.deferred_pressure.is_none()
+                            && standby.and_then(|sink| sink.wide_callback_due(now, capacity))
+                                .is_some_and(|callback_due| callback_due < deadline)
+                            && index.is_some_and(|i| {
+                                let b = &self.blocks[i];
+                                b.signal && b.received <= now && b.format.channels().is_some_and(|channels|
+                                    crate::lc3::valid_original(channels, b.parts().primary()))
+                            })
+                    });
+                let stage_original = preserve_expiring || restore_supply || wide_ready;
                 if stage_original {
                     due = now;
                     // A capacity retry before the source deadline does not

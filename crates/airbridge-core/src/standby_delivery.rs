@@ -1,7 +1,8 @@
-use crate::codec::{AudioTag, FRAME_SAMPLES, OutputState, StandbyOutput};
+use crate::codec::{self, AudioTag, FRAME_SAMPLES, OutputState, StandbyOutput};
 use crate::standby::{Ticket, Winner};
 use crate::{Shared, playout};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[cfg(feature = "audio-latency")]
 #[derive(Default)]
@@ -239,6 +240,17 @@ impl Shared {
 impl StandbyOutput for Shared {
     fn first_device_callback_pending(&self) -> bool {
         self.playout.first_device_callback_pending()
+    }
+
+    fn wide_callback_due(&self, now: Instant, capacity: codec::OutputCapacity) -> Option<Instant> {
+        let route = capacity.playing_route?;
+        let (device, frames) = capacity.stable_callback?;
+        if self.playback_reading.load(Ordering::Acquire) { return None; }
+        let due = self.playout.wide_callback_clock.next(self.start, now, route, device, frames)?;
+        (!self.playback_reading.load(Ordering::Acquire)
+            && self.playout.playing_route() == Some(route)
+            && self.playout.stable_callback() == Some((device, frames)))
+            .then_some(due)
     }
 
     fn standby_route_exists(&self, route: u64) -> bool {

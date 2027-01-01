@@ -678,3 +678,8 @@ fn scores_with_cues(
         peaks_and_halves.map(|(_, halves)| halves),
     )
 }
+
+// Baseline-only synthetic clock and native decode/playout profile.
+// Explicit ignored fixture; production paths unchanged.
+#[cfg(target_os = "linux")]
+mod underrun_matrix;

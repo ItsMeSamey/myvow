@@ -5,6 +5,7 @@ pub(crate) use crate::standby_delivery::StagedSlot;
 /// Decoder state is worker-owned. Only complete, already prepared PCM competes.
 pub(crate) trait StandbyOutput {
     fn first_device_callback_pending(&self) -> bool { false }
+    fn wide_callback_due(&self, _now: Instant, _capacity: OutputCapacity) -> Option<Instant> { None }
     fn standby_route_exists(&self, _route: u64) -> bool { false }
     fn standby_unread(&self, _slot: StagedSlot) -> bool { false }
     fn demand_output(&self) -> Option<&dyn DemandOutput> { None }

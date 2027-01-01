@@ -483,6 +483,7 @@ pub(crate) struct Playout {
     last_callback_generation: AtomicU64,
     // The low bit qualifies the requested size after two full physical callbacks.
     callback_size_run: AtomicUsize,
+    pub(crate) wide_callback_clock: crate::wide_callback::Clock,
     tail_generation: AtomicU64,
 }
 
@@ -533,6 +534,7 @@ impl Playout {
             device_callback_frames: AtomicUsize::new(0),
             last_callback_generation: AtomicU64::new(u64::MAX),
             callback_size_run: AtomicUsize::new(0),
+            wide_callback_clock: crate::wide_callback::Clock::default(),
             tail_generation: AtomicU64::new(0),
         }
     }
