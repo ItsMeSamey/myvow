@@ -403,45 +403,66 @@ impl Mixer {
         let mut timing = BlockTiming::default();
         let mut positioned = true;
         let mut count = 0;
-        for pair in out.chunks_exact_mut(CHANNELS) {
-            if frame >= ready_until {
-                break;
-            }
+        // Keep the exact per-frame timing/saturation rule, but perform
+        // input membership and fragment navigation once per contiguous run.
+        // Bound stack and latency regardless of capture or output size.
+        const RUN_FRAMES: usize = 64;
+        while frame < ready_until && count / CHANNELS < out.len() / CHANNELS {
+            let capacity = (out.len() - count) / CHANNELS;
+            let mut end = ready_until.min(frame.saturating_add(capacity.min(RUN_FRAMES) as u64));
             let mut contributed = false;
-            let mut sum = [0i64; CHANNELS];
-            let elapsed_ns = frame_duration((count / CHANNELS) as u64);
-            for input in self
-                .inputs
-                .values_mut()
-                .filter(|i| !i.suspended && i.first() == Some(frame))
-            {
-                contributed = true;
-                let fragment = input.fragments.front_mut().unwrap();
-                positioned &= fragment.positioned;
-                timing.include(fragment, frame, elapsed_ns);
-                fragment.cursor = frame + 1;
-                if fragment.cursor == fragment.end {
-                    input.fragments.pop_front();
-                }
-                for (dst, sample) in sum.iter_mut().zip(input.pcm.pop_front().unwrap()) {
-                    *dst += i64::from(sample);
+            for input in self.inputs.values().filter(|input| !input.suspended) {
+                let Some(fragment) = input.fragments.front() else { continue; };
+                if fragment.cursor == frame {
+                    contributed = true;
+                    end = end.min(fragment.end);
+                } else if fragment.cursor > frame {
+                    // This input joins at its next readable frame.
+                    end = end.min(fragment.cursor);
                 }
             }
             if !contributed {
                 break;
             }
-            if let Some(gain) = self.output_gain {
-                // Retain mix headroom until the selected output's gain is applied.
-                for ((dst, sample), gain) in pair.iter_mut().zip(sum).zip(gain) {
-                    *dst = (sample as f64 * gain).round() as i16;
+            let run = (end - frame) as usize;
+            debug_assert!((1..=RUN_FRAMES).contains(&run));
+            let mut sums = [[0i64; CHANNELS]; RUN_FRAMES];
+            let elapsed_frame = (count / CHANNELS) as u64;
+            for input in self.inputs.values_mut()
+                .filter(|input| !input.suspended && input.first() == Some(frame))
+            {
+                let fragment = input.fragments.front_mut().unwrap();
+                positioned &= fragment.positioned;
+                for (offset, (sum, pcm)) in sums[..run].iter_mut()
+                    .zip(input.pcm.drain(..run)).enumerate()
+                {
+                    timing.include(fragment, frame + offset as u64,
+                        frame_duration(elapsed_frame + offset as u64));
+                    for (dst, sample) in sum.iter_mut().zip(pcm) {
+                        *dst += i64::from(sample);
+                    }
                 }
-            } else {
-                for (dst, sample) in pair.iter_mut().zip(sum) {
-                    *dst = sample.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+                fragment.cursor = end;
+                if fragment.cursor == fragment.end {
+                    input.fragments.pop_front();
                 }
             }
-            frame += 1;
-            count += CHANNELS;
+            for (pair, sum) in out[count..count + run * CHANNELS]
+                .chunks_exact_mut(CHANNELS).zip(sums[..run].iter().copied())
+            {
+                if let Some(gain) = self.output_gain {
+                    // Retain mix headroom until the selected output's gain is applied.
+                    for ((dst, sample), gain) in pair.iter_mut().zip(sum).zip(gain) {
+                        *dst = (sample as f64 * gain).round() as i16;
+                    }
+                } else {
+                    for (dst, sample) in pair.iter_mut().zip(sum) {
+                        *dst = sample.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+                    }
+                }
+            }
+            frame = end;
+            count += run * CHANNELS;
         }
         if count > 0 {
             self.handoff_discontinuity |= self.emitted.is_some_and(|end| start > end);
@@ -1147,3 +1168,6 @@ mod tests {
         assert_eq!(out, [1, 2]);
     }
 }
+
+#[cfg(test)]
+mod fragment_run_tests;
