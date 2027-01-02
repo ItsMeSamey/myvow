@@ -26,11 +26,18 @@ class BridgeService : Service() {
     private enum class DisconnectOrigin { LOCAL, PEER }
 
     private val main = Handler(Looper.getMainLooper())
-    private val wifiAudioHint = WifiAudioHint(
-        create = { WifiAudioHint.platformLock(applicationContext) },
-        retryRelease = { retry -> main.post { retry() } },
-        reportFailure = { error -> Log.w(TAG, "Could not update the Wi-Fi audio hint (${error.javaClass.simpleName}).") },
-    )
+    private val wifiAudioHint by lazy {
+        // Pending failed-release cleanup may outlive this Service. Capture
+        // only the application context and handler, never the retired owner.
+        val app = applicationContext
+        val queue = main
+        WifiAudioHint(
+            create = { WifiAudioHint.platformLock(app) },
+            postReleaseRetry = { retry, delay -> queue.postDelayed(retry, delay) },
+            cancelReleaseRetry = queue::removeCallbacks,
+            reportFailure = { error -> Log.w(TAG, "Could not update the Wi-Fi audio hint (${error.javaClass.simpleName}).") },
+        )
+    }
     private val peerAudio by lazy { PeerAudioPreferences(applicationContext) }
     private val connectionSelection get() = (application as VowApplication).connectionSelection
     private val diagnostics get() = (application as VowApplication).diagnostics
@@ -648,10 +655,11 @@ class BridgeService : Service() {
         discovery?.isOpen == true -> ListenerPhase.LISTENING
         else -> ListenerPhase.STOPPED
     }) {
-        wifiAudioHint.update(
+        val wifiPlan = snapshot.plan
+        wifiAudioHint.update(wifiAudioHintNeeded(
             !destroyed && active && activeLink != null && activeLink === BridgeRuntime.desiredLink,
-            snapshot.plan, snapshot.playbackOpening,
-        )
+            wifiPlan != null, wifiPlan?.receive == true, wifiPlan?.source != null, snapshot.playbackOpening,
+        ))
         val previous = BridgeRuntime.receiveDiagnosticRoute
         BridgeRuntime.updateReceiveDiagnosticRoute(activeLink, snapshot)
         if (previous != null && previous !== BridgeRuntime.receiveDiagnosticRoute) {
